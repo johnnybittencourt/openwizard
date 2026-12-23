@@ -241,7 +241,8 @@ test('a helper of codex\'s own is one row: it never writes in the answer, never 
   try {
     await s.send(turn())
     await c.until((e) => ended(e) || (e.t === 'tool' && e.id === 'started-th3'))
-    await new Promise((ok) => setImmediate(ok))
+    // The helper's turn/started is the next line, and can come in a later chunk of the pipe.
+    for (let i = 0; i < 1000 && !s.busy!(); i++) await new Promise((ok) => setTimeout(ok, 5))
     assert.equal(s.busy!(), true)
     await s.interrupt()
     assert.equal(((await c.until(ended)) as Extract<ProviderEvent, { t: 'end' }>).outcome, 'interrupted')

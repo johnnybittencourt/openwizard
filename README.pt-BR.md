@@ -14,12 +14,7 @@
 
 <p align="center"><a href="README.md">English</a> · <b>Português (Brasil)</b> &nbsp;|&nbsp; <a href="#comece-em-três-passos">Começar</a> · <a href="#privacidade">Privacidade</a> · <a href="CONTRIBUTING.md">Contribuir</a></p>
 
-<!-- Para o vídeo tocar dentro da página, veja "The film on the front page" em docs/RELEASING.md. Esta imagem fica como reserva. -->
-<p align="center">
-  <a href="https://github.com/johnnybittencourt/openwizard/releases/download/v1.1.0/openwizard-short.mp4"><img src="docs/images/film-poster.jpg" alt="Assista ao vídeo do OpenWizard (23 segundos): o app com quatro chats de IA em um projeto e um botão de play" width="100%"></a>
-</p>
-
-<p align="center"><sub>Vídeo de 23 s, com som. O clique baixa o arquivo (9 MB).</sub></p>
+https://github.com/user-attachments/assets/843b5da1-7dae-48c0-89e0-6ce4aa9798f6
 
 ## Por que ele existe
 
