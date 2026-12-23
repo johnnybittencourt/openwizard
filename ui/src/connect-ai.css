@@ -1,0 +1,100 @@
+/* The connect card: same width and surface as the message box above it. */
+.cai {
+  margin: var(--space-12) 0 0;
+  padding: var(--space-16);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-12);
+  background: var(--surface);
+  text-align: left;
+}
+.cai-checking {
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+.cai-title {
+  margin: 0 0 var(--space-12);
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+.cai-row {
+  display: grid;
+  gap: var(--space-10);
+  padding: var(--space-12) 0;
+  border-top: 1px solid var(--border);
+}
+.cai-main {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+}
+.cai-main .row-text {
+  flex: 1;
+  min-width: 0;
+}
+.cai-main .btn {
+  flex: none;
+}
+.cai .btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.cai-mark {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-8);
+  background: var(--hover);
+}
+.cai-others,
+.cai-more summary {
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  text-decoration: none;
+  cursor: pointer;
+}
+.cai-others:hover,
+.cai-more summary:hover {
+  color: var(--text);
+}
+.cai-others {
+  display: block;
+  padding-top: var(--space-12);
+  border-top: 1px solid var(--border);
+}
+.cai-more summary ~ * {
+  margin-top: var(--space-10);
+}
+.cai-help {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+.cai-help .prov-adv-cmd {
+  flex: 1;
+}
+.cai-help > .btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+.cai-more .btn {
+  width: fit-content;
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+.cai-fail {
+  display: grid;
+  gap: var(--space-8);
+}
+.cai-fail p {
+  margin: 0;
+}
+.cai-reason {
+  font: var(--fs-12) / 1.5 var(--font-mono);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}

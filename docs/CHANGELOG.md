@@ -1,0 +1,133 @@
+# Changelog
+
+Formato inspirado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versões seguem [SemVer](https://semver.org/lang/pt-BR/).
+
+## [Não lançado]
+
+- A 1.1.0 sai para Windows e macOS. Saíram da entrega o pacote para Linux, o terceiro feed de atualização, o instalador de servidor (`install.sh`) e o comando dele em **Outros computadores**; o guia de `docs/user/servidor-remoto.md` (em inglês, `remote-server.md`) mostra como ligar o servidor a partir do código, e o app abre o do idioma escolhido.
+- Site novo, em inglês e português: início com o filme e as telas do app, baixar, ajuda, privacidade, termos e segurança.
+
+### Reescrita: ajustes do E3
+
+- Mudanças: o arquivo escolhido durante o carregamento fica no topo até 10 s depois do último diff que chegou (antes, 10 s depois do clique; numa máquina lenta um diff tardio o empurrava).
+- Gemini verificado com gravações reais (turno, carregar sessão, cancelar e permissão) pela chave de API; os 4 testes que esperavam por ele agora rodam.
+
+- A pílula do turno diz o passo em curso ("Rodando echo", "Lendo README.md").
+- Aviso de laço: a mesma chamada 3 vezes seguidas (ou um ciclo de 2 ou 3 chamadas repetido 3 vezes) mostra um aviso com Parar e Guiar, uma vez por turno; nunca para sozinho.
+- Sem resposta do provedor há 90 s (sem pedido esperando; com ferramenta aberta também), a pílula avisa; nada é parado, e o interrupt aos 5 min continua igual.
+- **Reiniciar turno** no menu ao lado de Enviar: a mensagem digitada vai primeiro, o turno para na hora e recomeça por ela; a fila continua. O menu também tem Guiar e Enfileirar, com teclado.
+- Com a pergunta recolhida no chip, o texto da caixa ainda responde a ela (nunca guia); Enter numa pergunta de várias partes reabre o painel na que falta.
+- Parar com uma pergunta aberta e nada escolhido fecha a pergunta como "Parada" (nunca "Recusado por você"); Parar aparece no lugar de Enviar.
+- **Parte feita**: um turno que fez trabalho e depois foi parado, falhou ou seguiu depois de uma recusa ganha um selo na cor de aviso.
+- Anexos sem limite de quantidade por mensagem (antes: 10 arquivos). Continuam 100 MB por arquivo e 250 MB por mensagem; um arquivo grande demais fica de fora com o nome no aviso, e os outros entram. Se o provedor recusar por imagens ou arquivos demais, a linha de falha diz isso em palavras simples.
+- A mensagem aparece antes da primeira tentativa que a levou: uma tentativa que falhou e foi repetida, ou passada a outro provedor, fica depois dela.
+- Uma mensagem guiada que o turno recusou (ou cujo envio voltou com erro) não fica presa a esse turno: ao reabrir a conversa, ela aparece no turno que de fato a recebeu.
+- O aviso de troca de provedor aparece entre a tentativa que falhou e a que assumiu (antes vinha depois da segunda ao reabrir a conversa).
+- O aviso de laço pega o mesmo comando repetido mesmo quando o agente reescreve a descrição ou o tempo limite; a pílula não mostra mais "Rodando" sem alvo enquanto a entrada da ferramenta chega.
+- Texto longo sem espaços quebra na linha do tempo, na pergunta e na fila, sem rolagem de lado até 400 px.
+- Editar a partir daqui aberto logo depois de um turno: "Conversa e arquivos" libera quando o ponto de volta acaba de ser guardado (antes dizia "não foi guardado" até fechar e abrir de novo).
+- Codex no Windows: o cartão de aprovação e a linha da ferramenta mostram o comando que roda (`echo oi`), não o PowerShell que o embrulha; o caminho do PowerShell não marca mais o pedido como arriscado.
+- Um bloqueio de segurança do Codex é "recusou este pedido", não um erro do provedor que deixava o modelo 10 min em descanso.
+- Os avisos de descanso e troca de provedor dizem o nome e o motivo em palavras ("Codex com erro até 22:39."), não "codex provider.".
+- Passeio do E2 com o Git do sistema no PATH (config isolada): confere que cada turno ganha ponto de volta no repositório privado, também no Windows.
+
+### Reescrita: etapa E3 (trabalho à vista)
+
+- Com o agente trabalhando, **Enter guia** e **Ctrl/Cmd+Enter enfileira** (um ajuste troca as teclas). No Claude, guiar entra no trabalho entre passos de ferramenta; sem ferramenta, com anexo ou com aprovação aberta, a resposta recomeça com a sua mensagem. O botão diz antes qual dos dois vai acontecer.
+- Fila visível acima da caixa: editar (a fila espera você salvar), mudar a ordem (Alt+↑/↓), guiar agora, apagar com Desfazer. Parar segura a fila, e **Retomar fila** solta. A fila sobrevive a fechar o app.
+- Perguntas do agente respondidas na própria caixa: teclas 1–9, resposta livre com anexos, revisão antes de enviar.
+- Modo **Plano**: o agente estuda e propõe sem mudar arquivos; o cartão do plano tem Implementar, Refinar e Cancelar. Opcional: mostrar o plano antes de tarefas longas, com Implementar automático em 10 s.
+- Faixa de atividade com as tarefas do agente (quando o provedor informa), subagentes, comandos e ações do projeto rodando.
+- Aba **Mudanças**: o que cada turno mudou (ou a conversa toda, ou o que não foi commitado), árvore de arquivos, unificado ou lado a lado, "Revisado", comentário numa linha que vai como contexto na próxima mensagem, prévia do arquivo.
+- **Editar a partir daqui**: volta a conversa e os arquivos juntos, com Desfazer. Recusa antes de tocar em qualquer arquivo quando não dá (você mexeu depois, outra conversa mexeu, arquivo grande, link...). Cada turno guarda um ponto de volta numa ref Git oculta, sem mexer no seu índice, ramos ou stash; pastas sem Git usam um repositório privado do app.
+- **Bifurcar daqui**: uma conversa nova com as mensagens até ali.
+- **Novo worktree** (opcional, em projetos Git): a conversa roda numa pasta separada num ramo novo, com um cartão do que foi montado.
+- Chip do Git no cabeçalho com o próximo passo (**Commit**, **Push**, **Abrir PR**) e o motivo quando não dá; push direto no ramo principal pede confirmação; PR pelo GitHub CLI. Ações do projeto (scripts do `package.json`) com a saída na aba Terminal.
+- Dez gravações novas (Claude e OpenCode) e um passeio do E3 no Electron, com Git isolado e remoto local; prova ao vivo opcional com trava de gasto.
+
+### Reescrita: etapa E2 (chat do dia a dia)
+
+- Os adaptadores entregam a entrada, a saída (últimos 8 KiB) e a recusa de cada ferramenta; o pedido de aprovação aponta a ferramenta; o Claude lê os anexos da conversa sem pedir (`--add-dir`).
+- Duas gravações novas do Claude: ler um arquivo e rodar um comando aprovado. O gravador junta a entrada da ferramenta antes de limpar, para um caminho partido em pedaços nunca vazar.
+- Passeio do E2 no Electron (29 passos: rascunho, envio, ferramentas, aprovação, parar, apagar e limpar com Desfazer, busca, anexos, Markdown, faixas, ditado, leitura em voz alta, acessibilidade, larguras, tema claro) no Windows, macOS e Linux.
+- Prova ao vivo opcional no login da pessoa, com trava de gasto (`OPENWIZARD_LIVE_ONLY` repete um passo só).
+- Revisão: eventos que chegam enquanto a conversa carrega não se perdem; prévia da barra lateral acompanha a resposta, sem Markdown; Desfazer nunca some antes dos 8 s; primeiro envio que falha mostra a bolha com Tentar de novo (também depois de recarregar).
+- Revisão: passo recusado diz "Não executou" e não conta como feito; "Esperando aprovação" na linha enquanto o cartão espera; Tentar de novo mantém os anexos; erro de disco no envio de anexo não derruba o motor; conversas sem projeto ficam dentro de `OPENWIZARD_HOME`.
+- Revisão: modelo e nível de acesso mudam pela pílula do cabeçalho; nome do agente acima das respostas; título legível até 900 px; avisos no fluxo (não cobrem a conversa); ditado mantém o foco na caixa, para a leitura e anuncia os estados.
+
+### Reescrita: etapa E0 (fundação)
+
+- Projeto novo: motor (`engine/`), interface (`ui/`), catálogo pt-BR/en (`shared/i18n/`), desktop (`desktop/`). As pastas `server/`, `client/` e `cli/` saíram; os recursos voltam etapa por etapa.
+- Tema claro, escuro ou do sistema sem recarregar; movimento reduzido; fonte Inter empacotada; tela Aparência; larguras até 400 px.
+- SQLite do motor seguro com dois processos na mesma pasta de dados.
+- Provedor falso que toca gravações reais das CLIs, com limpeza de dados pessoais.
+- O app desktop guarda a porta do motor, para as escolhas da página continuarem entre aberturas.
+
+## 0.1.0 (não lançado)
+
+Primeira versão pública.
+
+### Agentes e provedores
+
+- Auto-descoberta das CLIs instaladas e logadas (Claude Code, Codex, OpenCode, Gemini) no PATH, no npm global, em extensões do VS Code e do Cursor, no Homebrew e em pastas usuais. Na primeira abertura, um time com um agente por CLI logada. O login é lido só pelo comando de status de cada CLI.
+- Chaves de API e provedores compatíveis com OpenAI (inclusive locais, como Ollama).
+- "Novo agente" em poucos campos (função, ferramentas, provedor, modelo, cor), com o modelo mais barato que serve quando nenhum é escolhido.
+- Botão **Entrar**, que abre o login oficial da CLI no terminal do app.
+- Modelo reserva opcional por agente quando o modelo bate no limite de uso ou de contexto, sempre com aviso sob a resposta.
+
+### Conversas e equipe
+
+- Conversa 1:1 por agente e canais em grupo com `@menções`, modos "só menções", "todos" e "roteador" (opcional, com uma chamada extra ao modelo).
+- Fila justa entre conversas ("Aguardando: ocupado em…"), pausar, retomar e parar, também pela CLI.
+- Vários projetos, cada um com pasta, time, conversas, sessões e memória próprios; barra lateral em árvore Projeto → Canais → Agentes.
+- Times exportáveis sem segredos nem histórico (`<id>.openwizard-team.json`), templates de time e cópia de agente para outro projeto.
+- **Precisa de você**: um painel com aprovações pendentes, perguntas dos agentes, tarefas e rotinas que falharam e versão nova do app.
+- Rotinas agendadas, com execução perdida rodando uma vez ao abrir, desligamento após 3 falhas seguidas e modo silencioso.
+- Economia de tokens: sessões retomadas sem reenviar o que o agente já viu, rodadas curtas por padrão e sem chamadas ocultas da plataforma.
+
+### Programar
+
+- Atividade do agente dentro do chat: cada passo (ler, executar, editar, navegar) embaixo da mensagem, com a saída do comando e o diff da edição, e um resumo recolhido ao terminar.
+- Editor Monaco com explorador, salvar com detecção de conflito, diff contra a última mudança do agente ou contra o HEAD e reverter.
+- Terminal integrado (PTY real; Git Bash, cmd, PowerShell, zsh, bash), na pasta do projeto.
+- Painel Git: status, diff, commits ligados à tarefa, worktree por conversa e GitHub pela CLI `gh`. Commit, push, merge e PR só com confirmação.
+- Prévia web do servidor de dev do projeto, só depois de confirmar o comando.
+
+### Segurança e auditoria
+
+- Servidor só em `127.0.0.1`, checagem de `Host`/`Origin` e token por execução no desktop.
+- Aprovação por padrão para qualquer ferramenta que não seja de leitura; no Claude também para arquivos fora das pastas do projeto. Comandos git de risco e comandos destrutivos sempre param para o dono.
+- Registro de MCP: servidor só inicia aprovado, de novo a cada mudança de definição, com escopo por ferramenta. Log de auditoria local e redigido.
+
+### Segundo Cérebro
+
+- Notas Markdown por projeto ou num vault de notas Markdown, com wikilinks, backlinks, tags, busca FTS5, grafo, histórico com autoria e rollback.
+- Agentes propõem notas na própria resposta, sem chamada extra; nada é gravado sem aprovação. Trechos relevantes vão ao agente só com permissão do projeto.
+- `openwizard knowledge search|show|new`.
+
+### Uso, dados e backup
+
+- Tela Uso: hoje, 7 ou 30 dias, por agente, provedor e mensagem, com custo quando o provedor informa. Medidor de contexto e "Resumir conversa".
+- Registro durável de eventos e de uso que sobrevive a reinícios.
+- Backup e restauração verificados por sha256, uso de disco por categoria e limpeza com prévia.
+- Escrita atômica, quarentena de arquivo corrompido e recuperação de tarefas interrompidas.
+- Migrações versionadas da pasta de dados no boot, inclusive a cópia da pasta de nomes anteriores do produto.
+
+### Plataformas
+
+- App desktop para Windows e macOS. Instalador Windows por usuário (sem administrador, atalho no menu Iniciar, desinstalador) e zip portátil; `.dmg` para macOS (Apple silicon e Intel).
+- Atualização com um clique a partir de uma pasta ou endereço https configurado pelo usuário, conferida por sha256. Desligada até haver uma origem.
+- CLI `openwizard` no mesmo backend do desktop: `doctor`, `chat`, `history`, `tasks`, `project`, `team`, `git`, `worktree`, `backup`, `knowledge`, `config`.
+- Interface em português do Brasil e inglês.
+
+### Limites conhecidos
+
+- Codex, OpenCode e Gemini não pedem aprovação por chamada e descartam o texto parcial ao pausar; o app avisa na conversa. O sandbox do Codex não restringe leitura.
+- Não há sandbox de sistema: a pasta de trabalho e as worktrees não isolam o agente do resto do disco.
+- Chaves de API ficam em texto claro nos arquivos de time e nos backups.
+- O Gemini aparece com login "desconhecido" (a CLI não tem comando de status).
+- A primeira indexação de um vault com milhares de notas bloqueia o boot por alguns segundos (cerca de 30 s com 10.000 notas); `/api/state` carrega todas as mensagens.
+- Instaladores sem assinatura (aviso do SmartScreen no Windows, "Abrir mesmo assim" no macOS). Build Windows só x64.
+- O app macOS foi validado no CI (testes e empacotamento do `.dmg`), ainda não por uso num Mac.
+- A interface é percorrida de ponta a ponta por `npm run test:ui` (53 passos, provedor falso); ainda falta teste manual com as IAs reais.
+- Só tema escuro. Algumas mensagens de erro de validação do servidor aparecem em inglês.

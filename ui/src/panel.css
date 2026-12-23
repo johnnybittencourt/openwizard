@@ -1,0 +1,587 @@
+/* Conversation side panel. At <=599 px it overlays from the right with a scrim. */
+
+/* Live browsers with the panel closed: off-view but full size (display:none shrinks a webview to 0x0 and the agent's clicks miss). */
+.panel-bg {
+  position: fixed;
+  left: -10000px;
+  top: 0;
+  width: var(--panel-browser-w, 440px);
+  height: 100vh;
+  pointer-events: none;
+}
+.panel-col {
+  animation: panel-in var(--panel-anim, 0ms) var(--ease-out);
+}
+@keyframes panel-in {
+  from { opacity: 0; transform: translateX(16px); }
+}
+[data-motion="reduce"] .panel-col {
+  animation: none;
+}
+.panel-col {
+  --panel-browser-w: clamp(380px, 30vw, 440px);
+  --panel-tree-w: clamp(380px, 38vw, 660px);
+  width: min(var(--panel-active-w, var(--panel-w)), 75vw, calc(100% - 320px));
+  flex: none;
+}
+.panel-col > .body {
+  border-left: 1px solid var(--border);
+  border-radius: 0 var(--radius-12) var(--radius-12) 0;
+  overflow-y: auto;
+}
+.main[data-panel] .conversation > .body {
+  border-radius: 0;
+}
+.tabs {
+  display: inline-flex;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.tab {
+  height: var(--ctl-28);
+  padding: 0 var(--space-8);
+  border: 0;
+  border-radius: var(--radius-6);
+  background: none;
+  color: var(--text-3);
+  font-size: var(--fs-13);
+  white-space: nowrap;
+}
+.tab:hover {
+  color: var(--text-2);
+}
+.tab[aria-selected="true"],
+.tab[aria-pressed="true"] {
+  background: var(--active);
+  color: var(--text);
+  font-weight: 500;
+}
+.tab-n {
+  color: var(--text-3);
+}
+.panel-x,
+.panel-scrim {
+  display: none;
+}
+.panel-col > .top {
+  gap: var(--space-4);
+}
+.panel-pad {
+  padding: var(--space-16);
+}
+
+.panel-chooser {
+  display: grid;
+  gap: var(--space-12);
+  padding: var(--space-16);
+}
+.panel-chooser-head {
+  font-size: var(--fs-12);
+  font-weight: 500;
+  color: var(--text-3);
+}
+.panel-chooser-grid {
+  display: grid;
+  gap: var(--space-8);
+}
+.panel-choice {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-12);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-8);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+.panel-choice:hover {
+  background: var(--hover);
+  border-color: var(--border-strong);
+}
+.panel-choice-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-6);
+  background: var(--field);
+  color: var(--text-2);
+}
+.panel-choice-body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.panel-choice-name {
+  font-size: var(--fs-13);
+  font-weight: 500;
+  color: var(--text);
+}
+.panel-choice-desc {
+  font-size: var(--fs-12);
+  color: var(--text-3);
+  line-height: 1.35;
+}
+
+.label {
+  font-size: var(--fs-12);
+  color: var(--text-3);
+}
+.path {
+  max-width: 100%;
+  font: var(--fs-12) / 1.4 var(--font-mono);
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.files {
+  padding: var(--space-12);
+}
+.files-search {
+  width: 100%;
+  height: 32px;
+  margin-bottom: var(--space-8);
+  padding: 0 var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-8);
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-13);
+}
+.files-search:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+}
+.files-count {
+  margin: var(--space-8) var(--space-4);
+  font-size: var(--fs-12);
+}
+.files-day {
+  margin: var(--space-12) var(--space-4) var(--space-4);
+  font-size: var(--fs-12);
+  font-weight: 500;
+  color: var(--text-3);
+}
+.file-row {
+  width: 100%;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: var(--radius-8);
+  background: none;
+  text-align: left;
+}
+.file-row:hover {
+  background: var(--hover);
+}
+.file-row[data-missing] {
+  opacity: 0.55;
+}
+.file-type {
+  --c: var(--text-3);
+  width: var(--ctl-32);
+  height: var(--ctl-32);
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-8);
+  background: color-mix(in srgb, var(--c) 14%, var(--surface));
+  color: var(--c);
+  font: 600 var(--fs-11) / 1 var(--font-mono);
+  text-transform: uppercase;
+}
+.file-type.kind-doc {
+  --c: var(--link);
+}
+.file-type.kind-sheet {
+  --c: var(--agent-6);
+}
+.file-type.kind-data {
+  --c: var(--agent-3);
+}
+.file-type.kind-pdf {
+  --c: var(--agent-8);
+}
+.file-type.kind-media {
+  --c: var(--agent-4);
+}
+.file-text {
+  min-width: 0;
+  display: grid;
+}
+.file-name {
+  font-size: var(--fs-13);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.file-text .muted {
+  font-size: var(--fs-12);
+}
+.fp-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: var(--space-6) var(--space-12);
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-3);
+  font-size: var(--fs-11);
+  font-variant-numeric: tabular-nums;
+}
+.fp-foot-ext {
+  font-family: var(--font-mono);
+  font-weight: 500;
+  letter-spacing: 0.04em;
+}
+.fp-video {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-12);
+  background: var(--bg-sheet);
+}
+.fp-video video {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: 100%;
+  border-radius: var(--radius-8);
+  background: #000;
+}
+
+@media (max-width: 599px) {
+  .panel-col {
+    position: absolute;
+    z-index: 4;
+    top: 0;
+    right: var(--space-4);
+    bottom: var(--space-4);
+    width: min(320px, 90vw);
+    background: var(--bg-frame);
+    box-shadow: var(--shadow-pop);
+    border-radius: 0 0 var(--radius-12) var(--radius-12);
+  }
+  .panel-col > .body {
+    border-radius: 0 0 var(--radius-12) var(--radius-12);
+  }
+  .main[data-panel] .conversation > .body {
+    border-radius: 0 var(--radius-12) var(--radius-12) 0;
+  }
+  .panel-x,
+  .panel-scrim {
+    display: grid;
+  }
+  .panel-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    background: var(--scrim);
+  }
+}
+@media (max-width: 480px) {
+  .main[data-panel] .conversation > .body {
+    border-radius: var(--radius-12);
+  }
+}
+
+/* E3: "+" lists what the panel shows; tabs scroll inside the header when they do not fit. Mudanças is wide (--panel-diff-w, at most
+   half the workspace): down to 600 px only the conversation narrows (the sidebar floats); below, it covers the workspace with
+   "← Conversa", at <=560 px the whole screen. Tela cheia covers the workspace at any width. */
+.ptabs-bar {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.panel-tabs {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-snap-type: x mandatory;
+}
+.panel-tabs::-webkit-scrollbar {
+  display: none;
+}
+.ptabs-bar[data-overflow] .panel-tabs {
+  flex: none;
+}
+.panel-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.panel-back {
+  display: none;
+  flex: none;
+  align-items: center;
+  gap: var(--space-4);
+  height: var(--ctl-28);
+  padding: 0 var(--space-8);
+}
+.menu-icon {
+  width: 14px;
+  display: grid;
+  color: var(--text-3);
+}
+.menu-label {
+  flex: 1;
+}
+.main[data-panel] .panel-col[data-full] {
+  position: absolute;
+  z-index: 4;
+  inset: 0 var(--space-4) var(--space-4) 0;
+  width: auto;
+  background: var(--bg-frame);
+}
+.panel-col[data-full] > .body {
+  border-left: 0;
+  border-radius: var(--radius-12);
+}
+@media (max-width: 599px) {
+  .main[data-panel="diff"] .panel-col {
+    position: absolute;
+    z-index: 4;
+    inset: 0 var(--space-4) var(--space-4) var(--space-4);
+    width: auto;
+    background: var(--bg-frame);
+    box-shadow: none;
+  }
+  .main[data-panel="diff"] .panel-col > .body {
+    border-left: 0;
+    border-radius: var(--radius-12);
+  }
+  .main[data-panel="diff"] .panel-back {
+    display: inline-flex;
+  }
+  .main[data-panel="diff"] .panel-x,
+  .main[data-panel="diff"] .panel-scrim {
+    display: none;
+  }
+}
+@media (max-width: 560px) {
+  .main[data-panel="diff"] .panel-col {
+    position: fixed;
+    z-index: 6;
+    inset: 0;
+    border-radius: 0;
+  }
+  .main[data-panel="diff"] .panel-col > .body {
+    border-radius: 0;
+  }
+}
+
+.notepad {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.notepad-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  height: var(--top-h);
+  padding: 0 var(--space-12);
+  border-bottom: 1px solid var(--border);
+}
+.notepad-heading {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-6);
+}
+.notepad-title {
+  min-width: 0;
+  margin: 0;
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.notepad-priv {
+  flex: none;
+  font-size: var(--fs-11);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.notepad-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  height: var(--ctl-28);
+  padding: 0 var(--space-8);
+  font-size: var(--fs-12);
+}
+.notepad-input {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  padding: var(--space-12);
+  resize: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-13);
+  line-height: 1.55;
+  color: var(--text);
+}
+.notepad-input:focus-visible {
+  outline: none;
+}
+.notepad-read {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-12);
+  font-size: var(--fs-13);
+  line-height: 1.6;
+  color: var(--text-2);
+}
+.notepad-empty {
+  padding: var(--space-16) var(--space-12);
+}
+.notepad-status {
+  flex: none;
+  font-size: var(--fs-11);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.notepad-status[data-state="error"] {
+  color: var(--danger-text);
+}
+
+/* Tab bar: icon + label, a close x on hover, a rule under the open one; drag to reorder, right-click for the menu. */
+.ptab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 168px;
+  min-width: min(96px, 100%);
+  height: var(--ctl-28);
+  border-radius: var(--radius-6);
+  color: var(--text-3);
+  scroll-snap-align: start;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.ptabs-bar[data-overflow] .ptab {
+  flex: 0 0 var(--ptab-w, 96px);
+  min-width: var(--ptab-w, 96px);
+}
+.ptab:hover {
+  color: var(--text-2);
+  background: var(--hover);
+}
+.ptab[data-active] {
+  color: var(--text);
+  background: var(--active);
+}
+.ptab[data-active]::after {
+  content: "";
+  position: absolute;
+  left: var(--space-8);
+  right: var(--space-8);
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.ptab-main {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  height: 100%;
+  padding: 0 var(--space-4) 0 var(--space-8);
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: var(--fs-13);
+  white-space: nowrap;
+}
+.ptab[data-active] .ptab-main {
+  font-weight: 500;
+}
+.ptab-icon {
+  display: grid;
+  flex: none;
+}
+.ptab-favicon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  object-fit: contain;
+  display: block;
+}
+.ptab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ptab-x {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin-right: var(--space-4);
+  border: 0;
+  border-radius: var(--radius-4);
+  background: none;
+  color: inherit;
+  opacity: 0;
+}
+.ptab:hover .ptab-x,
+.ptab[data-active] .ptab-x,
+.ptab-x:focus-visible {
+  opacity: 1;
+}
+.ptab-x:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.ptab-rename {
+  width: 120px;
+  height: 22px;
+  margin: 0 var(--space-4);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-4);
+  background: var(--bg-frame);
+  color: var(--text);
+  font-size: var(--fs-13);
+}
+.panel-ctx {
+  position: fixed;
+  z-index: 50;
+  min-width: 160px;
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-8);
+  background: var(--bg-frame);
+  box-shadow: var(--shadow-pop);
+}

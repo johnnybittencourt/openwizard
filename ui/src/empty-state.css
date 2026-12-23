@@ -1,0 +1,100 @@
+/* Shared left-aligned empty state: soft icon tile, optional meta badge, title, hint, action. Tokens only, zero idle CPU. */
+.empty-state {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-12);
+  padding: var(--space-20);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  text-align: left;
+  color: var(--text-2);
+}
+.empty-state[data-bare] {
+  border-color: transparent;
+  background: transparent;
+  padding: var(--space-16) var(--space-8);
+}
+.empty-state[data-compact] {
+  gap: var(--space-10);
+  padding: var(--space-12);
+  border-radius: var(--radius-12);
+}
+.empty-state[data-variant="error"] {
+  border-color: color-mix(in srgb, var(--danger) 30%, var(--border-strong));
+  background: color-mix(in srgb, var(--danger) 6%, var(--surface));
+}
+.empty-state-icon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: var(--ctl-36);
+  height: var(--ctl-36);
+  border-radius: var(--radius-12);
+  border: 1px solid var(--border-strong);
+  background: var(--hover);
+  color: var(--text-2);
+}
+.empty-state[data-compact] .empty-state-icon {
+  width: var(--ctl-28);
+  height: var(--ctl-28);
+  border-radius: var(--radius-8);
+}
+.empty-state[data-variant="error"] .empty-state-icon {
+  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger-text);
+}
+.empty-state-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+}
+.empty-state-meta {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--space-8);
+  border-radius: var(--radius-pill);
+  background: var(--hover);
+  color: var(--text-3);
+  font-size: var(--fs-11);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.empty-state-title {
+  margin: 0;
+  font-size: var(--fs-14);
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.4;
+}
+.empty-state[data-compact] .empty-state-title {
+  font-size: var(--fs-13);
+}
+.empty-state[data-variant="error"] .empty-state-title {
+  color: var(--danger-text);
+}
+.empty-state-hint {
+  margin: 0;
+  font-size: var(--fs-13);
+  color: var(--text-3);
+  line-height: 1.45;
+  max-width: 56ch;
+}
+.empty-state[data-compact] .empty-state-hint {
+  font-size: var(--fs-12);
+}
+.empty-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  margin-top: var(--space-8);
+}
+.empty-state-btn {
+  height: var(--ctl-28);
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-12);
+}

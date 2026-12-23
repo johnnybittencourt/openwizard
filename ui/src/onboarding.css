@@ -1,0 +1,17 @@
+/* Import dialog of the first run. Static; tokens only. */
+.onb-scrim { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: var(--space-16); background: var(--scrim); }
+.onb { width: min(620px, 100%); display: flex; flex-direction: column; gap: var(--space-20); padding: var(--space-24) var(--space-32, 32px); border: 1px solid var(--border-strong); border-radius: var(--radius-modal); background: var(--surface-raised); box-shadow: var(--shadow-modal); }
+.onb-head { display: flex; align-items: center; gap: var(--space-10); }
+.onb-brand { font-size: var(--fs-14); font-weight: 600; color: var(--text); }
+.onb-body { display: flex; flex-direction: column; gap: var(--space-12); }
+.onb-body p { margin: 0; }
+.onb-kicker { font-size: var(--fs-11); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); }
+.onb-title { margin: 0; font-size: var(--fs-24); line-height: 1.22; font-weight: 600; letter-spacing: -0.015em; }
+.onb-foot { display: flex; align-items: center; gap: var(--space-8); padding-top: var(--space-12); border-top: 1px solid var(--border); }
+.onb-import-counts { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: var(--space-8); }
+.onb-import-stat { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border); border-radius: var(--radius-8); background: var(--bg-app); }
+.onb-import-stat strong { font-size: var(--fs-16); font-variant-numeric: tabular-nums; }
+.onb-import-acts { display: flex; gap: var(--space-8); margin-top: var(--space-4); }
+.onb-import-prog { display: flex; flex-direction: column; gap: var(--space-6); font-variant-numeric: tabular-nums; }
+.onb-import-done { color: var(--success-text); font-size: var(--fs-13); padding: var(--space-8) var(--space-12); border: 1px solid var(--border); border-radius: var(--radius-8); background: var(--bg-app); font-variant-numeric: tabular-nums; }

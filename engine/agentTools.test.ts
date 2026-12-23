@@ -1,0 +1,678 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  CHANGES_MAX_PATCH_BYTES,
+  FILE_READ_MAX_LINES,
+  TERMINAL_READ_MAX_LINES,
+} from '../shared/agentTools.js'
+import { BRAND } from '../shared/brand.js'
+import { createActions } from './actions.js'
+import { agentToken } from './agentToken.js'
+import { makeApi, type ApiEngine } from './api.js'
+import { fixedClock } from './clock.js'
+import { openDb } from './db.js'
+import { readNotepad, writeNotepad } from './explorer.js'
+import { createGit } from './gitexec.js'
+import { commit, git, testEnv, write } from './gitkit.js'
+import { DEFAULT_SETTINGS, type Attention, type Caps, type EngineKit } from './model.js'
+import { findCli } from './procs.js'
+import { startServer } from './server.js'
+import { command, conversationSnapshot, facts, state, type StoreCtx, usageReport } from './store.js'
+import { createWorkspaceStore } from './workspace.js'
+
+const MCP_SCRIPT = fileURLToPath(new URL('./mcp.js', import.meta.url))
+type Res = { status: number; body: string }
+
+const CAPS: Caps = {
+  verified: true, resume: true, steer: 'restart', interruptAck: true, approvals: true,
+  compact: 'native', usage: 'per_turn', effort: true, process: 'per_lane', respawnOn: [],
+}
+
+async function setup(t: test.TestContext) {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'engine-agent-tools-')))
+  const repoDir = path.join(dir, 'repo')
+  fs.mkdirSync(repoDir, { recursive: true })
+  git(repoDir, 'init', '-q', '-b', 'main')
+  write(repoDir, 'src/app.ts', Array.from({ length: 60 }, (_, i) => `export const line${i + 1} = ${i + 1}`).join('\n') + '\n')
+  write(repoDir, 'src/huge.ts', Array.from({ length: 500 }, (_, i) => `const v${i + 1} = '${'x'.repeat(120)}'`).join('\n') + '\n')
+  write(repoDir, '.env', 'API_SECRET=top-secret-value\n')
+  write(repoDir, 'keys/id_rsa', 'PRIVATE KEY CONTENT\n')
+  write(repoDir, 'bin/raw.bin', Buffer.from([0, 1, 2, 3, 0, 4]))
+  commit(repoDir, 'initial')
+
+  const db = openDb(path.join(dir, 'engine.db'))
+  const clock = fixedClock()
+  const workspace = createWorkspaceStore()
+  const dirs = { data: dir, chats: path.join(dir, 'chats'), worktrees: path.join(dir, 'worktrees') }
+  const gitSvc = createGit({
+    bin: findCli('git'),
+    dataDir: dirs.data,
+    chatsDir: dirs.chats,
+    worktreesDir: dirs.worktrees,
+    home: os.homedir(),
+    env: testEnv(),
+  })
+  const actions = createActions({ db, facts: { action: () => {} } })
+
+  const ctx: StoreCtx = {
+    db, clock, env: {}, chatsDir: dirs.chats, dataDir: dirs.data,
+    settings: () => DEFAULT_SETTINGS,
+    caps: () => CAPS,
+    bin: () => undefined,
+    closing: () => false,
+    mcp: () => [{ name: BRAND.id, command: process.execPath, args: [MCP_SCRIPT], env: {} }],
+  }
+  const kit = {
+    git: gitSvc,
+    actions,
+    dirs,
+    bins: { gh: null },
+    workspace,
+  } as unknown as EngineKit
+  const engine: ApiEngine = {
+    db, clock, kit,
+    command: (c, auth) => command(ctx, c, auth),
+    state: () => state(ctx),
+    snapshot: (id, before) => conversationSnapshot(ctx, id, before),
+    usage: (q) => usageReport(ctx, q),
+  }
+  const api = makeApi(engine)
+  const token = randomBytes(32).toString('base64url')
+  const auth = { authorization: `Bearer ${token}` }
+  fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><title>shell</title>')
+  const { server, port } = await startServer({ port: 0, uiDir: dir, api: api.handle, token, authenticateCookie: api.authenticateCookie })
+
+  t.after(async () => {
+    actions.stopAll()
+    gitSvc.killAll()
+    await gitSvc.drain()
+    api.close()
+    server.close()
+    server.closeAllConnections()
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  })
+
+  /** agent: the call comes from that AI, in that conversation (its own token). */
+  const req = (method: string, p: string, body?: unknown, agent?: [conversationId: string, agentId: string]): Promise<Res> =>
+    new Promise((resolve, reject) => {
+      const payload = body === undefined ? undefined : JSON.stringify(body)
+      http.request({
+        host: '127.0.0.1', port, path: p, method,
+        headers: { host: `127.0.0.1:${port}`, ...auth, ...(agent && { authorization: `Bearer ${agentToken(token, ...agent)}` }), ...(payload ? { 'content-type': 'application/json' } : {}) },
+      }, (res) => {
+        let out = ''
+        res.setEncoding('utf8').on('data', (c: string) => (out += c))
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: out }))
+      }).on('error', reject).end(payload)
+    })
+  const ok = (type: string, payload: unknown, id: string) => {
+    const r = command(ctx, { id, type, payload })
+    assert.ok('receipt' in r && r.receipt.status === 'accepted', JSON.stringify(r))
+  }
+
+  ok('agent.create', { agentId: 'a-ask', name: 'Ana', provider: 'claude', level: 'ask' }, 'cmd-a-ask')
+  ok('agent.create', { agentId: 'a-full', name: 'Bia', provider: 'claude', level: 'full' }, 'cmd-a-full')
+  ok('conversation.create', { conversationId: 'c-ask', agentId: 'a-ask', title: 'Ask Chat', cwd: repoDir }, 'cmd-c-ask')
+  ok('conversation.create', { conversationId: 'c-full', agentId: 'a-full', title: 'Full Chat', cwd: repoDir }, 'cmd-c-full')
+
+  // Seed an active turn for c-ask so attention rows have a valid turn_id FK.
+  ok('message.send', { conversationId: 'c-ask', messageId: 'm-ask-1', text: 'check workspace' }, 'cmd-m-ask')
+  const d = db.prepare('SELECT id, lane FROM deliveries WHERE conversation_id = ?').get('c-ask') as { id: string; lane: string }
+  db.prepare(`UPDATE deliveries SET state = 'starting' WHERE id = ?`).run(d.id)
+  const fx = db.prepare(`INSERT INTO effects (kind, lane, payload, created_at, updated_at) VALUES ('startTurn', ?, ?, 0, 0)`)
+    .run(d.lane, JSON.stringify({ deliveryIds: [d.id], provider: 'claude' }))
+  const claimed = facts(ctx).claimStart(Number(fx.lastInsertRowid))
+  assert.ok(claimed, 'active turn seeded')
+
+  return { dir, repoDir, port, token, auth, db, ctx, workspace, actions, req, ok }
+}
+
+async function waitPendingAttention(db: ReturnType<typeof openDb>, convId: string): Promise<Attention> {
+  for (let i = 0; i < 60; i++) {
+    const row = db.prepare(`SELECT * FROM attention WHERE conversation_id = ? AND state = 'pending'`).get(convId) as Attention | undefined
+    if (row) return row
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  throw new Error('timed out waiting for pending attention row')
+}
+
+test('file_read_open reads visible range, requested range, respects caps, and blocks secret/.git/binary files', async (t) => {
+  const s = await setup(t)
+
+  // No open file yet -> { open: false }.
+  const none = JSON.parse((await s.req('POST', '/api/conversations/c-full/agent/file-open', {})).body) as { open: boolean }
+  assert.equal(none.open, false)
+
+  // Open src/app.ts with visibleLines [10, 15] and selection.
+  s.workspace.setSnapshot('c-full', {
+    panelOpen: true,
+    rev: 1,
+    tabs: [{ id: 'files', kind: 'files', title: 'Arquivos', active: true }],
+    activeTab: {
+      kind: 'files',
+      path: 'src/app.ts',
+      visibleLines: [10, 15],
+      selection: { startLine: 11, startCol: 1, endLine: 11, endCol: 20, text: 'export const line11' },
+    },
+  }, 100)
+
+  const vis = JSON.parse((await s.req('POST', '/api/conversations/c-full/agent/file-open', {})).body) as {
+    open: boolean; path: string; startLine: number; endLine: number; text: string; selection?: { text?: string }
+  }
+  assert.equal(vis.open, true)
+  assert.equal(vis.path, 'src/app.ts')
+  assert.equal(vis.startLine, 10)
+  assert.equal(vis.endLine, 15)
+  assert.ok(vis.text.includes('export const line10 = 10'))
+  assert.ok(vis.text.includes('export const line15 = 15'))
+  assert.equal(vis.selection?.text, 'export const line11')
+
+  // Requested range overrides visibleLines.
+  const custom = JSON.parse((await s.req('POST', '/api/conversations/c-full/agent/file-open', { startLine: 1, endLine: 3 })).body) as {
+    startLine: number; endLine: number; text: string
+  }
+  assert.equal(custom.startLine, 1)
+  assert.equal(custom.endLine, 3)
+  assert.equal(custom.text.split('\n').length, 3)
+
+  // Huge file requested beyond FILE_READ_MAX_LINES is capped.
+  s.workspace.setSnapshot('c-full', {
+    panelOpen: true,
+    rev: 2,
+    tabs: [{ id: 'files', kind: 'files', title: 'Arquivos', active: true }],
+    activeTab: { kind: 'files', path: 'src/huge.ts' },
+  }, 200)
+  const huge = JSON.parse((await s.req('POST', '/api/conversations/c-full/agent/file-open', { startLine: 1, endLine: 500 })).body) as {
+    startLine: number; endLine: number; truncated: boolean
+  }
+  assert.equal(huge.truncated, true)
+  assert.ok(huge.endLine <= FILE_READ_MAX_LINES)
+
+  // Secret files (.env, keys/id_rsa, .git/config) are NEVER returned (403 secret).
+  for (const secretPath of ['.env', 'keys/id_rsa', '.git/config']) {
+    s.workspace.setSnapshot('c-full', {
+      panelOpen: true,
+      rev: 3,
+      tabs: [{ id: 'files', kind: 'files', title: 'Arquivos', active: true }],
+      activeTab: { kind: 'files', path: secretPath },
+    }, 300)
+    const secRes = await s.req('POST', '/api/conversations/c-full/agent/file-open', {})
+    assert.equal(secRes.status, 403, `expected 403 for ${secretPath}`)
+    assert.equal((JSON.parse(secRes.body) as { error: string }).error, 'secret')
+    assert.equal(secRes.body.includes('top-secret-value'), false)
+    assert.equal(secRes.body.includes('PRIVATE KEY'), false)
+  }
+
+  // Binary file returns 415 binary.
+  s.workspace.setSnapshot('c-full', {
+    panelOpen: true,
+    rev: 4,
+    tabs: [{ id: 'files', kind: 'files', title: 'Arquivos', active: true }],
+    activeTab: { kind: 'files', path: 'bin/raw.bin' },
+  }, 400)
+  assert.equal((await s.req('POST', '/api/conversations/c-full/agent/file-open', {})).status, 415)
+})
+
+test('changes_read reads reviewed diff from workspace snapshot, caps large patches, and blocks secret paths', async (t) => {
+  const s = await setup(t)
+
+  // Modify src/app.ts and create a huge diff in src/huge.ts.
+  write(s.repoDir, 'src/app.ts', 'export const changed = true\n')
+  write(s.repoDir, 'src/huge.ts', Array.from({ length: 500 }, (_, i) => `const updated${i + 1} = '${'z'.repeat(120)}'`).join('\n') + '\n')
+
+  // Simulate user reviewing uncommitted changes with src/app.ts selected.
+  s.workspace.setSnapshot('c-full', {
+    panelOpen: true,
+    rev: 1,
+    tabs: [{ id: 'changes', kind: 'changes', title: 'Mudanças', active: true }],
+    activeTab: { kind: 'changes', scope: 'uncommitted', selectedFile: 'src/app.ts' },
+  }, 100)
+
+  const res = JSON.parse((await s.req('POST', '/api/conversations/c-full/agent/changes', {})).body) as {
+    scope: string; files: { path: string }[]; selectedFile: string | null; patch?: { path: string; text: string; cut: boolean }
+  }
+  assert.equal(res.scope, 'uncommitted')
+  assert.ok(res.files.some((f) => f.path === 'src/app.ts'))
+  assert.equal(res.selectedFile, 'src/app.ts')
+  assert.equal(res.patch?.path, 'src/app.ts')
+  assert.ok(res.patch?.text.includes('+export const changed = true'))
+
+  // Large patch is capped at <= CHANGES_MAX_PATCH_BYTES with cut: true.
+  const big = JSON.parse((await s.req('POST', '/api/conversations/c-full/agent/changes', { scope: 'uncommitted', path: 'src/huge.ts' })).body) as {
+    patch?: { path: string; text: string; cut: boolean }
+  }
+  assert.equal(big.patch?.cut, true)
+  assert.ok(Buffer.byteLength(big.patch?.text ?? '', 'utf8') <= CHANGES_MAX_PATCH_BYTES)
+
+  // Requesting patch for a secret path returns 403 secret.
+  const sec = await s.req('POST', '/api/conversations/c-full/agent/changes', { scope: 'uncommitted', path: '.env' })
+  assert.equal(sec.status, 403)
+  assert.equal((JSON.parse(sec.body) as { error: string }).error, 'secret')
+})
+
+test('terminal_send follows conversation access level and terminal_read returns last N <= 400 redacted lines', async (t) => {
+  const s = await setup(t)
+  const secretTok = `ghp_${'a1B2c3D4e5'.repeat(4)}`
+
+  // 1. Under 'ask' ("Perguntar antes"), terminal_send creates a pending approval and waits.
+  const askPromise = s.req('POST', '/api/conversations/c-ask/agent/terminal-send', { command: 'echo approved-ok' })
+  const pending = await waitPendingAttention(s.db, 'c-ask')
+  assert.ok(pending.provider_request_id.startsWith('mcp:'))
+  const detail = JSON.parse(pending.detail) as { tool: string; input: { command: string } }
+  assert.equal(detail.tool, 'terminal_send')
+  assert.equal(detail.input.command, 'echo approved-ok')
+
+  s.ok('attention.answer', { attentionId: pending.id, decision: 'allow' }, 'cmd-allow-term')
+  const askRes = JSON.parse((await askPromise).body) as { ok: boolean; code: number | null; output: string }
+  assert.equal(askRes.ok, true)
+  assert.equal(askRes.code, 0)
+  assert.ok(askRes.output.includes('approved-ok'))
+  // Must NOT enqueue a provider answer effect for mcp:* approvals.
+  const answerEffects = s.db.prepare(`SELECT count(*) n FROM effects WHERE kind = 'answer'`).get() as { n: number }
+  assert.equal(answerEffects.n, 0)
+
+  // 2. Under 'ask', denying terminal_send refuses without running.
+  const denyPromise = s.req('POST', '/api/conversations/c-ask/agent/terminal-send', { command: 'echo should-not-run' })
+  const pendingDeny = await waitPendingAttention(s.db, 'c-ask')
+  s.ok('attention.answer', { attentionId: pendingDeny.id, decision: 'deny' }, 'cmd-deny-term')
+  const denyRes = JSON.parse((await denyPromise).body) as { ok: boolean; error?: string }
+  assert.deepEqual(denyRes, { ok: false, error: 'denied' })
+
+  // 3. Under 'full' access, terminal_send runs directly with zero attention rows, redacts tokens, and terminal_read caps at N <= 400.
+  const scriptCmd = `${JSON.stringify(process.execPath)} -e "for (let i = 1; i <= 500; i++) console.log('line-' + i); console.log('${secretTok}');"`
+  const fullRes = JSON.parse((await s.req('POST', '/api/conversations/c-full/agent/terminal-send', { command: scriptCmd })).body) as {
+    ok: boolean; output: string
+  }
+  assert.equal(fullRes.ok, true)
+  assert.equal(fullRes.output.includes(secretTok), false, 'token must be redacted')
+  assert.ok(fullRes.output.includes('<redacted>'))
+  const fullAttn = s.db.prepare(`SELECT count(*) n FROM attention WHERE conversation_id = 'c-full'`).get() as { n: number }
+  assert.equal(fullAttn.n, 0)
+
+  const readRes = JSON.parse((await s.req('POST', '/api/conversations/c-full/agent/terminal-read', { lines: 999 })).body) as {
+    available: boolean; lines: string[]; truncated: boolean
+  }
+  assert.equal(readRes.available, true)
+  assert.equal(readRes.lines.length, TERMINAL_READ_MAX_LINES)
+  assert.equal(readRes.truncated, true)
+  assert.equal(readRes.lines.join('\n').includes(secretTok), false)
+  assert.ok(readRes.lines.at(-1)?.includes('<redacted>'))
+})
+
+test('notes_read and notes_append: proposal approval in ask mode, direct append in full mode', async (t) => {
+  const s = await setup(t)
+  writeNotepad(s.dir, 'c-ask', 'Initial note\n')
+
+  // notes_read works without approval.
+  const readRes = JSON.parse((await s.req('POST', '/api/conversations/c-ask/agent/notes-read', {})).body) as { text: string }
+  assert.equal(readRes.text, 'Initial note\n')
+
+  // notes_append under 'ask' denied -> notepad unchanged.
+  const denyP = s.req('POST', '/api/conversations/c-ask/agent/notes-append', { text: 'Rejected line' })
+  const attDeny = await waitPendingAttention(s.db, 'c-ask')
+  assert.ok(attDeny.provider_request_id.startsWith('mcp:'))
+  s.ok('attention.answer', { attentionId: attDeny.id, decision: 'deny' }, 'cmd-deny-note')
+  assert.deepEqual(JSON.parse((await denyP).body), { ok: false, error: 'denied' })
+  assert.equal(readNotepad(s.dir, 'c-ask'), 'Initial note\n')
+
+  // notes_append under 'ask' allowed -> appended cleanly with heading.
+  const allowP = s.req('POST', '/api/conversations/c-ask/agent/notes-append', { heading: 'Plan', text: 'Accepted line' })
+  const attAllow = await waitPendingAttention(s.db, 'c-ask')
+  s.ok('attention.answer', { attentionId: attAllow.id, decision: 'allow' }, 'cmd-allow-note')
+  const allowRes = JSON.parse((await allowP).body) as { ok: boolean; appended: boolean }
+  assert.equal(allowRes.ok, true)
+  assert.equal(allowRes.appended, true)
+  assert.ok(readNotepad(s.dir, 'c-ask').includes('## Plan\nAccepted line'))
+
+  // notes_append under 'full' -> appends directly with zero attention rows.
+  const fullRes = JSON.parse((await s.req('POST', '/api/conversations/c-full/agent/notes-append', { text: 'Direct full note' })).body) as {
+    ok: boolean; appended: boolean
+  }
+  assert.equal(fullRes.ok, true)
+  assert.ok(readNotepad(s.dir, 'c-full').includes('Direct full note'))
+  const fullAttn = s.db.prepare(`SELECT count(*) n FROM attention WHERE conversation_id = 'c-full'`).get() as { n: number }
+  assert.equal(fullAttn.n, 0)
+
+  // Empty text rejected (400).
+  assert.equal((await s.req('POST', '/api/conversations/c-full/agent/notes-append', { text: '   ' })).status, 400)
+})
+
+test('MCP stdio server lists few tools to OpenCode, the others through tool_search, and runs them all end-to-end', async (t) => {
+  const s = await setup(t)
+  s.workspace.setSnapshot('c-full', {
+    panelOpen: true,
+    rev: 1,
+    tabs: [{ id: 'files', kind: 'files', title: 'Arquivos', active: true }],
+    activeTab: { kind: 'files', path: 'src/app.ts', visibleLines: [1, 5] },
+  }, 100)
+
+  const child = spawn(process.execPath, [MCP_SCRIPT], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      [`${BRAND.envPrefix}_URL`]: `http://127.0.0.1:${s.port}`,
+      [`${BRAND.envPrefix}_TOKEN`]: s.token,
+      [`${BRAND.envPrefix}_CONVERSATION`]: 'c-full',
+    },
+  })
+  t.after(() => child.kill())
+
+  let buf = ''
+  const pending = new Map<number, (msg: Record<string, unknown>) => void>()
+  child.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
+    buf += chunk
+    for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+      const line = buf.slice(0, i)
+      buf = buf.slice(i + 1)
+      if (!line.trim()) continue
+      const msg = JSON.parse(line) as { id?: number }
+      if (typeof msg.id === 'number') {
+        pending.get(msg.id)?.(msg as Record<string, unknown>)
+        pending.delete(msg.id)
+      }
+    }
+  })
+  let seq = 0
+  const rpc = (method: string, params: Record<string, unknown> = {}) => new Promise<Record<string, unknown>>((resolve, reject) => {
+    const id = ++seq
+    const timer = setTimeout(() => reject(new Error(`rpc timeout: ${method}`)), 10_000)
+    pending.set(id, (m) => { clearTimeout(timer); resolve(m) })
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+  })
+
+  // 1. tools/list only exposes the small core set: OpenCode sends every schema it lists to the model.
+  await rpc('initialize', { clientInfo: { name: 'opencode' } })
+  const list = (await rpc('tools/list')).result as { tools: { name: string }[] }
+  assert.deepEqual(list.tools.map((x) => x.name), ['tool_search', 'workspace_state', 'file_read_open', 'changes_read', 'terminal_read'])
+
+  // 2. tool_search with empty args returns a compact category index of deferred tools.
+  const indexRes = (await rpc('tools/call', { name: 'tool_search', arguments: {} })).result as { content: { text: string }[] }
+  const index = JSON.parse(indexRes.content[0]!.text) as { mode: string; deferredCount: number; categories: Record<string, { name: string }[]> }
+  assert.equal(index.mode, 'index')
+  assert.ok(index.deferredCount >= 20)
+  assert.ok(index.categories.notes?.some((x) => x.name === 'notes_append'))
+  assert.ok(index.categories.terminal?.some((x) => x.name === 'terminal_send'))
+
+  // 3. tool_search by query returns full inputSchema for matching deferred tools.
+  const notesSearch = (await rpc('tools/call', { name: 'tool_search', arguments: { query: 'notes' } })).result as { content: { text: string }[] }
+  const notesFound = JSON.parse(notesSearch.content[0]!.text) as { matches: { name: string; inputSchema: Record<string, unknown> }[] }
+  const appendSchema = notesFound.matches.find((m) => m.name === 'notes_append')
+  assert.ok(appendSchema?.inputSchema, 'notes_append schema returned by tool_search')
+
+  // 4. Eager tool file_read_open works over MCP.
+  const openRes = (await rpc('tools/call', { name: 'file_read_open', arguments: {} })).result as { content: { text: string }[]; isError?: boolean }
+  assert.equal(openRes.isError, undefined)
+  const openBody = JSON.parse(openRes.content[0]!.text) as { open: boolean; path: string; endLine: number }
+  assert.equal(openBody.open, true)
+  assert.equal(openBody.path, 'src/app.ts')
+  assert.equal(openBody.endLine, 5)
+
+  // 5. Deferred tools notes_append + notes_read + terminal_send + terminal_read work directly via tools/call.
+  const appCall = (await rpc('tools/call', { name: 'notes_append', arguments: { text: 'MCP note' } })).result as { isError?: boolean }
+  assert.equal(appCall.isError, undefined)
+  const readCall = (await rpc('tools/call', { name: 'notes_read', arguments: {} })).result as { content: { text: string }[] }
+  assert.ok((JSON.parse(readCall.content[0]!.text) as { text: string }).text.includes('MCP note'))
+
+  const termSend = (await rpc('tools/call', { name: 'terminal_send', arguments: { command: 'echo mcp-term-ok' } })).result as { isError?: boolean }
+  assert.equal(termSend.isError, undefined)
+  const termRead = (await rpc('tools/call', { name: 'terminal_read', arguments: { lines: 10 } })).result as { content: { text: string }[] }
+  assert.ok((JSON.parse(termRead.content[0]!.text) as { lines: string[] }).lines.join('\n').includes('mcp-term-ok'))
+})
+
+test('project chat tools: read_chat (paged), search_chats, cross-project isolation, and open_chat', async (t) => {
+  const s = await setup(t)
+  const dirA = path.join(s.dir, 'proj-a')
+  const dirB = path.join(s.dir, 'proj-b')
+  fs.mkdirSync(dirA, { recursive: true })
+  fs.mkdirSync(dirB, { recursive: true })
+
+  s.ok('conversation.create', { conversationId: 'c-a1', agentId: 'a-full', title: 'Alpha Chat', cwd: dirA }, 'cmd-c-a1')
+  s.ok('project.create', { projectId: 'p-a', name: 'Proj A', conversationId: 'c-a1' }, 'cmd-p-a')
+  s.ok('conversation.create', { conversationId: 'c-a2', agentId: 'a-ask', projectId: 'p-a', title: 'Beta Chat' }, 'cmd-c-a2')
+  s.ok('conversation.create', { conversationId: 'c-b1', agentId: 'a-full', title: 'Other Project Chat', cwd: dirB }, 'cmd-c-b1')
+  s.ok('project.create', { projectId: 'p-b', name: 'Proj B', conversationId: 'c-b1' }, 'cmd-p-b')
+
+  s.ok('message.send', { conversationId: 'c-a2', messageId: 'm-a2-1', text: 'First alpha fact: ZEBRA-1' }, 'cmd-m-a2-1')
+  s.ok('message.send', { conversationId: 'c-a2', messageId: 'm-a2-2', text: 'Second alpha fact: ZEBRA-2' }, 'cmd-m-a2-2')
+  s.ok('message.send', { conversationId: 'c-a2', messageId: 'm-a2-3', text: 'Third alpha fact: ZEBRA-3' }, 'cmd-m-a2-3')
+  s.ok('message.send', { conversationId: 'c-b1', messageId: 'm-b1-1', text: 'Secret other project: ZEBRA-99' }, 'cmd-m-b1-1')
+
+  // 1. Agent in c-a1 reads c-a2 messages (paged, newest last).
+  const page1Res = await s.req('POST', '/api/conversations/c-a1/agent/chat-read', { chat: 'Beta Chat', limit: 2 })
+  assert.equal(page1Res.status, 200)
+  const page1 = JSON.parse(page1Res.body) as {
+    chat: { id: string; projectId: string }; cite: string; messages: { n: number; text: string }[]; hasMore: boolean; nextBefore: number | null
+  }
+  assert.equal(page1.chat.id, 'c-a2')
+  assert.ok(page1.cite.includes('Beta Chat'))
+  assert.equal(page1.messages.length, 2)
+  assert.ok(page1.messages[0]!.text.includes('ZEBRA-2'))
+  assert.ok(page1.messages[1]!.text.includes('ZEBRA-3'))
+  assert.equal(page1.hasMore, true)
+  assert.ok(typeof page1.nextBefore === 'number')
+
+  // Second page (older messages).
+  const page2Res = await s.req('POST', '/api/conversations/c-a1/agent/chat-read', { chat: 'c-a2', limit: 2, before: page1.nextBefore })
+  assert.equal(page2Res.status, 200)
+  const page2 = JSON.parse(page2Res.body) as { messages: { text: string }[]; hasMore: boolean }
+  assert.equal(page2.messages.length, 1)
+  assert.ok(page2.messages[0]!.text.includes('ZEBRA-1'))
+  assert.equal(page2.hasMore, false)
+
+  // 2. Another project's chat is NOT readable.
+  const forbidden = await s.req('POST', '/api/conversations/c-a1/agent/chat-read', { chat: 'c-b1' })
+  assert.equal(forbidden.status, 403)
+  assert.match((JSON.parse(forbidden.body) as { error: string }).error, /outside your project/)
+  assert.equal(forbidden.body.includes('ZEBRA-99'), false)
+  // A title it got wrong: the answer has the real ones, of this project only.
+  const missed = await s.req('POST', '/api/conversations/c-a1/agent/chat-read', { chat: 'the Beta' })
+  assert.deepEqual([missed.status, JSON.parse(missed.body)], [404, { error: 'no chat "the Beta" in this project; it has "Beta Chat" [id c-a2]' }])
+
+  // 3. search_chats finds only same-project messages, never other project's.
+  const searchRes = await s.req('POST', '/api/conversations/c-a1/agent/chat-search', { query: 'ZEBRA' })
+  assert.equal(searchRes.status, 200)
+  const search = JSON.parse(searchRes.body) as { hits: { chatId: string; snippet: string }[] }
+  assert.equal(search.hits.length, 3)
+  assert.ok(search.hits.every((h) => h.chatId === 'c-a2'))
+  assert.equal(searchRes.body.includes('ZEBRA-99'), false)
+
+  // Every word, in any order; and the chat itself, for what left its context.
+  const words = JSON.parse((await s.req('POST', '/api/conversations/c-a2/agent/chat-search', { query: 'zebra-2 fact second' })).body) as { hits: { snippet: string }[] }
+  assert.deepEqual(words.hits.map((h) => h.snippet), ['Second alpha fact: ZEBRA-2'])
+  const own = JSON.parse((await s.req('POST', '/api/conversations/c-a2/agent/chat-read', { chat: 'this', limit: 1 })).body) as { chat: { id: string }; cite?: string }
+  assert.deepEqual([own.chat.id, own.cite], ['c-a2', undefined])
+
+  // 4. open_chat creates a new chat in the same project with the chosen agent and first message.
+  const openRes = await s.req('POST', '/api/conversations/c-a1/agent/chat-open', {
+    agent: 'Ana',
+    title: 'Opened Followup',
+    message: 'Please review the design.',
+  })
+  assert.equal(openRes.status, 200)
+  const opened = JSON.parse(openRes.body) as { ok: boolean; conversationId: string; agentId: string; projectId: string }
+  assert.equal(opened.ok, true)
+  assert.equal(opened.agentId, 'a-ask')
+  assert.equal(opened.projectId, 'p-a')
+  const convRow = s.db.prepare('SELECT project_id, agent_id FROM conversations WHERE id = ?').get(opened.conversationId) as { project_id: string; agent_id: string }
+  assert.equal(convRow.project_id, 'p-a')
+  assert.equal(convRow.agent_id, 'a-ask')
+
+  // 5. A bot called into c-a1 (not its owner) gets no open_chat or delegate_task; the owner still does.
+  for (const route of ['chat-open', 'delegate']) {
+    const r = await s.req('POST', `/api/conversations/c-a1/agent/${route}`, { agent: 'Ana', message: 'x', task: 'x', callerAgent: 'a-ask' })
+    assert.equal(r.status, 403)
+    assert.match(r.body, /not available in a bot call; answer here/)
+  }
+  const mine = await s.req('POST', '/api/conversations/c-a1/agent/chat-open', { agent: 'Ana', message: 'again', callerAgent: 'a-full' })
+  assert.equal(mine.status, 200)
+
+  // 6. post_progress only validates.
+  assert.equal((await s.req('POST', '/api/conversations/c-a1/agent/progress', { text: 'x'.repeat(600) })).status, 400)
+  const prog = await s.req('POST', '/api/conversations/c-a1/agent/progress', { text: 'checking' })
+  assert.equal(prog.status, 200)
+  assert.equal((JSON.parse(prog.body) as { ok: boolean }).ok, true)
+})
+
+test('leader delegate_task runs member agent, enforces "Delega para" edges, supports task_status/task_cancel, and preserves projectId', async (t) => {
+  const s = await setup(t)
+  const dirA = path.join(s.dir, 'proj-team')
+  fs.mkdirSync(dirA, { recursive: true })
+
+  s.ok('agent.create', { agentId: 'a-leader', name: 'Luna', provider: 'claude', level: 'full' }, 'cmd-a-leader')
+  s.ok('agent.create', { agentId: 'a-member', name: 'Apple', provider: 'claude', level: 'full' }, 'cmd-a-member')
+  s.ok('agent.create', { agentId: 'a-outsider', name: 'Rex', provider: 'claude', level: 'full' }, 'cmd-a-outsider')
+  s.ok('conversation.create', { conversationId: 'c-leader', agentId: 'a-leader', title: 'Leader Chat', cwd: dirA }, 'cmd-c-leader')
+  s.ok('project.create', { projectId: 'p-team', name: 'Team Proj', conversationId: 'c-leader' }, 'cmd-p-team')
+  s.ok('project.team', {
+    projectId: 'p-team',
+    team: {
+      leaderId: 'a-leader',
+      members: [
+        { id: 'a-leader', agentId: 'a-leader', name: 'Luna', model: null, level: 'full', role: 'Tech Lead' },
+        { id: 'a-member', agentId: 'a-member', name: 'Apple', model: null, level: 'full', role: 'Tester' },
+        { id: 'a-outsider', agentId: 'a-outsider', name: 'Rex', model: null, level: 'full', role: 'Observer' },
+      ],
+      edges: [{ from: 'a-leader', to: 'a-member' }],
+    },
+  }, 'cmd-team-set')
+
+  // 1. Delegation outside "Delega para" edges is refused (403 delegation_not_allowed).
+  const refused = await s.req('POST', '/api/conversations/c-leader/agent/delegate', {
+    agent: 'Rex',
+    task: 'Do something unauthorized',
+  })
+  assert.equal(refused.status, 403)
+  assert.equal((JSON.parse(refused.body) as { error: string }).error, 'delegation_not_allowed')
+
+  // 2. Leader delegates to Apple (on edge a-leader -> a-member) -> creates delegated chat with Apple in p-team.
+  const delRes = await s.req('POST', '/api/conversations/c-leader/agent/delegate', {
+    agent: 'Apple',
+    title: 'Run tests',
+    task: 'Reply with PONG',
+  })
+  assert.equal(delRes.status, 200)
+  const del = JSON.parse(delRes.body) as { ok: boolean; taskId: string; agentId: string; projectId: string }
+  assert.equal(del.ok, true)
+  assert.equal(del.agentId, 'a-member')
+  assert.equal(del.projectId, 'p-team')
+
+  const taskConv = s.db.prepare('SELECT agent_id, project_id FROM conversations WHERE id = ?').get(del.taskId) as { agent_id: string; project_id: string }
+  assert.equal(taskConv.agent_id, 'a-member')
+  assert.equal(taskConv.project_id, 'p-team')
+
+  // 3. task_status reports the delegated task; task_cancel cancels its queued delivery.
+  const status1 = JSON.parse((await s.req('POST', '/api/conversations/c-leader/agent/task-status', { taskId: del.taskId })).body) as {
+    taskId: string; agentId: string; state: string
+  }
+  assert.equal(status1.taskId, del.taskId)
+  assert.equal(status1.agentId, 'a-member')
+  assert.equal(status1.state, 'working')
+
+  const cancelRes = JSON.parse((await s.req('POST', '/api/conversations/c-leader/agent/task-cancel', { taskId: del.taskId })).body) as {
+    ok: boolean; stopped: boolean
+  }
+  assert.equal(cancelRes.ok, true)
+  assert.equal(cancelRes.stopped, true)
+
+  // 4. Child bot/channel conversation created without explicit projectId inherits parent's projectId (never drops out of project).
+  s.ok('conversation.create', {
+    conversationId: 'c-bot-child',
+    agentId: 'a-member',
+    title: 'Channel Member Bot',
+    channel: JSON.stringify({ of: 'c-leader' }),
+  }, 'cmd-c-bot-child')
+  const childRow = s.db.prepare('SELECT project_id FROM conversations WHERE id = ?').get('c-bot-child') as { project_id: string | null }
+  assert.equal(childRow.project_id, 'p-team')
+
+  // And the bot child's tools can read the project's chats.
+  s.ok('message.send', { conversationId: 'c-leader', messageId: 'm-leader-1', text: 'Project milestone M1' }, 'cmd-m-leader-1')
+  const childRead = await s.req('POST', '/api/conversations/c-bot-child/agent/chat-read', { chat: 'c-leader' })
+  assert.equal(childRead.status, 200)
+  assert.ok(childRead.body.includes('Project milestone M1'))
+
+  // 5. While the leader answers a share guest, what it starts is the guest's: her name on it, so it runs at 'ask' and not at the member's 'full'.
+  s.db.exec(`INSERT INTO devices (id, name, role, session_hash, created_at, last_seen_at) VALUES ('gd', 'Maria', 'member', 'h', 0, 0);
+    INSERT INTO shares (id, kind, target_id, scopes, created_at) VALUES ('s1', 'project', 'p-team', '["view","chat","run"]', 0);
+    INSERT INTO share_people (id, share_id, name, device_id, joined_at) VALUES ('maria', 's1', 'Maria', 'gd', 0);
+    UPDATE messages SET author_device_id = 'gd' WHERE id = 'm-leader-1'`)
+  const start = (conversationId: string) => {
+    const d = s.db.prepare(`SELECT id, lane FROM deliveries WHERE conversation_id = ? AND state = 'queued'`).get(conversationId) as { id: string; lane: string }
+    s.db.prepare(`UPDATE deliveries SET state = 'starting' WHERE id = ?`).run(d.id)
+    const fx = s.db.prepare(`INSERT INTO effects (kind, lane, payload, created_at, updated_at) VALUES ('startTurn', ?, ?, 0, 0)`)
+      .run(d.lane, JSON.stringify({ deliveryIds: [d.id], provider: 'claude' }))
+    return facts(s.ctx).claimStart(Number(fx.lastInsertRowid))!.open.level
+  }
+  assert.equal(start('c-leader'), 'ask')
+  const leader: [string, string] = ['c-leader', 'a-leader']
+  for (const [route, body] of [['delegate', { agent: 'Apple', task: 'Do it' }], ['chat-open', { agent: 'Rex', message: 'Do it' }]] as const) {
+    const r = await s.req('POST', `/api/conversations/c-leader/agent/${route}`, body, leader)
+    const out = JSON.parse(r.body) as { taskId?: string; conversationId?: string; messageId: string }
+    assert.equal((s.db.prepare('SELECT author_device_id d FROM messages WHERE id = ?').get(out.messageId) as { d: string | null }).d, 'gd', route)
+    assert.equal(start(String(out.taskId ?? out.conversationId)), 'ask', route)
+  }
+  // The owner's own turn at 'full' beside hers, in the same chat, lends her nothing.
+  s.db.exec(`INSERT INTO turns (id, delivery_id, lane, agent_id, conversation_id, session_id, provider, kind, level, state, created_at)
+    SELECT 't-owner', delivery_id, 'c-leader:a-member', 'a-member', 'c-leader', session_id, 'claude', 'message', 'full', 'running', created_at + 1 FROM turns WHERE conversation_id = 'c-leader'`)
+  const sent = s.req('POST', '/api/conversations/c-leader/agent/terminal-send', { command: 'echo no' }, leader)
+  const card = await waitPendingAttention(s.db, 'c-leader')
+  assert.notEqual(card.turn_id, 't-owner')
+  s.ok('attention.answer', { attentionId: card.id, decision: 'deny' }, 'cmd-deny-guest')
+  assert.deepEqual(JSON.parse((await sent).body), { ok: false, error: 'denied' })
+
+  // 6. The owner's personal memory: not read in a chat others are in, not written by a guest's request; the owner's own app keeps it.
+  const memory = (method: string, p: string, body?: unknown, agent?: [string, string]) => s.req(method, `/api/memory${p}`, body, agent).then((r) => r.status)
+  assert.equal(await memory('GET', '?agent=', undefined, leader), 403)
+  assert.equal(await memory('POST', '', { text: 'x' }, leader), 403)
+  assert.equal(await memory('GET', '?agent=', undefined, ['c-leader', 'a-member']), 403)
+  assert.equal(await memory('POST', '', { text: 'Prefere pnpm' }, ['c-leader', 'a-member']), 200, 'the owner asked for this one')
+  assert.equal(await memory('GET', '?agent=', undefined, ['c-full', 'a-full']), 200)
+  assert.equal(await memory('GET', '?agent='), 200)
+})
+
+test('delegate_task to members that share the leader\'s agent: each runs as its own node, in the leader\'s folder', async (t) => {
+  const s = await setup(t)
+  const dir = path.join(s.dir, 'opinions')
+  fs.mkdirSync(dir)
+  s.ok('agent.create', { agentId: 'claude', name: 'Claude', provider: 'claude' }, 'k1')
+  s.ok('agent.create', { agentId: 'bot', name: 'Malu', provider: '', persona: '{"template":"writer"}' }, 'k2')
+  s.ok('conversation.create', { conversationId: 'c-lead', agentId: 'claude', cwd: dir, channel: '{"node":"m-lead"}' }, 'k3')
+  s.ok('project.create', { projectId: 'p-op', name: 'Op', conversationId: 'c-lead' }, 'k4')
+  const worktree = path.join(s.dir, 'opinions-branch')
+  s.db.prepare('UPDATE conversations SET cwd = ? WHERE id = ?').run(worktree, 'c-lead')
+  s.ok('project.team', { projectId: 'p-op', team: { leaderId: 'm-lead', members: [
+    { id: 'm-lead', agentId: 'claude', name: 'Quem compara', model: 'sonnet' },
+    { id: 'm-a', agentId: 'claude', name: 'Primeira', model: 'opus' },
+    { id: 'm-b', agentId: 'claude', name: 'Claude', provider: 'codex', role: 'Second voice' },
+    { id: 'm-c', agentId: 'bot' }],
+  edges: ['m-a', 'm-b', 'm-c'].map((to) => ({ from: 'm-lead', to })) } }, 'k5')
+  const ask = async (conv: string, agent: string, wait = false) => {
+    const r = await s.req('POST', `/api/conversations/${conv}/agent/delegate`, { agent, task: 'What do you think?', wait })
+    return { status: r.status, ...JSON.parse(r.body) as { taskId: string; agentName: string; error?: string; message?: string } }
+  }
+  const target = (id: string) => {
+    const r = s.db.prepare('SELECT target FROM deliveries WHERE conversation_id = ?').get(id) as { target: string }
+    const { provider, model } = JSON.parse(r.target) as { provider: string; model: string | null }
+    return [provider, model]
+  }
+
+  const a = await ask('c-lead', 'Primeira')
+  assert.deepEqual([a.agentName, ...target(a.taskId)], ['Primeira', 'claude', 'opus'])
+  // Named like the shared agent: the member called that, not the leader behind it.
+  const b = await ask('c-lead', 'claude')
+  assert.deepEqual([b.agentName, ...target(b.taskId)], ['Claude', 'codex', null])
+  assert.equal((s.db.prepare('SELECT cwd FROM conversations WHERE id = ?').get(b.taskId) as { cwd: string }).cwd, worktree)
+  // The member is a member there: it cannot delegate as if it were the leader.
+  assert.equal((await ask(b.taskId, 'Primeira')).error, 'delegation_not_allowed')
+  // Nobody chose an AI for the bot: the leader is told, and no chat waits for nothing.
+  const none = await ask('c-lead', 'Malu')
+  assert.deepEqual([none.status, none.error], [409, 'member_no_ai'])
+  assert.match(none.message!, /Malu/)
+})

@@ -1,0 +1,416 @@
+/* Home screen as in production: centered hero, composer, full-width heatmap, three small cards. Tokens only, zero idle CPU. */
+
+/* Left-aligned column centered in the page; composer stays centered horizontally inside conversation. */
+.draft {
+  align-items: center;
+  justify-content: flex-start;
+  padding: clamp(28px, 6vh, 64px) var(--space-24) var(--space-32);
+  gap: var(--space-20);
+}
+
+.draft > .hero-box,
+.draft > .cmp,
+.draft > .home-cards {
+  width: 100%;
+  max-width: 760px;
+}
+
+/* Production hero: big centered question, project line under it. */
+.draft .hero-box {
+  align-items: center;
+  text-align: center;
+  gap: var(--space-16);
+  padding-top: clamp(16px, 8vh, 96px);
+}
+
+.draft .hero {
+  font-size: var(--fs-32, 32px);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+
+.draft .hero-sub {
+  margin-top: calc(-1 * var(--space-6));
+}
+
+.draft .cmp,
+.draft .cmp-box,
+.draft .composer {
+  max-width: 760px;
+}
+
+@media (max-width: 599px) {
+  .draft {
+    padding: var(--space-24) var(--space-16) var(--space-24);
+    gap: var(--space-16);
+  }
+}
+
+/* Home stack below the composer */
+.home-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+  text-align: left;
+}
+
+/* Three small cards in a row under the heatmap */
+.home-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-10);
+}
+
+@media (max-width: 599px) {
+  .home-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.home-mini {
+  min-height: 140px;
+  gap: var(--space-8);
+}
+
+.home-open {
+  font-size: var(--fs-12);
+  font-weight: 500;
+  color: var(--text-2);
+  text-decoration: none;
+}
+
+.home-open:hover {
+  color: var(--text);
+}
+
+.home-brain {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-6);
+  min-width: 0;
+  color: var(--text-3);
+  text-decoration: none;
+}
+
+.home-brain-graph {
+  width: 100%;
+  height: 56px;
+}
+
+.home-brain-graph line {
+  stroke: color-mix(in srgb, var(--text) 22%, transparent);
+  stroke-width: 1;
+}
+
+.home-brain-graph circle {
+  fill: color-mix(in srgb, var(--accent) 60%, var(--text-3));
+}
+
+.home-brain-graph circle[data-latest] {
+  fill: var(--accent);
+}
+
+.home-brain-title {
+  max-width: 100%;
+  font-size: var(--fs-12);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-brain-empty {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  text-align: center;
+}
+
+.home-month-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.home-month-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
+.home-month-row dt {
+  color: var(--text-2);
+}
+
+.home-month-row dd {
+  margin: 0;
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-6);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.home-month-row strong {
+  font-weight: 600;
+}
+
+/* Shared surface style: soft surface, one thin border, hairline dividers inside */
+.home-surface {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  min-width: 0;
+  padding: var(--space-16);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-12);
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
+  font-size: var(--fs-13);
+}
+
+.home-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.home-head-left {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.home-title {
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.home-aside {
+  font-size: var(--fs-12);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Month deltas and recent chats inside the small cards */
+.home-stat-delta {
+  font-size: var(--fs-12);
+  color: var(--text-3);
+}
+
+.home-recent {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.home-recent-link {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-12);
+  min-width: 0;
+  padding: var(--space-4) var(--space-6);
+  margin: 0 calc(-1 * var(--space-6));
+  border-radius: var(--radius-6);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  text-decoration: none;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.home-recent-link:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.home-recent-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-recent-time {
+  flex: none;
+  font-size: var(--fs-12);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Heatmap header: legend or hovered/focused day card */
+.home-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-11);
+  color: var(--text-3);
+}
+
+.home-legend-label {
+  padding: 0 2px;
+}
+
+.home-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.home-day-card {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-6);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+
+.home-day-date {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.home-day-sep {
+  color: var(--text-4);
+}
+
+.home-day-detail {
+  color: var(--text-3);
+}
+
+.home-activity-empty {
+  margin: 0;
+  font-size: var(--fs-12);
+  color: var(--text-3);
+}
+
+/* Heatmap grid: 10 px squares with 3 px gaps, month headers, Seg/Qua/Sex labels */
+.home-heatmap-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+  padding-bottom: 2px;
+}
+
+.home-heatmap-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: max-content;
+}
+
+.home-months {
+  display: grid;
+  grid-template-columns: repeat(52, 10px);
+  column-gap: 3px;
+  padding-left: 30px;
+  height: 14px;
+  align-items: end;
+}
+
+.home-month {
+  font-size: var(--fs-11);
+  line-height: 1;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: visible;
+}
+
+.home-heatmap-body {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-6);
+}
+
+.home-weekdays {
+  width: 24px;
+  flex: none;
+  display: grid;
+  grid-template-rows: repeat(7, 10px);
+  row-gap: 3px;
+  align-items: center;
+}
+
+.home-wd {
+  font-size: 10px;
+  line-height: 1;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.home-heatmap {
+  display: grid;
+  grid-template-columns: repeat(52, 10px);
+  column-gap: 3px;
+}
+
+.home-week {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.home-cell {
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  border-radius: 2px;
+  display: block;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: default;
+}
+
+/* Vivid scale: our accent in four steps from faint to strong, over a neutral empty cell; works on both themes. */
+.home-cell[data-level="0"],
+.home-swatch[data-level="0"] {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  border-color: transparent;
+}
+
+.home-cell[data-level="1"],
+.home-swatch[data-level="1"] {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.home-cell[data-level="2"],
+.home-swatch[data-level="2"] {
+  background: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.home-cell[data-level="3"],
+.home-swatch[data-level="3"] {
+  background: color-mix(in srgb, var(--accent) 80%, transparent);
+}
+
+.home-cell[data-level="4"],
+.home-swatch[data-level="4"] {
+  background: var(--accent);
+}
+
+.home-cell[data-active],
+.home-cell:focus-visible {
+  outline: 1.5px solid var(--text);
+  outline-offset: 1px;
+}
+
+.home-cell-future {
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+  border-color: transparent;
+}

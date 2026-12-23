@@ -1,0 +1,894 @@
+// Engine routes for agent workspace MCP tools:
+// - file_read_open: reads the file open in the panel (visible range or requested range) with explorer SECRET rules
+// - changes_read: reads the diff the person is reviewing (scope, files, capped patch of one file)
+// - terminal_read: reads the last N <= 400 redacted lines of the conversation's terminal output
+// - terminal_send: runs a command in the project terminal, gated by conversation access level
+// - notes_read / notes_append: reads or proposes appending to the conversation's notepad
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import {
+  appendNotesText,
+  BOT_CALL_REFUSAL,
+  CHANGES_MAX_FILES,
+  CHANGES_MAX_PATCH_BYTES,
+  clampTerminalTimeout,
+  NOTES_APPEND_MAX_CHARS,
+  NOTES_READ_MAX_CHARS,
+  requiresNotesAppendApproval,
+  requiresTerminalApproval,
+  sliceLinesCapped,
+  tailLinesCapped,
+  TERMINAL_SEND_MAX_CMD_CHARS,
+} from '../shared/agentTools.js'
+import { isSystemBrowserCommand } from '../shared/browserControl.js'
+import {
+  channelNode,
+  channelPeerNodeId,
+  childrenOf,
+  isTeamLeader,
+  memberId,
+  parseTeam,
+  resolveAgentInTeam,
+  resolveTeam,
+} from '../shared/team.js'
+import type { TeamMember } from '../shared/views.js'
+import type { Route, RouteCtx } from './api.js'
+import { relTo } from './checkpoint.js'
+import { systemClock } from './clock.js'
+import { onCommit, tx } from './db.js'
+import { CAPS, readAgentChanges } from './diff.js'
+import { isHiddenPath, MAX_NOTEPAD, readNotepad, resolveProjectRoot, writeNotepad } from './explorer.js'
+import { DEFAULT_SETTINGS, MS, KV, type Agent, type Attention, type Conversation, type Level, type Message, type Settings, type Turn } from './model.js'
+import { redact } from './redact.js'
+import { ACTIVE, attentionView, callerTurn, conv, emit, getAgent, getConv, getPersonalTeam, getProject, insert, isObj, kvGet, many, one, within } from './rows.js'
+import { answeredAhead } from './store.js'
+import { say } from './say.js'
+
+export function conversationLevel(c: RouteCtx, conversationId: string, agentId: string): Level {
+  const turn = callerTurn(c.db, c.caller, conversationId)
+  if (turn) return turn.level
+  const agent = getAgent(c.db, agentId)
+  if (!agent) return 'ask'
+  const convRow = getConv(c.db, conversationId)
+  const projectTeam = convRow?.project_id ? parseTeam(getProject(c.db, convRow.project_id)?.team) : null
+  return resolveAgentInTeam(agent, convRow?.project_id ?? null, projectTeam, getPersonalTeam(c.db),
+    null, null, channelNode(convRow?.channel)).level
+}
+
+/**
+ * Inserts a pending `attention` approval row with `provider_request_id = "mcp:<id>"` and waits
+ * until the person allows/denies it (or it expires/cancels). Never enqueues a provider `answer` effect.
+ */
+export async function requestMcpApproval(
+  c: RouteCtx,
+  conversationId: string,
+  opts: { tool: string; summary: string; input: Record<string, unknown>; level: Level },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const turnId = callerTurn(c.db, c.caller, conversationId)?.id ?? one<{ id: string }>(
+    c.db,
+    'SELECT id FROM turns WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1',
+    conversationId,
+  )?.id
+  if (!turnId) return { ok: false, error: 'approval_unavailable' }
+  if (answeredAhead(c.db, turnId, { summary: opts.summary, detail: { tool: opts.tool, input: opts.input } })) return { ok: true }
+
+  const savedSettings = kvGet<Partial<Settings>>(c.db, KV.settings)
+  const ttlMs = typeof savedSettings?.attentionTtlMs === 'number' && savedSettings.attentionTtlMs > 0
+    ? savedSettings.attentionTtlMs
+    : DEFAULT_SETTINGS.attentionTtlMs
+  const now = c.now()
+  const expiresAt = now + Math.min(ttlMs, MS.toolAsk)
+  const id = randomUUID()
+
+  tx(c.db, () => {
+    insert(c.db, 'attention', {
+      id,
+      turn_id: turnId,
+      conversation_id: conversationId,
+      kind: 'approval',
+      provider_request_id: `mcp:${id}`,
+      summary: opts.summary,
+      options: '[]',
+      detail: JSON.stringify({ tool: opts.tool, input: opts.input }),
+      level: opts.level,
+      state: 'pending',
+      expires_at: expiresAt,
+      created_at: now,
+      tool_id: null,
+    })
+    const row = one<Attention>(c.db, 'SELECT * FROM attention WHERE id = ?', id)!
+    emit({ db: c.db, clock: c.engine.clock ?? systemClock, now }, conv(conversationId), 'attention.changed', {
+      attention: attentionView(row),
+    })
+  })
+
+  return new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+    let settled = false
+    const finish = (res: { ok: true } | { ok: false; error: string }) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      off()
+      resolve(res)
+    }
+    const check = () => {
+      let row: Pick<Attention, 'state' | 'decision'> | undefined
+      try {
+        row = one<Pick<Attention, 'state' | 'decision'>>(c.db, 'SELECT state, decision FROM attention WHERE id = ?', id)
+      } catch {
+        return finish({ ok: false, error: 'cancelled' })
+      }
+      if (!row) return finish({ ok: false, error: 'cancelled' })
+      if (row.state === 'answered') {
+        finish(row.decision === 'allow' ? { ok: true } : { ok: false, error: 'denied' })
+      } else if (row.state === 'expired' || row.state === 'cancelled') {
+        finish({ ok: false, error: row.state })
+      }
+    }
+    const off = onCommit(c.db, check)
+    const timer = setTimeout(() => {
+      try {
+        const curNow = c.now()
+        tx(c.db, () => {
+          const r = one<Attention>(c.db, 'SELECT * FROM attention WHERE id = ? AND state = ?', id, 'pending')
+          if (!r) return
+          c.db.prepare(`UPDATE attention SET state = 'expired', closed_at = ? WHERE id = ? AND state = 'pending'`).run(curNow, id)
+          const updated = one<Attention>(c.db, 'SELECT * FROM attention WHERE id = ?', id)!
+          emit({ db: c.db, clock: c.engine.clock ?? systemClock, now: curNow }, conv(conversationId), 'attention.changed', {
+            attention: attentionView(updated),
+          })
+        })
+      } catch {
+        // db may already be closed
+      }
+      finish({ ok: false, error: 'expired' })
+    }, Math.max(100, ttlMs))
+    timer.unref?.()
+    check()
+  })
+}
+
+const optStr = (v: unknown, max: number): string | undefined => {
+  if (typeof v !== 'string') return undefined
+  const s = v.trim().slice(0, max)
+  return s || undefined
+}
+
+const VALID_SCOPES = new Set(['last', 'turn', 'tool', 'conversation', 'uncommitted'])
+const CHAT_READ_DEFAULT_LIMIT = 30
+const CHAT_READ_MAX_LIMIT = 100
+const CHAT_READ_MAX_BYTES = 24 * 1024
+const CHAT_READ_MSG_MAX_CHARS = 4_000
+const CHAT_SEARCH_DEFAULT_LIMIT = 20
+const CHAT_SEARCH_MAX_LIMIT = 50
+const CHAT_SEARCH_SNIPPET_CHARS = 240
+const TASK_REPLY_MAX_CHARS = 8_000
+
+function workerParentOf(channel: string | null | undefined): string | null {
+  if (!channel) return null
+  try {
+    const raw: unknown = JSON.parse(channel)
+    if (isObj(raw) && typeof raw.worker_of === 'string' && raw.worker_of) return raw.worker_of
+  } catch {
+    // ignore invalid JSON
+  }
+  return null
+}
+
+function isReadOnlyAgent(c: RouteCtx, agentId: string): boolean {
+  const agent = getAgent(c.db, agentId)
+  if (!agent) return true
+  const st = c.engine.state()
+  const prov = st.providers.find((p) => p.id === agent.provider)
+  return prov?.caps.chatOnly === true
+}
+
+function routineConvIds(c: RouteCtx): Set<string> {
+  const rows = many<{ conversation_id: string }>(c.db, 'SELECT conversation_id FROM routines')
+  return new Set(rows.map((r) => r.conversation_id))
+}
+
+function findProjectChat(c: RouteCtx, me: Conversation, key: string): { ok: true; chat: Conversation } | { ok: false; status: number; error: string } {
+  const trimmed = key.trim()
+  if (!trimmed) return { ok: false, status: 400, error: 'bad_request' }
+  if (trimmed.toLowerCase() === 'this' || trimmed === me.id) return { ok: true, chat: me }
+  const routines = routineConvIds(c)
+  const byId = getConv(c.db, trimmed)
+  if (byId && !byId.deleted_at && !byId.archived_at && !routines.has(byId.id)) {
+    if (byId.project_id !== me.project_id) return { ok: false, status: 403, error: 'that chat is outside your project' }
+    return { ok: true, chat: byId }
+  }
+  const sameProject = me.project_id !== null
+    ? many<Conversation>(c.db, 'SELECT * FROM conversations WHERE project_id = ? AND archived_at IS NULL AND deleted_at IS NULL', me.project_id)
+    : many<Conversation>(c.db, 'SELECT * FROM conversations WHERE project_id IS NULL AND archived_at IS NULL AND deleted_at IS NULL')
+  const lower = trimmed.toLowerCase()
+  const byTitle = sameProject.find((x) => !routines.has(x.id) && x.title.toLowerCase() === lower)
+  if (byTitle) return { ok: true, chat: byTitle }
+  // The agent reads this: with the real titles in hand it asks again for the right one.
+  const others = sameProject.filter((x) => x.id !== me.id && !routines.has(x.id)).slice(0, 20).map((x) => `"${x.title}" [id ${x.id}]`)
+  return { ok: false, status: 404, error: `no chat "${trimmed.slice(0, 80)}" in this project${others.length ? `; it has ${others.join(', ')}` : ''}` }
+}
+
+function resolveActiveAgent(c: RouteCtx, key: string): Agent | null {
+  const trimmed = key.trim()
+  if (!trimmed) return null
+  const byId = getAgent(c.db, trimmed)
+  if (byId && !byId.archived_at) return byId
+  const all = many<Agent>(c.db, 'SELECT * FROM agents WHERE archived_at IS NULL')
+  const lower = trimmed.toLowerCase()
+  return all.find((a) => a.name.toLowerCase() === lower) ?? null
+}
+
+function snippetAround(text: string, query: string, words: string[]): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  if (clean.length <= CHAT_SEARCH_SNIPPET_CHARS) return clean
+  const low = clean.toLowerCase()
+  const idx = [query, ...words].map((x) => low.indexOf(x.toLowerCase())).find((i) => i >= 0) ?? -1
+  if (idx < 0) return clean.slice(0, CHAT_SEARCH_SNIPPET_CHARS)
+  const half = Math.floor(CHAT_SEARCH_SNIPPET_CHARS / 2)
+  const start = Math.max(0, idx - half)
+  const end = Math.min(clean.length, start + CHAT_SEARCH_SNIPPET_CHARS)
+  return `${start > 0 ? '…' : ''}${clean.slice(start, end)}${end < clean.length ? '…' : ''}`
+}
+
+function execCommand(c: RouteCtx, type: string, payload: Record<string, unknown>): { ok: true; result: Record<string, unknown> } | { ok: false; error: string } {
+  const res = c.engine.command({ id: randomUUID(), type, payload }, c.caller) // with who asks: a guest's request stays a guest's
+  if ('receipt' in res && res.receipt.status === 'accepted') {
+    return { ok: true, result: res.receipt.result ?? {} }
+  }
+  const code = 'receipt' in res ? (res.receipt.error?.code ?? 'failed') : res.error
+  return { ok: false, error: code }
+}
+
+function summarizeTask(c: RouteCtx, row: Conversation): Record<string, unknown> {
+  const active = one<Turn>(c.db, `SELECT * FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE} ORDER BY created_at DESC LIMIT 1`, row.id)
+  const queued = one<{ n: number }>(c.db, `SELECT count(*) n FROM deliveries WHERE conversation_id = ? AND state IN ('queued','starting','running')`, row.id)?.n ?? 0
+  const lastTurn = one<Pick<Turn, 'state' | 'end_reason'>>(c.db, 'SELECT state, end_reason FROM turns WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1', row.id)
+  const state = active || queued > 0
+    ? 'working'
+    : lastTurn?.state === 'failed'
+      ? 'failed'
+      : lastTurn?.state === 'interrupted' || lastTurn?.end_reason === 'stopped'
+        ? 'cancelled'
+        : 'done'
+  const lastReply = one<Pick<Message, 'text' | 'n'>>(
+    c.db,
+    `SELECT text, n FROM messages WHERE conversation_id = ? AND author = 'agent' AND kind = 'text' AND status = 'done' AND deleted_batch IS NULL ORDER BY n DESC LIMIT 1`,
+    row.id,
+  )
+  const ag = getAgent(c.db, row.agent_id)
+  return {
+    taskId: row.id,
+    title: row.title,
+    agentId: row.agent_id,
+    agentName: ag?.name ?? row.agent_id,
+    projectId: row.project_id,
+    state,
+    reply: lastReply ? lastReply.text.slice(0, TASK_REPLY_MAX_CHARS) : null,
+  }
+}
+
+export const agentToolRoutes: Route[] = [
+  // --- file_read_open ---------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/file-open$/,
+    async run(c, _req, _url, m, body) {
+      const id = m[1]!
+      if (!getConv(c.db, id)) return { status: 404, body: { error: 'not_found' } }
+      const b = isObj(body) ? body : {}
+
+      const snap = c.workspace?.getSnapshot(id) ?? null
+      const activeFiles = snap?.activeTab?.kind === 'files' ? snap.activeTab : null
+      const openDesc = activeFiles?.path ? activeFiles : snap?.openFile ?? null
+      if (!openDesc?.path) {
+        return { status: 200, body: { open: false } }
+      }
+
+      const rel = openDesc.path.replace(/\\/g, '/').replace(/^\/+/, '')
+      if (!rel || path.isAbsolute(openDesc.path) || rel.split('/').includes('..')) {
+        return { status: 400, body: { error: 'bad_path' } }
+      }
+      // Explorer SECRET rules: secret files and .git are never returned.
+      if (isHiddenPath(rel)) return { status: 403, body: { error: 'secret' } }
+
+      const top = await resolveProjectRoot(c, id)
+      if (typeof top !== 'string') return top
+
+      let file: string
+      try {
+        file = fs.realpathSync.native(path.join(top, rel))
+      } catch {
+        return { status: 404, body: { error: 'missing' } }
+      }
+      if (!within(file, top)) return { status: 400, body: { error: 'bad_path' } }
+      const resolvedRel = relTo(top, file) ?? ''
+      if (isHiddenPath(resolvedRel)) return { status: 403, body: { error: 'secret' } }
+
+      const st = fs.statSync(file)
+      if (!st.isFile()) return { status: 404, body: { error: 'missing' } }
+      if (st.size > CAPS.file) return { status: 413, body: { error: 'too_big' } }
+
+      const buf = fs.readFileSync(file)
+      if (buf.subarray(0, CAPS.binarySniff).includes(0)) return { status: 415, body: { error: 'binary' } }
+
+      const sliced = sliceLinesCapped(buf.toString('utf8'), {
+        startLine: b.startLine,
+        endLine: b.endLine,
+        fallbackRange: openDesc.visibleLines ?? null,
+      })
+
+      return {
+        status: 200,
+        body: {
+          open: true,
+          path: rel,
+          ...sliced,
+          ...(openDesc.visibleLines ? { visibleLines: openDesc.visibleLines } : {}),
+          ...(openDesc.selection ? { selection: openDesc.selection } : {}),
+        },
+      }
+    },
+  },
+
+  // --- changes_read -----------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/changes$/,
+    async run(c, _req, _url, m, body) {
+      const id = m[1]!
+      const conversation = getConv(c.db, id)
+      if (!conversation) return { status: 404, body: { error: 'not_found' } }
+      const b = isObj(body) ? body : {}
+
+      const snap = c.workspace?.getSnapshot(id) ?? null
+      const activeChanges = snap?.activeTab?.kind === 'changes' ? snap.activeTab : null
+
+      const rawScope = optStr(b.scope, 32)
+      if (rawScope && !VALID_SCOPES.has(rawScope)) return { status: 400, body: { error: 'bad_query' } }
+      const scope = (rawScope ?? activeChanges?.scope ?? 'uncommitted') as 'last' | 'turn' | 'tool' | 'conversation' | 'uncommitted'
+      const turnId = optStr(b.turnId, 128) ?? (rawScope ? undefined : activeChanges?.turnId)
+      const toolId = optStr(b.toolId, 128)
+      const requestedPath = b.path === null ? undefined : (optStr(b.path, 400) ?? (b.path === undefined ? activeChanges?.selectedFile ?? undefined : undefined))
+      const ws = b.ws === true
+
+      const res = await readAgentChanges(c, { id: conversation.id, cwd: conversation.cwd }, {
+        scope,
+        turnId,
+        toolId,
+        path: requestedPath,
+        ws,
+        maxFiles: CHANGES_MAX_FILES,
+        maxPatchBytes: CHANGES_MAX_PATCH_BYTES,
+      })
+      if ('status' in res) return res
+      return {
+        status: 200,
+        body: {
+          ...res,
+          selectedFile: requestedPath ?? null,
+        },
+      }
+    },
+  },
+
+  // --- terminal_read ----------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/terminal-read$/,
+    async run(c, _req, _url, m, body) {
+      const id = m[1]!
+      if (!getConv(c.db, id)) return { status: 404, body: { error: 'not_found' } }
+      const b = isObj(body) ? body : {}
+      const requestedAction = optStr(b.action, 64)
+      const snap = c.workspace?.getSnapshot(id) ?? null
+      const activeTerm = snap?.activeTab?.kind === 'terminal' ? snap.activeTab : null
+
+      let live = c.actions?.latestOutput(id, requestedAction ?? activeTerm?.action) ?? null
+      if (!live && !requestedAction && activeTerm?.action) {
+        live = c.actions?.latestOutput(id) ?? null
+      }
+
+      if (live) {
+        const tailed = tailLinesCapped(redact(live.text), b.lines)
+        return {
+          status: 200,
+          body: {
+            available: true,
+            source: live.source,
+            ...(live.action ? { action: live.action } : {}),
+            command: live.command,
+            running: live.running,
+            code: live.code,
+            ...tailed,
+          },
+        }
+      }
+
+      if (activeTerm && activeTerm.lines.length > 0) {
+        const tailed = tailLinesCapped(redact(activeTerm.lines.join('\n')), b.lines)
+        return {
+          status: 200,
+          body: {
+            available: true,
+            source: 'snapshot',
+            ...(activeTerm.action ? { action: activeTerm.action } : {}),
+            running: activeTerm.running,
+            ...tailed,
+          },
+        }
+      }
+
+      return {
+        status: 200,
+        body: { available: false, lines: [], totalLines: 0, truncated: false },
+      }
+    },
+  },
+
+  // --- terminal_send ----------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/terminal-send$/,
+    async run(c, _req, _url, m, body) {
+      const id = m[1]!
+      const conversation = getConv(c.db, id)
+      if (!conversation) return { status: 404, body: { error: 'not_found' } }
+      if (!c.actions) return { status: 503, body: { error: 'unavailable' } }
+      if (!isObj(body) || typeof body.command !== 'string') return { status: 400, body: { error: 'bad_request' } }
+
+      const command = body.command.trim()
+      if (!command || command.length > TERMINAL_SEND_MAX_CMD_CHARS) {
+        return { status: 400, body: { error: 'bad_request' } }
+      }
+      if (isSystemBrowserCommand(command)) {
+        return { status: 200, body: { ok: false, error: 'use_in_app_browser' } }
+      }
+      try {
+        if (!fs.statSync(conversation.cwd).isDirectory()) return { status: 400, body: { error: 'cwd_unavailable' } }
+      } catch {
+        return { status: 400, body: { error: 'cwd_unavailable' } }
+      }
+
+      const level = conversationLevel(c, id, conversation.agent_id)
+      if (requiresTerminalApproval(level)) {
+        const approval = await requestMcpApproval(c, id, {
+          tool: 'terminal_send',
+          summary: command.slice(0, 200),
+          input: { command, cwd: conversation.cwd },
+          level,
+        })
+        if (!approval.ok) return { status: 200, body: { ok: false, error: approval.error } }
+      }
+
+      const timeoutMs = clampTerminalTimeout(body.timeoutMs)
+      const run = await c.actions.runCommand(id, conversation.cwd, command, { timeoutMs })
+      if ('error' in run) return { status: 200, body: { ok: false, error: run.error } }
+
+      const tailed = tailLinesCapped(run.output, 400)
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          command: run.command,
+          state: run.state,
+          code: run.code,
+          timedOut: run.timedOut,
+          output: tailed.lines.join('\n'),
+          truncated: run.truncated || tailed.truncated,
+        },
+      }
+    },
+  },
+
+  // --- notes_read -------------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/notes-read$/,
+    async run(c, _req, _url, m) {
+      const id = m[1]!
+      if (!getConv(c.db, id)) return { status: 404, body: { error: 'not_found' } }
+      const full = readNotepad(c.dirs.data, id)
+      const truncated = full.length > NOTES_READ_MAX_CHARS
+      return {
+        status: 200,
+        body: {
+          text: truncated ? full.slice(0, NOTES_READ_MAX_CHARS) : full,
+          totalChars: full.length,
+          truncated,
+        },
+      }
+    },
+  },
+
+  // --- notes_append -----------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/notes-append$/,
+    async run(c, _req, _url, m, body) {
+      const id = m[1]!
+      const conversation = getConv(c.db, id)
+      if (!conversation) return { status: 404, body: { error: 'not_found' } }
+      if (!isObj(body) || typeof body.text !== 'string') return { status: 400, body: { error: 'bad_request' } }
+
+      const text = body.text.trim()
+      if (!text) return { status: 400, body: { error: 'empty' } }
+      if (text.length > NOTES_APPEND_MAX_CHARS) return { status: 413, body: { error: 'too_large' } }
+      const heading = optStr(body.heading, 200)
+
+      const previewNext = appendNotesText(readNotepad(c.dirs.data, id), text, heading)
+      if (Buffer.byteLength(previewNext, 'utf8') > MAX_NOTEPAD) {
+        return { status: 413, body: { error: 'too_large' } }
+      }
+
+      const level = conversationLevel(c, id, conversation.agent_id)
+      if (requiresNotesAppendApproval(level)) {
+        const approval = await requestMcpApproval(c, id, {
+          tool: 'notes_append',
+          summary: heading ? say('say.ask.note', { name: heading }) : say('say.ask.noteInChat'),
+          input: { ...(heading ? { heading } : {}), text: text.slice(0, 1_000) },
+          level,
+        })
+        if (!approval.ok) return { status: 200, body: { ok: false, error: approval.error } }
+      }
+
+      const latest = readNotepad(c.dirs.data, id)
+      const next = appendNotesText(latest, text, heading)
+      writeNotepad(c.dirs.data, id, next)
+      return {
+        status: 200,
+        body: { ok: true, appended: true, chars: next.length },
+      }
+    },
+  },
+
+  // --- read_chat --------------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/chat-read$/,
+    async run(c, _req, _url, m, body) {
+      const id = m[1]!
+      const me = getConv(c.db, id)
+      if (!me || me.archived_at || me.deleted_at) return { status: 404, body: { error: 'not_found' } }
+      if (!isObj(body) || typeof body.chat !== 'string') return { status: 400, body: { error: 'bad_request' } }
+
+      const found = findProjectChat(c, me, body.chat)
+      if (!found.ok) return { status: found.status, body: { error: found.error } }
+      const target = found.chat
+
+      const rawLimit = typeof body.limit === 'number' && Number.isFinite(body.limit) ? Math.floor(body.limit) : CHAT_READ_DEFAULT_LIMIT
+      const limit = Math.max(1, Math.min(CHAT_READ_MAX_LIMIT, rawLimit))
+      const before = typeof body.before === 'number' && Number.isFinite(body.before) ? Math.floor(body.before) : null
+
+      const rows = before !== null
+        ? many<Message>(
+            c.db,
+            `SELECT * FROM messages WHERE conversation_id = ? AND deleted_batch IS NULL AND kind = 'text' AND n < ? ORDER BY n DESC LIMIT ?`,
+            target.id, before, limit + 1,
+          )
+        : many<Message>(
+            c.db,
+            `SELECT * FROM messages WHERE conversation_id = ? AND deleted_batch IS NULL AND kind = 'text' ORDER BY n DESC LIMIT ?`,
+            target.id, limit + 1,
+          )
+
+      const hasMore = rows.length > limit
+      const pageDesc = hasMore ? rows.slice(0, limit) : rows
+      const agentNames = new Map<string, string>(
+        many<Pick<Agent, 'id' | 'name'>>(c.db, 'SELECT id, name FROM agents').map((a) => [a.id, a.name]),
+      )
+
+      const keptDesc: { n: number; id: string; author: string; agentId: string | null; agentName: string | null; text: string; createdAt: number }[] = []
+      let usedBytes = 0
+      let truncated = false
+      for (const msg of pageDesc) {
+        const text = msg.text.length > CHAT_READ_MSG_MAX_CHARS ? `${msg.text.slice(0, CHAT_READ_MSG_MAX_CHARS)}…` : msg.text
+        const bytes = Buffer.byteLength(text, 'utf8')
+        if (keptDesc.length > 0 && usedBytes + bytes > CHAT_READ_MAX_BYTES) {
+          truncated = true
+          break
+        }
+        usedBytes += bytes
+        if (msg.text.length > CHAT_READ_MSG_MAX_CHARS) truncated = true
+        keptDesc.push({
+          n: msg.n,
+          id: msg.id,
+          author: msg.author,
+          agentId: msg.agent_id,
+          agentName: msg.agent_id ? (agentNames.get(msg.agent_id) ?? null) : null,
+          text,
+          createdAt: msg.created_at,
+        })
+      }
+      const messages = keptDesc.reverse()
+      const nextBefore = hasMore && messages.length > 0 ? messages[0]!.n : null
+
+      return {
+        status: 200,
+        body: {
+          chat: {
+            id: target.id,
+            title: target.title,
+            agentId: target.agent_id,
+            agentName: agentNames.get(target.agent_id) ?? target.agent_id,
+            projectId: target.project_id,
+          },
+          ...(target.id !== me.id && { cite: `Name this chat in your reply: (from \u201c${target.title}\u201d)` }),
+          messages,
+          hasMore,
+          nextBefore,
+          truncated,
+        },
+      }
+    },
+  },
+
+  // --- search_chats -----------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/chat-search$/,
+    async run(c, _req, _url, m, body) {
+      const id = m[1]!
+      const me = getConv(c.db, id)
+      if (!me || me.archived_at || me.deleted_at) return { status: 404, body: { error: 'not_found' } }
+      if (!isObj(body) || typeof body.query !== 'string') return { status: 400, body: { error: 'bad_request' } }
+
+      const query = body.query.trim()
+      if (!query) return { status: 400, body: { error: 'bad_request' } }
+      const rawLimit = typeof body.limit === 'number' && Number.isFinite(body.limit) ? Math.floor(body.limit) : CHAT_SEARCH_DEFAULT_LIMIT
+      const limit = Math.max(1, Math.min(CHAT_SEARCH_MAX_LIMIT, rawLimit))
+      const routines = routineConvIds(c)
+
+      type HitRow = { conversation_id: string; title: string; n: number; author: string; text: string; created_at: number }
+      const words = [...new Set(query.split(/\s+/))].slice(0, 12) // every word, in any order
+      const rows = many<HitRow>(
+        c.db,
+        `SELECT m.conversation_id, c.title, m.n, m.author, m.text, m.created_at
+         FROM messages m JOIN conversations c ON c.id = m.conversation_id
+         WHERE c.project_id IS ? AND c.archived_at IS NULL AND c.deleted_at IS NULL
+           AND m.deleted_batch IS NULL AND m.kind = 'text' ${'AND instr(lower(m.text), lower(?)) > 0 '.repeat(words.length)}
+         ORDER BY m.created_at DESC, m.n DESC LIMIT ?`,
+        me.project_id, ...words, limit + routines.size,
+      )
+
+      const hits = rows
+        .filter((r) => r.conversation_id === me.id || !routines.has(r.conversation_id))
+        .slice(0, limit)
+        .map((r) => ({
+          chatId: r.conversation_id,
+          chatTitle: r.title,
+          n: r.n,
+          author: r.author,
+          snippet: snippetAround(r.text, query, words),
+          createdAt: r.created_at,
+        }))
+
+      return { status: 200, body: { query, hits } }
+    },
+  },
+
+  // --- post_progress: the text shows as the tool step in the bot's bubble; no extra message row --------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/progress$/,
+    async run(_c, _req, _url, _m, body) {
+      const text = isObj(body) && typeof body.text === 'string' ? body.text.trim() : ''
+      if (!text || text.length > 500) return { status: 400, body: { error: 'text must be 1 to 500 characters' } }
+      return { status: 200, body: { ok: true } }
+    },
+  },
+
+  // --- open_chat --------------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/chat-open$/,
+    async run(c, _req, _url, m, body) {
+      const id = m[1]!
+      const me = getConv(c.db, id)
+      if (!me || me.archived_at || me.deleted_at) return { status: 404, body: { error: 'not_found' } }
+      if (isReadOnlyAgent(c, me.agent_id)) return { status: 403, body: { error: 'read_only' } }
+      if (isObj(body) && typeof body.callerAgent === 'string' && body.callerAgent !== me.agent_id) {
+        return { status: 403, body: { error: BOT_CALL_REFUSAL } }
+      }
+      if (!isObj(body) || typeof body.agent !== 'string' || typeof body.message !== 'string') {
+        return { status: 400, body: { error: 'bad_request' } }
+      }
+
+      const message = body.message.trim()
+      if (!message) return { status: 400, body: { error: 'empty' } }
+      const targetAgent = resolveActiveAgent(c, body.agent)
+      if (!targetAgent) return { status: 404, body: { error: 'agent_not_found' } }
+
+      const title = optStr(body.title, 200) ?? targetAgent.name
+      const conversationId = randomUUID()
+      const created = execCommand(c, 'conversation.create', {
+        conversationId,
+        agentId: targetAgent.id,
+        title,
+        ...(me.project_id ? { projectId: me.project_id } : { cwd: me.cwd }),
+      })
+      if (!created.ok) return { status: 400, body: { error: created.error } }
+
+      const messageId = randomUUID()
+      const sent = execCommand(c, 'message.send', {
+        conversationId,
+        messageId,
+        text: message,
+      })
+      if (!sent.ok) return { status: 400, body: { error: sent.error } }
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          conversationId,
+          title,
+          agentId: targetAgent.id,
+          agentName: targetAgent.name,
+          projectId: me.project_id,
+          messageId,
+        },
+      }
+    },
+  },
+
+  // --- delegate_task ----------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/delegate$/,
+    async run(c, _req, _url, m, body) {
+      const id = m[1]!
+      const me = getConv(c.db, id)
+      if (!me || me.archived_at || me.deleted_at) return { status: 404, body: { error: 'not_found' } }
+      if (isReadOnlyAgent(c, me.agent_id)) return { status: 403, body: { error: 'read_only' } }
+      if (isObj(body) && typeof body.callerAgent === 'string' && body.callerAgent !== me.agent_id) {
+        return { status: 403, body: { error: BOT_CALL_REFUSAL } }
+      }
+      if (!isObj(body) || typeof body.agent !== 'string' || typeof body.task !== 'string') {
+        return { status: 400, body: { error: 'bad_request' } }
+      }
+
+      const task = body.task.trim()
+      if (!task) return { status: 400, body: { error: 'empty' } }
+      const targetKey = body.agent.trim()
+      if (!targetKey) return { status: 400, body: { error: 'bad_request' } }
+
+      const projTeam = me.project_id ? parseTeam(getProject(c.db, me.project_id)?.team) : null
+      const { team } = resolveTeam(projTeam, getPersonalTeam(c.db))
+      const myNode = team.members.length > 0 ? channelPeerNodeId({ agentId: me.agent_id, channel: me.channel }, team) : null
+      const enforceEdges = myNode !== null && (isTeamLeader(team, me.agent_id, myNode) || team.members.length > 0)
+
+      let targetAgent: Agent | null = null
+      let targetMember: TeamMember | undefined
+      if (enforceEdges && myNode !== null) {
+        const lower = targetKey.toLowerCase()
+        const allowed = childrenOf(team, myNode)
+        const mine = team.members.filter((mem) => allowed.includes(memberId(mem)))
+        // The member's own id or name first: several members can share one agent.
+        targetMember = mine.find((mem) => memberId(mem) === targetKey) ?? mine.find((mem) => mem.name?.toLowerCase() === lower)
+          ?? mine.find((mem) => mem.agentId === targetKey || getAgent(c.db, mem.agentId)?.name.toLowerCase() === lower)
+        if (!targetMember) {
+          return {
+            status: 403,
+            body: {
+              error: 'delegation_not_allowed',
+              message: `Cannot delegate to "${targetKey}": not on your "Delega para" edges.`,
+            },
+          }
+        }
+        const ag = getAgent(c.db, targetMember.agentId)
+        targetAgent = ag && !ag.archived_at ? ag : null
+      } else {
+        targetAgent = resolveActiveAgent(c, targetKey)
+      }
+
+      if (!targetAgent) return { status: 404, body: { error: 'agent_not_found' } }
+
+      const targetName = targetMember?.name || targetAgent.name
+      const node = targetMember && memberId(targetMember)
+      const ai = resolveAgentInTeam(targetAgent, me.project_id, projTeam, getPersonalTeam(c.db), null, null, node)
+      if (!ai.provider) {
+        return { status: 409, body: { error: 'member_no_ai', message: `"${targetName}" has no AI chosen yet: ask the person to pick one on the Team page.` } }
+      }
+
+      const title = optStr(body.title, 200) ?? `${targetName}: ${task.replace(/\s+/g, ' ').slice(0, 60)}`
+      const conversationId = randomUUID()
+      const messageId = randomUUID()
+      // The turn that gets the answer as its tool result: the sub-chat's end must not deliver it a second time.
+      const waiting = body.wait === true
+        ? one<{ id: string }>(c.db, `SELECT id FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE} ORDER BY created_at DESC LIMIT 1`, me.id) : undefined
+      const created = execCommand(c, 'conversation.create', {
+        conversationId,
+        agentId: targetAgent.id,
+        title,
+        cwd: me.cwd,
+        ...(me.project_id && { projectId: me.project_id }),
+        channel: JSON.stringify({ worker_of: me.id, task: title, delegated_to: targetAgent.id, ...(node && { node }), ...(waiting && { waited: waiting.id, asked: messageId }) }),
+      })
+      if (!created.ok) return { status: 400, body: { error: created.error } }
+
+      const sent = execCommand(c, 'message.send', {
+        conversationId,
+        messageId,
+        text: `[Do chat "${me.title || me.id}"]\n${task}`,
+      })
+      if (!sent.ok) return { status: 400, body: { error: sent.error } }
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          taskId: conversationId,
+          messageId,
+          title,
+          agentId: targetAgent.id,
+          agentName: targetName,
+          projectId: me.project_id,
+        },
+      }
+    },
+  },
+
+  // --- task_status ------------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/task-status$/,
+    async run(c, _req, _url, m, body) {
+      const id = m[1]!
+      const me = getConv(c.db, id)
+      if (!me || me.archived_at || me.deleted_at) return { status: 404, body: { error: 'not_found' } }
+      const b = isObj(body) ? body : {}
+      const taskId = optStr(b.taskId, 128)
+
+      if (taskId) {
+        const target = getConv(c.db, taskId)
+        if (!target || target.deleted_at || workerParentOf(target.channel) !== me.id || target.project_id !== me.project_id) {
+          return { status: 404, body: { error: 'not_found' } }
+        }
+        return { status: 200, body: summarizeTask(c, target) }
+      }
+
+      const candidates = me.project_id !== null
+        ? many<Conversation>(c.db, 'SELECT * FROM conversations WHERE project_id = ? AND archived_at IS NULL AND deleted_at IS NULL ORDER BY created_at DESC', me.project_id)
+        : many<Conversation>(c.db, 'SELECT * FROM conversations WHERE project_id IS NULL AND archived_at IS NULL AND deleted_at IS NULL ORDER BY created_at DESC')
+      const tasks = candidates.filter((row) => workerParentOf(row.channel) === me.id).map((row) => summarizeTask(c, row))
+      return { status: 200, body: { tasks } }
+    },
+  },
+
+  // --- task_cancel ------------------------------------------------------------------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/task-cancel$/,
+    async run(c, _req, _url, m, body) {
+      const id = m[1]!
+      const me = getConv(c.db, id)
+      if (!me || me.archived_at || me.deleted_at) return { status: 404, body: { error: 'not_found' } }
+      if (isReadOnlyAgent(c, me.agent_id)) return { status: 403, body: { error: 'read_only' } }
+      if (!isObj(body) || typeof body.taskId !== 'string' || !body.taskId.trim()) {
+        return { status: 400, body: { error: 'bad_request' } }
+      }
+
+      const taskId = body.taskId.trim()
+      const target = getConv(c.db, taskId)
+      if (!target || target.deleted_at || workerParentOf(target.channel) !== me.id || target.project_id !== me.project_id) {
+        return { status: 404, body: { error: 'not_found' } }
+      }
+
+      let stopped = false
+      const active = one<Turn>(c.db, `SELECT * FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE} ORDER BY created_at DESC LIMIT 1`, taskId)
+      if (active) {
+        const res = execCommand(c, 'turn.stop', { turnId: active.id })
+        if (res.ok) stopped = true
+      }
+      const queued = many<{ id: string }>(c.db, `SELECT id FROM deliveries WHERE conversation_id = ? AND state = 'queued'`, taskId)
+      for (const q of queued) {
+        const res = execCommand(c, 'delivery.cancel', { deliveryId: q.id, batchId: randomUUID() })
+        if (res.ok) stopped = true
+      }
+
+      return { status: 200, body: { ok: true, taskId, stopped } }
+    },
+  },
+]

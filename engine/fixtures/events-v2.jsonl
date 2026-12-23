@@ -1,0 +1,30 @@
+{"seq":1,"stream":"conv:c1","type":"message.created","at":1767225600000,"data":{"message":{"n":1,"id":"m1","author":"person","agentId":null,"kind":"text","text":"oi","meta":{},"status":"done","rev":0,"turnId":null,"createdAt":1767225600000},"commandId":"k1"}}
+{"seq":2,"stream":"conv:c1","type":"message.delta","at":1767225600100,"data":{"id":"m2","rev":1,"append":"ok"}}
+{"seq":3,"stream":"conv:c1","type":"message.done","at":1767225600200,"data":{"id":"m2","rev":2,"status":"done"}}
+{"seq":4,"stream":"conv:c1","type":"delivery.changed","at":1767225600000,"data":{"delivery":{"deliveryId":"d1","messageId":"m1","kind":"message","state":"queued","holdReason":null,"holdUntil":null}}}
+{"seq":5,"stream":"conv:c1","type":"turn.changed","at":1767225600000,"data":{"turn":{"id":"t1","state":"running","provider":"claude","model":"haiku","kind":"normal","level":"ask","slow":false}}}
+{"seq":6,"stream":"conv:c1","type":"turn.slow","at":1767225620000,"data":{"turnId":"t1"}}
+{"seq":7,"stream":"conv:c1","type":"tool.changed","at":1767225600000,"data":{"turnId":"t1","tool":{"phase":"start","id":"u1","name":"Bash","kind":"command","summary":"ls"}}}
+{"seq":8,"stream":"conv:c1","type":"attention.changed","at":1767225600000,"data":{"attention":{"id":"q1","turnId":"t1","kind":"approval","summary":"Bash ls","options":[],"state":"pending","expiresAt":1767226200000}}}
+{"seq":9,"stream":"conv:c1","type":"session.changed","at":1767225600000,"data":{"session":{"id":"s1","provider":"claude","model":"haiku","state":"open","contextTokens":21000,"contextWindow":200000,"compactChip":{"tokens":21000}}}}
+{"seq":10,"stream":"conv:c1","type":"usage.recorded","at":1767225600000,"data":{"turnId":"t1","callKind":"agent","usage":{"input":10,"output":2,"cacheRead":100,"costUsd":0.001,"costBasis":"reported"}}}
+{"seq":11,"stream":"engine","type":"engine.recovered","at":1767225600000,"data":{"neverSent":0,"uncertain":1,"cut":1,"continued":1,"repeated":0,"notResumed":0,"attentionExpired":0,"effectsRetired":1,"clean":false}}
+{"seq":12,"stream":"engine","type":"engine.closing","at":1767225600000,"data":{}}
+{"seq":13,"stream":"engine","type":"agent.changed","at":1767225600000,"data":{"agent":{"id":"a1","name":"Ana","instructions":"","provider":"claude","model":"sonnet","effort":null,"level":"ask","slots":1,"fallbacks":[],"endpoint":null,"apiKeyEnv":null,"archived":false}}}
+{"seq":14,"stream":"engine","type":"conversation.changed","at":1767225600000,"data":{"conversation":{"id":"c1","agentId":"a1","title":"oi","cwd":"/tmp/c1","archived":false}}}
+{"seq":15,"stream":"engine","type":"rest.changed","at":1767225600000,"data":{"rest":{"provider":"codex","model":"","reason":"limit","until":1767229200000},"provider":"codex","model":""}}
+{"seq":16,"stream":"engine","type":"provider.changed","at":1767225600000,"data":{"provider":{"id":"claude","found":true,"path":"/usr/local/bin/claude","version":"2.1.302","testedVersion":"2.1.302","caps":{"verified":true,"resume":true,"steer":"restart","interruptAck":true,"approvals":true,"compact":"native","usage":"per_turn","effort":true,"process":"per_lane","respawnOn":["model","level","effort"]},"status":"ok","rests":[]}}}
+{"seq":17,"stream":"engine","type":"settings.changed","at":1767225600000,"data":{"settings":{"continueCutTurns":false,"lang":"pt-BR"},"commandId":"cmd-1"}}
+{"seq":18,"stream":"conv:c1","type":"message.deleted","at":1767225600000,"data":{"conversationId":"c1","batchId":"b1","ids":["m1"],"commandId":"cmd-2"}}
+{"seq":19,"stream":"conv:c1","type":"message.restored","at":1767225600000,"data":{"conversationId":"c1","batchId":"b1","commandId":"cmd-3"}}
+{"seq":20,"stream":"engine","type":"project.changed","at":1767225600000,"data":{"project":{"id":"p1","name":"Site","folder":"/tmp/c1","archived":false},"commandId":"cmd-4"}}
+{"seq":21,"stream":"conv:c1","type":"message.edited","at":1767225600000,"data":{"id":"m1","rev":1,"text":"oi de novo","commandId":"cmd-5"}}
+{"seq":22,"stream":"conv:c1","type":"checkpoint.changed","at":1767225600000,"data":{"conversationId":"c1","turnId":"t1","cp":{"state":"ok","files":1,"added":1,"removed":0,"notTracked":0},"tools":[{"id":"u1","cp":{"files":1,"added":1,"removed":0,"coalesced":1}}]}}
+{"seq":23,"stream":"conv:c1","type":"rewind.changed","at":1767225600000,"data":{"conversationId":"c1","rewind":{"batchId":"b2","messageId":"m1","state":"done","files":false,"paths":0,"undoable":true},"commandId":"cmd-6"}}
+{"seq":24,"stream":"conv:c1","type":"action.changed","at":1767225600000,"data":{"conversationId":"c1","action":{"name":"dev","command":"vite","state":"running","code":null,"startedAt":1767225600000}}}
+{"seq":25,"stream":"conv:c1","type":"turn.quiet","at":1767225600000,"data":{"turnId":"t1","since":1767225510000}}
+{"seq":26,"stream":"engine","type":"routine.changed","at":1767225600000,"data":{"routine":{"id":"r1","name":"Resumo","conversationId":"routine-r1","prompt":"Resuma o dia.","schedule":"0 9 * * 1-5","quiet":false,"enabled":true,"nextAt":1767261600000,"lastAt":null,"skipped":0},"commandId":"cmd-26"}}
+{"seq":27,"stream":"engine","type":"account.changed","at":1767225600000,"data":{"accountId":"acc1","provider":"claude","commandId":"cmd-27"}}
+{"seq":28,"stream":"engine","type":"conversation.prs","at":1767225601000,"data":{"conversationId":"c1","prs":[{"url":"https://github.com/ana/site/pull/12","number":12,"repo":"ana/site","title":null,"state":null}]}}
+{"seq":40,"stream":"engine","type":"team.changed","at":1767225600000,"data":{"team":null,"commandId":"cmd-40"}}
+{"seq":41,"stream":"engine","type":"share.changed","at":1767225600000,"data":{"shareId":"sh1"}}

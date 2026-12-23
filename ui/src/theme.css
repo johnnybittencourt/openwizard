@@ -1,0 +1,235 @@
+/* Design tokens, named by role. Colors per theme; everything else shared. tests/theme.test.ts checks both themes. */
+
+/* Bundled (SIL OFL 1.1, fonts/Geist-LICENSE.txt): same type on every machine, nothing fetched from outside. */
+@font-face {
+  font-family: "Geist";
+  src: url("/fonts/GeistVariable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --font-ui: "Geist", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", Roboto, "Helvetica Neue", Arial, sans-serif;
+  /* Code in the system's own code face, like code editors do (Cascadia on Windows, SF Mono on macOS): nothing to download. */
+  --font-mono: "SF Mono", SFMono-Regular, ui-monospace, "Cascadia Code", "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  --fs-11: 11px;
+  --fs-12: 12px;
+  --fs-13: 13px;
+  --fs-14: 14px;
+  --fs-16: 16px;
+  --fs-18: 18px;
+  --fs-24: 24px;
+  --fs-32: 32px;
+
+  --ctl-24: 24px;
+  --ctl-28: 28px;
+  --ctl-32: 32px;
+  --ctl-36: 36px;
+
+  --space-2: 2px;
+  --space-4: 4px;
+  --space-6: 6px;
+  --space-8: 8px;
+  --space-10: 10px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-20: 20px;
+  --space-24: 24px;
+  --space-32: 32px;
+
+  --radius-4: 4px;
+  --radius-6: 6px;
+  --radius-8: 8px;
+  --radius-12: 12px;
+  --radius-card: 14px;
+  --radius-bubble: 22px;
+  --radius-modal: 16px;
+  --radius-pill: 999px;
+
+  --dur-fast: 120ms;
+  --dur-normal: 160ms;
+  --dur-slow: 200ms;
+  --dur-dialog: 100ms;
+  --dur-overlay: 240ms;
+  --dur-toast-in: 340ms;
+  --dur-toast-out: 220ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --rail-w: 52px;
+  --top-h: 40px;
+  --side-w: 280px;
+  --panel-w: 280px;
+  --panel-diff-w: clamp(420px, 40vw, 720px); /* the panel while Mudanças is open */
+  --chat-max: 736px;
+  --diff-fold: var(--hover); /* "{n} linhas iguais" */
+}
+
+/* Dark is also the pre-script default. */
+:root,
+[data-theme="dark"] {
+  --bg-frame: #0d0d0d;
+  --bg-app: #1a1a1a;
+  --bg-sheet: #141414;
+  --surface: #212121;
+  --surface-raised: #242424;
+  --field: #161616;
+  --hover: #2a2a2a;
+  --active: #313131;
+  --border: rgba(255, 255, 255, 0.04);
+  --border-strong: rgba(255, 255, 255, 0.08);
+  --scrollbar: rgba(255, 255, 255, 0.12);
+  --text: #ffffff;
+  --text-2: #dcdcdc;
+  --text-3: #9a9a9a;
+  --text-4: #6a6a6a;
+  --accent: #007cf7;
+  --link: #42a0ff;
+  --success: #31cf76;
+  --warning: #ff9412;
+  --danger: #fd2f3b;
+  /* Status as text (dots and fills keep the plain tokens). */
+  --success-text: #31cf76;
+  --warning-text: #ff9412;
+  --danger-text: #ff5a62;
+  --bubble-person: #242424;
+  --diff-add: rgb(49 207 118 / 0.12); /* diff line tints: --text stays >= 4.5:1 on them */
+  --diff-del: rgb(253 47 59 / 0.12);
+  --primary-bg: #ffffff;
+  --primary-fg: #141414;
+  --on-accent: #ffffff;
+  --on-warning: #141414;
+  --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.25);
+  --shadow-pop: 0 8px 32px rgba(0, 0, 0, 0.35);
+  --shadow-modal: 0 20px 56px rgba(0, 0, 0, 0.45);
+  --scrim: rgba(0, 0, 0, 0.48);
+  --agent-1: #b48ef6;
+  --agent-2: #20b698;
+  --agent-3: #f48236;
+  --agent-4: #f07ab5;
+  --agent-5: #8f9cf8;
+  --agent-6: #2eb85c;
+  --agent-7: #d3970b;
+  --agent-8: #f47f76;
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg-frame: #e8e8eb;
+  --bg-app: #f5f5f6;
+  --bg-sheet: #ffffff;
+  --surface: #ffffff;
+  --surface-raised: #fcfcfc;
+  --field: #ececee;
+  --hover: #f0f0f2;
+  --active: #e8e8eb;
+  --border: rgba(0, 0, 0, 0.07);
+  --border-strong: rgba(0, 0, 0, 0.12);
+  --scrollbar: rgba(0, 0, 0, 0.18);
+  --text: #141414;
+  --text-2: #3a3a3c;
+  --text-3: #55555a;
+  --text-4: #636369;
+  --accent: #007cf7;
+  --link: #0064d2;
+  --success: #31cf76;
+  --warning: #ff9412;
+  --danger: #fd2f3b;
+  --success-text: #1f7a45;
+  --warning-text: #a35200;
+  --danger-text: #c41520;
+  --bubble-person: #ececee;
+  --diff-add: rgb(31 122 69 / 0.1);
+  --diff-del: rgb(196 21 32 / 0.08);
+  --primary-bg: #141414;
+  --primary-fg: #ffffff;
+  --on-accent: #ffffff;
+  --on-warning: #141414;
+  --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.1);
+  --shadow-pop: 0 8px 32px rgba(0, 0, 0, 0.14);
+  --shadow-modal: 0 20px 56px rgba(0, 0, 0, 0.16);
+  --scrim: rgba(0, 0, 0, 0.28);
+  --agent-1: #8242f0;
+  --agent-2: #157965;
+  --agent-3: #ae4b09;
+  --agent-4: #c4166c;
+  --agent-5: #4a55d1;
+  --agent-6: #1e783c;
+  --agent-7: #8d6507;
+  --agent-8: #c91d10;
+  color-scheme: light;
+}
+
+[data-motion="reduce"] {
+  --dur-fast: 0ms;
+  --dur-normal: 0ms;
+  --dur-slow: 0ms;
+  --dur-dialog: 0ms;
+  --dur-overlay: 0ms;
+  --dur-toast-in: 0ms;
+  --dur-toast-out: 0ms;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+/* The page never scrolls, not even by script: each column scrolls itself (see scrollTo in App.tsx). */
+html {
+  overflow: hidden;
+}
+
+body {
+  background: var(--bg-frame);
+  color: var(--text);
+  font: 400 var(--fs-13) / 1.5 var(--font-ui); /* compact like modern editors: 13px base, 14px for reading (chat) */
+  -webkit-font-smoothing: antialiased;
+  overflow: clip;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+:focus {
+  outline: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar) transparent;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+

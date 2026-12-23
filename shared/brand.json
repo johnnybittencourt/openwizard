@@ -1,0 +1,14 @@
+{
+  "id": "openwizard",
+  "name": "OpenWizard",
+  "description": "Workspace multiagente local-first.",
+  "envPrefix": "OPENWIZARD",
+  "cli": "openwizard",
+  "appId": "site.openwizard.app",
+  "dataDir": "openwizard-next",
+  "port": 4420,
+  "devPort": 5290,
+  "homepage": "https://openwizard.site",
+  "icon": "ui/public/icon.svg",
+  "releases": { "owner": "johnnybittencourt", "repo": "openwizard" }
+}

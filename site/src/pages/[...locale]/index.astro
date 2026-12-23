@@ -1,0 +1,207 @@
+---
+import type { ImageMetadata } from "astro";
+import { getImage, Image } from "astro:assets";
+import ais from "../../assets/several-ais.webp";
+import bots from "../../assets/bots-and-teams.webp";
+import browser from "../../assets/in-app-browser.webp";
+import brain from "../../assets/second-brain.webp";
+import kanban from "../../assets/kanban.webp";
+import review from "../../assets/review-and-commit.webp";
+import routines from "../../assets/routines.webp";
+import files from "../../assets/files.webp";
+import poster from "../../assets/film-poster.webp";
+import { messagesFor } from "../../i18n";
+import { localeStaticPaths, localizedHref } from "../../i18n/locales";
+import Layout from "../../layouts/Layout.astro";
+import { DOWNLOADS } from "../../lib/releases";
+import { softwareJsonLd } from "../../lib/seo";
+import { FILM_URL, GITHUB_REPOSITORY_URL } from "../../lib/site";
+
+export const getStaticPaths = localeStaticPaths;
+
+const { locale } = Astro.props;
+const { home: t, layout } = messagesFor(locale);
+
+// wide: the screen takes the whole width. focus and phone: which part stays in view on a phone, and its shape.
+const FEATURES: ReadonlyArray<{ id: keyof typeof t.features; img: ImageMetadata; wide?: boolean; focus: string; phone?: string }> = [
+  { id: "ais", img: ais, wide: true, focus: "0% 0%" },
+  { id: "bots", img: bots, focus: "50% 50%", phone: `${bots.width} / ${bots.height}` },
+  { id: "browser", img: browser, wide: true, focus: "100% 100%" },
+  { id: "brain", img: brain, focus: "50% 50%" },
+  { id: "kanban", img: kanban, wide: true, focus: "100% 0%", phone: "5 / 4" },
+  { id: "review", img: review, wide: true, focus: "100% 0%" },
+  { id: "routines", img: routines, wide: true, focus: "0% 50%", phone: "3 / 2" },
+];
+const LOGOS = import.meta.glob<{ default: ImageMetadata }>("../../assets/logos/*.svg", { eager: true });
+const AIS = [
+  ["claude", "Claude Code"],
+  ["codex", "Codex"],
+  ["antigravity", "Antigravity"],
+  ["opencode", "OpenCode"],
+  ["gemini", "Gemini CLI"],
+  ["cursor", "Cursor"],
+  ["copilot", "Copilot"],
+  ["grok", "Grok"],
+].map(([file, name]) => ({ name, src: LOGOS[`../../assets/logos/${file}.svg`]!.default.src }));
+const posterImg = await getImage({ src: poster, width: 1600, format: "webp" });
+---
+
+<Layout title={t.title} jsonLd={[softwareJsonLd(layout.description)]} locale={locale} path="/">
+  <section class="hero wrap">
+    <h1>{t.heroTitle}</h1>
+    <p class="hero-sub soft">{t.heroSub}</p>
+    <div class="hero-get">
+      <a class="btn" href={DOWNLOADS.windows}>{t.windows}</a>
+      <a class="btn" href={DOWNLOADS.macArm}>{t.mac} <small>{t.beta}</small></a>
+    </div>
+    <a class="hero-more soft" href={localizedHref(locale, "/download")}>{t.otherDownloads}</a>
+  </section>
+
+  <figure class="film wrap">
+    <div class="film-box">
+      <video controls playsinline preload="none" poster={posterImg.src} width="1920" height="1080" src={FILM_URL} aria-label={t.filmLabel}></video>
+      <button type="button" class="film-play" aria-label={t.filmPlay} hidden>
+        <span><svg width="34" height="38" viewBox="0 0 34 38" fill="currentColor" aria-hidden="true"><path d="M3 1.2 32 17.3a2 2 0 0 1 0 3.4L3 36.8a2 2 0 0 1-3-1.7V2.9a2 2 0 0 1 3-1.7Z" /></svg></span>
+      </button>
+    </div>
+    <figcaption class="soft" aria-live="polite" data-error={t.filmError}>{t.filmCaption}</figcaption>
+  </figure>
+
+  {FEATURES.map(({ id, img, wide, focus, phone = "8 / 7" }) => (
+    <section class:list={["feat", "wrap", wide && "wide"]} id={id} style={`--focus-at:${focus};--phone:${phone}`}>
+      <div class="feat-text">
+        <h2>{t.features[id].title}</h2>
+        <p class="soft">{t.features[id].body}</p>
+      </div>
+      <Image class="shot" src={img} alt={t.features[id].alt} widths={[720, 1200, 1760, 2320]} sizes={wide ? "(max-width: 860px) 170vw, 1160px" : "(max-width: 860px) 200vw, 830px"} quality={85} />
+    </section>
+  ))}
+
+  <section class="band wrap">
+    <h2>{t.alsoTitle}</h2>
+    <dl class="also">
+      {t.also.map(([name, body]) => (
+        <div>
+          <dt>{name}</dt>
+          <dd class="soft">{body}</dd>
+        </div>
+      ))}
+    </dl>
+    <Image class="shot all" src={files} alt={t.filesAlt} widths={[720, 1200, 1760, 2320]} sizes="(max-width: 860px) 210vw, 1160px" quality={85} style="--focus-at:0% 0%;--phone:8 / 7" />
+  </section>
+
+  <section class="band wrap" id="ais-supported">
+    <h2>{t.aisTitle}</h2>
+    <ul class="logos">
+      {AIS.map((ai) => (
+        <li><img src={ai.src} alt="" width="26" height="26" loading="lazy" />{ai.name}</li>
+      ))}
+    </ul>
+    <p class="soft measure">{t.aisBody}</p>
+  </section>
+
+  <section class="band wrap">
+    <h2>{t.privacyTitle}</h2>
+    <div class="measure">
+      <p class="soft">{t.privacyBody}</p>
+      <p class="after"><a href={`${localizedHref(locale, "/privacy-policy")}#leaves`}>{t.privacyLink}</a></p>
+    </div>
+  </section>
+
+  <section class="band wrap">
+    <h2>{t.startTitle}</h2>
+    <ol class="steps">
+      {t.steps.map(([name, body], i) => (
+        <li>
+          <span class="soft" aria-hidden="true">{i + 1}</span>
+          <h3>{name}</h3>
+          <p class="soft">{body}</p>
+        </li>
+      ))}
+    </ol>
+    <div class="hero-get end">
+      <a class="btn" href={DOWNLOADS.windows}>{t.windows}</a>
+      <a class="btn" href={DOWNLOADS.macArm}>{t.mac} <small>{t.beta}</small></a>
+      <a class="end-src" href={GITHUB_REPOSITORY_URL}>{t.source}</a>
+    </div>
+  </section>
+</Layout>
+
+<script>
+  // Without this script the video keeps the browser's own controls and still plays.
+  const video = document.querySelector<HTMLVideoElement>(".film video")!;
+  const play = document.querySelector<HTMLButtonElement>(".film-play")!;
+  const caption = document.querySelector<HTMLElement>(".film figcaption")!;
+  video.controls = false;
+  play.hidden = false;
+  play.addEventListener("click", () => {
+    play.hidden = true;
+    video.controls = true;
+    video.focus();
+    video.play().catch(() => {}); // a missing file is told by the error event below
+  });
+  video.addEventListener("error", () => (caption.textContent = caption.dataset.error!));
+</script>
+
+<style>
+  .hero { padding-block: 88px 56px; text-align: center; }
+  .hero h1 { max-width: 17ch; margin-inline: auto; }
+  .hero-sub { max-width: 60ch; margin: 22px auto 0; font-size: 1.12em; text-wrap: pretty; }
+  .hero-get { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-top: 32px; }
+  .hero-more { display: inline-block; margin-top: 16px; padding-block: 6px; font-size: 15px; }
+
+  .film-box { position: relative; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: var(--panel); }
+  .film video { width: 100%; aspect-ratio: 16 / 9; }
+  .film-play { position: absolute; inset: 0; width: 100%; padding: 0; border: 0; background: none; cursor: pointer; display: grid; place-items: center; }
+  .film-play[hidden] { display: none; }
+  .film-play:focus-visible { outline-offset: -4px; border-radius: 14px; }
+  .film-play span { display: grid; place-items: center; width: 104px; height: 104px; padding-left: 8px; border-radius: 50%; background: var(--fg); color: #131412; box-shadow: 0 8px 40px rgb(0 0 0 / 0.55); }
+  .film-play:hover span { background: #fff; }
+  .film figcaption { margin-top: 14px; font-size: 15px; text-align: center; }
+
+  .feat { display: grid; grid-template-columns: minmax(0, 280px) minmax(0, 1fr); gap: 32px 48px; align-items: center; margin-top: 128px; }
+  .feat p { margin-top: 14px; text-wrap: pretty; }
+  .feat.wide { grid-template-columns: 1fr; }
+  .wide .feat-text { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 64px; align-items: start; }
+  .wide p { margin-top: 4px; }
+  .shot { width: 100%; border: 1px solid var(--line); border-radius: 12px; }
+
+  .band { margin-top: 120px; padding-top: 48px; border-top: 1px solid var(--line); display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 28px 64px; }
+  .band > :not(h2) { grid-column: 2; }
+  .band h2 { grid-row: 1; }
+  .band > .all { grid-column: 1 / -1; margin-top: 20px; }
+  .band + .band { margin-top: 88px; }
+  .measure { max-width: 62ch; }
+  .after { margin-top: 16px; }
+  .also { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px 40px; }
+  .also dt { font-weight: 600; }
+  .also dd { margin: 4px 0 0; font-size: 16px; }
+  .logos { display: grid; grid-template-columns: repeat(4, 1fr); gap: 28px 20px; }
+  .logos li { display: flex; align-items: center; gap: 12px; font-weight: 500; }
+  .logos img { width: 26px; height: 26px; object-fit: contain; }
+  .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px 40px; }
+  .steps p { margin-top: 6px; font-size: 16px; }
+  .steps h3 { margin-top: 4px; }
+  .end { justify-content: flex-start; align-items: center; margin-top: 12px; }
+  .end-src { padding: 12px 10px; }
+
+  @media (max-width: 860px) {
+    .hero { padding-block: 52px 36px; text-align: left; }
+    .hero h1, .hero-sub { margin-inline: 0; }
+    .hero-get .btn { width: 100%; }
+    .end-src { padding-inline: 0; }
+    .film-play span { width: 72px; height: 72px; padding-left: 5px; }
+    .film-play svg { width: 24px; }
+    .film figcaption { text-align: left; }
+    .feat, .wide .feat-text { grid-template-columns: 1fr; gap: 20px; }
+    .wide .feat-text { gap: 0; }
+    .feat { margin-top: 80px; }
+    .feat p { margin-top: 10px; }
+    /* A whole desktop window is unreadable at this width: show the part that tells the story, at a legible size. */
+    .shot { aspect-ratio: var(--phone); object-fit: cover; object-position: var(--focus-at); }
+    .band, .band + .band { grid-template-columns: 1fr; margin-top: 72px; padding-top: 40px; }
+    .band > :not(h2) { grid-column: 1; }
+    .also, .steps { grid-template-columns: 1fr; gap: 22px; }
+    .logos { grid-template-columns: 1fr 1fr; }
+  }
+</style>

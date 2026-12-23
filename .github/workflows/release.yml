@@ -1,0 +1,120 @@
+# Builds Mac (Apple Silicon + Intel) and Windows for a final version tag (v1.1.0, v1.1.1...; never -alpha / -beta, those
+# stay internal) or by hand (workflow_dispatch, a test build). The apps are not published from here: every installer, zip,
+# blockmap and latest*.yml is kept as this run's artifacts, and scripts/release.mjs uploads them to the download host
+# every installed app reads (see docs/RELEASING.md).
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: mac
+            args: --mac
+          - os: windows-latest
+            platform: windows
+            args: --win
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Tag matches package.json
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          [ "${GITHUB_REF_NAME}" = "v${version}" ] || { echo "tag ${GITHUB_REF_NAME} but package.json says ${version}"; exit 1; }
+      # Without the owner's public key the app refuses every update, so people on this version would be stuck on it.
+      - name: The app carries an update key
+        if: github.event_name == 'push'
+        shell: bash
+        run: node -e "if (!require('./desktop/update-keys.json').length) { console.error('desktop/update-keys.json is empty, see docs/RELEASING.md'); process.exit(1) }"
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      # identity '-' in shared/packaging.ts signs the Mac app ad hoc: no developer account, no keychain.
+      - run: npx electron-builder --config electron-builder.config.cjs ${{ matrix.args }} --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      # macOS: the signature seals the bundle, the app starts, and an older install updates from the zip with the same
+      # script the app runs (desktop/mac-update.sh).
+      - name: Mac app is signed and starts
+        if: matrix.platform == 'mac'
+        run: |
+          app="$(ls -d release/mac-arm64/*.app | head -1)"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv "$app" 2>&1 | grep -q 'Signature=adhoc'
+          OPENWIZARD_NO_UPDATE=1 "$app/Contents/MacOS/$(basename "$app" .app)" > "$RUNNER_TEMP/start.log" 2>&1 &
+          pid=$!
+          sleep 20
+          kill -0 "$pid" || { cat "$RUNNER_TEMP/start.log"; echo "the app exited on start"; exit 1; }
+          kill "$pid"
+      - name: Mac update from the zip works
+        if: matrix.platform == 'mac'
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          for arch in arm64 x64; do
+            zip="$(ls release/*-"$version"-"$arch".zip)"
+            dir="$RUNNER_TEMP/update-$arch"
+            # A stand-in for the installed older app; pid 999999 is not running, so the script swaps at once.
+            mkdir -p "$dir/OpenWizard.app/Contents/MacOS"
+            echo old > "$dir/OpenWizard.app/Contents/old-marker"
+            sh desktop/mac-update.sh "$dir/OpenWizard.app" "$zip" 999999 0
+            [ ! -e "$dir/OpenWizard.app/Contents/old-marker" ] || { echo "$arch: old app still in place"; exit 1; }
+            [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$dir/OpenWizard.app/Contents/Info.plist")" = "$version" ]
+            codesign --verify --deep --strict "$dir/OpenWizard.app"
+            [ -z "$(ls -A "$dir" | grep -v '^OpenWizard.app$')" ] || { echo "$arch: scratch folder left behind"; ls -la "$dir"; exit 1; }
+          done
+          # The updated Apple Silicon copy opens.
+          OPENWIZARD_NO_UPDATE=1 "$RUNNER_TEMP/update-arm64/OpenWizard.app/Contents/MacOS/OpenWizard" > "$RUNNER_TEMP/updated.log" 2>&1 &
+          pid=$!
+          sleep 20
+          kill -0 "$pid" || { cat "$RUNNER_TEMP/updated.log"; echo "the updated app exited on start"; exit 1; }
+          kill "$pid"
+
+      # Windows: the last public version of the previous app, updated the way its own Update button does it.
+      - name: Windows update from the previous app works
+        if: matrix.platform == 'windows'
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: '1'
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          dir="$(cygpath "$LOCALAPPDATA")/Programs/openwizard"
+          installed() { node -p "JSON.parse(require('@electron/asar').extractFile(process.argv[1], 'package.json')).version" "$(cygpath -m "$dir")/resources/app.asar"; }
+          curl -fsSL -o "$RUNNER_TEMP/old.exe" https://downloads.openwizard.site/OpenWizard-1.0.21-x64.exe
+          "$RUNNER_TEMP/old.exe" /S
+          [ "$(installed)" = 1.0.21 ] || { echo "the previous app is not in $dir"; ls "$dir"; exit 1; }
+          "$(ls release/OpenWizard-"$version"-x64.exe)" --updated /S
+          [ "$(installed)" = "$version" ] || { echo "still $(installed)"; exit 1; }
+          [ "$(reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall' /s /f OpenWizard /d | grep -c DisplayName)" = 1 ] || { echo "two apps installed"; exit 1; }
+          OPENWIZARD_NO_UPDATE=1 "$dir/OpenWizard.exe" > "$RUNNER_TEMP/start.log" 2>&1 &
+          pid=$!
+          sleep 20
+          kill -0 "$pid" || { cat "$RUNNER_TEMP/start.log"; echo "the updated app exited on start"; exit 1; }
+          kill "$pid"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwizard-${{ matrix.platform }}
+          if-no-files-found: error
+          path: |
+            release/*.exe
+            release/*.dmg
+            release/*.zip
+            release/*.blockmap
+            release/latest*.yml

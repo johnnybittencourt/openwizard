@@ -1,0 +1,23 @@
+{"kind":"header","cli":"gemini","cliVersion":"0.66.0","model":"default","recordedAt":"2026-10-30","transport":"stdio","args":["--acp","--approval-mode","default"],"scenario":"acp-no-login","notes":"gemini --acp sem login: initialize, session/new e, só se houver sessão, session/prompt \"ok\". Mostra a forma da recusa de autenticação. session/new recusado: nada foi enviado."}
+{"dir":"in","dt":2,"line":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false}}}"}
+{"dir":"out","dt":2841,"line":"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"authMethods\":[{\"id\":\"oauth-personal\",\"name\":\"Log in with Google\",\"description\":\"Log in with your Google account\"},{\"id\":\"gemini-api-key\",\"name\":\"Gemini API key\",\"description\":\"Use an API key with Gemini Developer API\",\"_meta\":{\"api-key\":{\"provider\":\"google\"}}},{\"id\":\"vertex-ai\",\"name\":\"Vertex AI\",\"description\":\"Use an API key with Vertex AI GenAI API\"},{\"id\":\"gateway\",\"name\":\"AI API Gateway\",\"description\":\"Use a custom AI API Gateway\",\"_meta\":{\"gateway\":{\"protocol\":\"google\",\"restartRequired\":\"false\"}}}],\"agentInfo\":{\"name\":\"gemini-cli\",\"title\":\"Gemini CLI\",\"version\":\"0.66.0\"},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true,\"audio\":true,\"embeddedContext\":true},\"mcpCapabilities\":{\"http\":true,\"sse\":true}}}}"}
+{"dir":"in","dt":1,"line":"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"<cwd>\",\"mcpServers\":[]}}"}
+{"dir":"out","dt":147,"line":"{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Gemini API key is missing or not configured.\"}}"}
+{"dir":"in","dt":1,"eof":true}
+{"dir":"err","dt":2,"line":"Skipping project agents due to untrusted folder. To enable, ensure that the project root is trusted."}
+{"dir":"err","dt":1,"line":"Ripgrep is not available. Falling back to GrepTool."}
+{"dir":"err","dt":0,"line":"Project hooks disabled because the folder is not trusted."}
+{"dir":"err","dt":0,"line":"Error handling request {"}
+{"dir":"err","dt":0,"line":"  jsonrpc: '2.0',"}
+{"dir":"err","dt":0,"line":"  id: 2,"}
+{"dir":"err","dt":0,"line":"  method: 'session/new',"}
+{"dir":"err","dt":0,"line":"  params: {"}
+{"dir":"err","dt":0,"line":"    cwd: '<cwd>',"}
+{"dir":"err","dt":0,"line":"    mcpServers: []"}
+{"dir":"err","dt":0,"line":"  }"}
+{"dir":"err","dt":0,"line":"} {"}
+{"dir":"err","dt":0,"line":"  code: -32000,"}
+{"dir":"err","dt":0,"line":"  message: 'Gemini API key is missing or not configured.',"}
+{"dir":"err","dt":0,"line":"  data: undefined"}
+{"dir":"err","dt":0,"line":"}"}
+{"kind":"exit","code":0,"signal":null}

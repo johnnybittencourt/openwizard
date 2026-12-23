@@ -1,0 +1,44 @@
+name: Bug report / Relato de bug
+description: Something in OpenWizard is broken / Algo não funciona
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security vulnerability? Do not open a public issue: see SECURITY.md.
+        Vulnerabilidade de segurança? Não abra uma issue pública: veja o SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? / O que aconteceu?
+      description: What you did, what you expected and what happened instead. / O que você fez, o que esperava e o que aconteceu.
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider of the agent involved / Provedor do agente envolvido
+      options: [Claude Code, Codex, Antigravity, OpenCode, Gemini CLI, Cursor, Copilot, Grok, Another one / Outro, API key / OpenAI-compatible, Not provider related / Não é do provedor]
+    validations:
+      required: true
+  - type: dropdown
+    id: how
+    attributes:
+      label: How do you run OpenWizard? / Como você roda o OpenWizard?
+      options: [Desktop app (installer), Desktop app (from source), Browser (npm start / npm run dev), CLI]
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: OpenWizard version and system / Versão do OpenWizard e sistema
+      description: The version is in Settings > About. Add the Node version if you run from source. / A versão está em Configurações > Sobre. Inclua a do Node se você roda a partir do código.
+      placeholder: 1.1.0, Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error text or log / Texto do erro ou log
+      description: What the app or the terminal showed around the time of the bug. Remove keys, tokens and personal paths. / O que o app ou o terminal mostrou perto do erro. Tire chaves, tokens e caminhos pessoais.
+      render: shell

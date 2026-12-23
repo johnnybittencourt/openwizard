@@ -1,0 +1,130 @@
+// "Novo worktree" (ADR-048): a separate folder on a new branch from the project's HEAD, made inside the pending first
+// send, before conversation.create. Idempotent by path, so "Tentar de novo" with the same conversation id is safe.
+// The folder is computed here, never taken from the client; the project's HEAD, index and branch never change.
+import fs from 'node:fs'
+import path from 'node:path'
+import type { Route, RouteCtx, RouteOut } from './api.js'
+import { gitOut, repoAt, rootKey, say, tail } from './git.js'
+import { DEFAULT_SETTINGS, KV, type Project, type Settings } from './model.js'
+import { folderKey, getConv, kvGet, one, slug, worktreeDir } from './rows.js'
+import { isSet, pick } from '../shared/settings.js'
+import { branchPrompt, cleanBranch } from './textgen.js'
+
+const ID = /^[\w-]{1,128}$/
+
+type Listed = { branch: string | null; head: string | null; locked: string | null /* the lock reason ('' = none given) */ }
+/** `worktree list --porcelain`: folder key -> {branch, head, locked}. */
+export function listWorktrees(text: string): Map<string, Listed> {
+  const out = new Map<string, Listed>()
+  for (const block of text.split(/\r?\n\r?\n/)) {
+    const kv = new Map(block.split(/\r?\n/).filter(Boolean).map((l) => {
+      const i = l.indexOf(' ')
+      return i < 0 ? [l, ''] as const : [l.slice(0, i), l.slice(i + 1)] as const
+    }))
+    const p = kv.get('worktree')
+    if (p) out.set(folderKey(p), { branch: kv.get('branch')?.replace(/^refs\/heads\//, '') ?? null, head: kv.get('HEAD') ?? null,
+      locked: kv.get('locked') ?? null })
+  }
+  return out
+}
+
+async function create(c: RouteCtx, body: unknown): Promise<RouteOut> {
+  const b = body as { projectId?: unknown; conversationId?: unknown; text?: unknown; base?: unknown; fromOrigin?: unknown } | null
+  if (typeof b?.projectId !== 'string' || typeof b.conversationId !== 'string' || !ID.test(b.conversationId) || typeof b.text !== 'string')
+    return say(400, { error: 'bad_request' })
+  const { conversationId, text } = b as { conversationId: string; text: string }
+  // The branch the new one starts from (the composer strip's picker); a name that could pass for an option is refused.
+  const picked = typeof b.base === 'string' && b.base ? b.base : null
+  if (picked && (!/^[\w./@+-]+$/.test(picked) || picked.startsWith('-'))) return say(400, { error: 'bad_request' })
+  const project = one<Project>(c.db, 'SELECT * FROM projects WHERE id = ?', b.projectId)
+  if (!project) return say(404, { error: 'not_found' })
+  const repo = await repoAt(c, project.folder)
+  if (!repo || repo.shadow) return say(409, { error: 'not_repo' })
+  const root = repo.root
+  const dir = worktreeDir(c.dirs.worktrees, project, conversationId)
+  return c.git.locked(rootKey(root), async () => {
+    const head = await gitOut(c, root, ['rev-parse', '-q', '--verify', 'HEAD^{commit}'])
+    if (head.code !== 0) return say(409, { error: 'no_commits' })
+    const from = await gitOut(c, root, ['symbolic-ref', '-q', '--short', 'HEAD'])
+    const baseName = picked ?? (from.code === 0 ? from.out.trim() : 'HEAD')
+    const start = picked ? await gitOut(c, root, ['rev-parse', '-q', '--verify', `${picked}^{commit}`]) : head
+    if (start.code !== 0) return say(409, { error: 'branch_unknown' })
+    const deps = () => fs.existsSync(path.join(dir, 'package.json')) && !fs.existsSync(path.join(dir, 'node_modules'))
+    const listed = listWorktrees((await gitOut(c, root, ['worktree', 'list', '--porcelain'])).out)
+    const had = listed.get(folderKey(dir))
+    const onDisk = fs.existsSync(dir)
+    // Whole = registered, unlocked, its own .git resolving to the HEAD Git lists for it, and an index: the checkout
+    // writes the index last, after every file, so a cut-off one has none.
+    const own = had?.head && !/^0+$/.test(had.head) && had.locked !== 'initializing' && onDisk
+      ? (await gitOut(c, dir, ['rev-parse', 'HEAD', '--git-path', 'index'])).out.split(/\r?\n/) : []
+    const whole = !!had && own[0] === had.head && !!own[1] && fs.existsSync(path.resolve(dir, own[1]))
+    if (whole && had.branch) return say(200, { cwd: dir, branch: had.branch, base: `${baseName}@${own[0]!.slice(0, 7)}`, deps: deps() })
+    // Anything else at our folder is a `worktree add` cut off midway (timeout, app closed, crash during a slow checkout):
+    // locked "initializing" with no index, unlocked with no index, HEAD 0000000 with a .git that points nowhere, or a
+    // folder Git no longer lists. Handing it out would show files as deleted. Before conversation.create nothing in it
+    // is anyone's work, so our own folder (computed above, inside the worktrees dir) is removed and made again, on its
+    // branch when that exists.
+    if (!whole && onDisk && !getConv(c.db, conversationId)) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
+      } catch (e) {
+        return say(409, { error: 'other', text: tail(String((e as Error).message ?? e)) })
+      }
+    }
+    if (!whole && had && !fs.existsSync(dir)) { // Git only drops the entry (the double force also takes an "initializing" lock)
+      const rm = await gitOut(c, root, ['worktree', 'remove', '--force', '--force', dir])
+      if (rm.code !== 0) return say(409, { error: 'other', text: tail(rm.err) })
+      listed.delete(folderKey(dir))
+    }
+
+    const tips = new Map((await gitOut(c, root, ['for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/'])).out.split(/\r?\n/)
+      .filter(Boolean).map((l) => [l.slice(11, l.lastIndexOf(' ')), l.slice(l.lastIndexOf(' ') + 1)] as const))
+    const out = new Set([...listed.values()].map((w) => w.branch))
+    // A branch at HEAD that no worktree has checked out holds nothing to lose (a cut-off add's): it is taken again.
+    const free = (b: string) => !tips.has(b) || (tips.get(b) === head.out.trim() && !out.has(b))
+    const prefix = kvGet<Partial<Settings>>(c.db, KV.settings)?.worktreePrefix ?? DEFAULT_SETTINGS.worktreePrefix
+    const prefs = kvGet<Partial<Settings>>(c.db, KV.settings)?.prefs
+    const mode = String(pick(prefs, 'branchNamingMode'))
+    const named = !had?.branch && mode !== 'static' && c.write ? cleanBranch(await c.write(branchPrompt(text, mode === 'custom' ? String(pick(prefs, 'branchNameInstructions')) : ''), { cwd: root, conversationId, kind: 'branch' })) : null
+    const name = named || slug(text) || slug(conversationId.slice(0, 8)) || 'conversa'
+    const keep = had?.branch && tips.has(had.branch) && !out.has(had.branch) ? had.branch : null // a cut-off add's own branch
+    let branch = keep ?? `${prefix}${name}`
+    if (!keep) for (let i = 2; !free(branch) && i < 1_000; i++) branch = `${prefix}${name}-${i}`
+    if ((await gitOut(c, root, ['check-ref-format', '--branch', branch])).code !== 0) return say(409, { error: 'bad_branch' })
+    // Hooks stay off (runner); smudge filters run, so LFS and line endings come out as in a normal checkout.
+    // Only a choice the person made starts from the origin (it needs the network); the default stays the project's HEAD.
+    const origin = !tips.has(branch) && (typeof b.fromOrigin === 'boolean' ? b.fromOrigin : isSet(prefs, 'newWorktreesStartFromOrigin') && prefs?.newWorktreesStartFromOrigin === true) ? await originBase(c, root, baseName) : null
+    const r = await gitOut(c, root, ['worktree', 'add', ...(tips.has(branch) ? [dir, branch] : ['-b', branch, dir, origin?.sha ?? start.out.trim()])], { timeoutMs: 120_000 })
+    if (r.code !== 0) return say(409, { error: 'other', text: tail(r.err) })
+    await submodules(c, dir, String(pick(prefs, 'worktreeSubmodules')))
+    return say(200, { cwd: dir, branch, base: `${origin?.ref ?? baseName}@${(tips.get(branch) ?? origin?.sha ?? start.out.trim()).slice(0, 7)}`, deps: deps() })
+  })
+}
+
+/** "Novos worktrees partem da origem": the remote branch the base branch follows (else origin/<base>), fetched; null when there is none or the fetch fails. */
+async function originBase(c: RouteCtx, root: string, base: string): Promise<{ sha: string; ref: string } | null> {
+  if (base === 'HEAD') return null
+  const remotes = (await gitOut(c, root, ['remote'])).out.split(/\r?\n/).filter(Boolean)
+  const up = (await gitOut(c, root, ['for-each-ref', '--format=%(upstream:remotename)\t%(upstream:remoteref)', `refs/heads/${base}`])).out.trim().split('\t')
+  const upRef = up[1] ?? ''
+  // A remote of "." tracks another local branch: not a remote.
+  const [remote, branch] = remotes.includes(up[0] ?? '') && upRef.startsWith('refs/heads/') ? [up[0]!, upRef.slice(11)] : ['origin', base]
+  if (!remotes.includes(remote)) return null
+  const f = await gitOut(c, root, ['fetch', '--quiet', '--no-tags', '--', remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`], { timeoutMs: 60_000 })
+  if (f.code !== 0) return null // a missing remote branch can leave a stale tracking ref: never used
+  const r = await gitOut(c, root, ['rev-parse', '--verify', '--quiet', `refs/remotes/${remote}/${branch}^{commit}`])
+  return r.code === 0 ? { sha: r.out.trim(), ref: `${remote}/${branch}` } : null
+}
+
+/** "Submódulos": `worktree add` leaves them empty; initialised as the setting says. Failures leave them empty (the work is still usable). */
+async function submodules(c: RouteCtx, dir: string, mode: string): Promise<void> {
+  if (mode === 'none' || !fs.existsSync(path.join(dir, '.gitmodules'))) return
+  await gitOut(c, dir, ['submodule', 'init'])
+  await gitOut(c, dir, ['submodule', 'update', '--init', ...(mode === 'recursive' ? ['--recursive'] : [])], { timeoutMs: 300_000 })
+}
+
+export const worktreeRoutes: Route[] = [
+  { method: 'POST', path: /^\/api\/worktrees$/, async run(c, _req, _url, _m, body) {
+    return create(c, body)
+  } },
+]

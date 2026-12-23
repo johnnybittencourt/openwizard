@@ -1,0 +1,73 @@
+---
+import { messagesFor } from "../../i18n";
+import { localeStaticPaths } from "../../i18n/locales";
+import Layout from "../../layouts/Layout.astro";
+import { DOWNLOADS } from "../../lib/releases";
+import { softwareJsonLd } from "../../lib/seo";
+import { GITHUB_RELEASES_URL, RELEASE_VERSION } from "../../lib/site";
+
+export const getStaticPaths = localeStaticPaths;
+
+const { locale } = Astro.props;
+const { download: t, home, layout } = messagesFor(locale);
+const FILES = [
+  { os: "Windows", note: t.windows, key: "windows", ext: ".exe" },
+  { os: "macOS", beta: true, note: t.arm, key: "macArm", ext: ".dmg" },
+  { os: "macOS", beta: true, note: t.intel, key: "macIntel", ext: ".dmg" },
+] as const;
+---
+
+<Layout title={t.title} jsonLd={[softwareJsonLd(layout.description)]} locale={locale} path="/download">
+  <div class="wrap page">
+    <h1>{t.heading}</h1>
+    <p class="soft lede">{t.sub} {t.version} {RELEASE_VERSION}.</p>
+
+    <ul class="files">
+      {FILES.map((f) => (
+        <li>
+          <div>
+            <h2>{f.os} {"beta" in f && <small>{home.beta}</small>}</h2>
+            <p class="soft">{f.note}</p>
+          </div>
+          <a class="btn" href={DOWNLOADS[f.key]} aria-label={`${t.file}: ${f.os}, ${f.note}`}>{t.file} <small>{f.ext}</small></a>
+        </li>
+      ))}
+    </ul>
+
+    <section class="warn">
+      <h2>{t.warnTitle}</h2>
+      <div>
+        <p class="soft">{t.warnBody}</p>
+        <dl>
+          <dt>Windows</dt>
+          <dd class="soft" set:html={t.warnWindows} />
+          <dt>macOS</dt>
+          <dd class="soft" set:html={t.warnMac} />
+        </dl>
+        <p class="soft">{t.updates}</p>
+        <p><a href={GITHUB_RELEASES_URL}>{t.older}</a></p>
+      </div>
+    </section>
+  </div>
+</Layout>
+
+<style>
+  .page { padding-top: 72px; }
+  .lede { margin-top: 16px; font-size: 1.12em; }
+  .files { margin-top: 48px; border-top: 1px solid var(--line); }
+  .files li { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding-block: 24px; border-bottom: 1px solid var(--line); }
+  .files h2 { font-size: 1.35rem; }
+  .files h2 small { margin-left: 4px; font-size: 0.65em; font-weight: 450; letter-spacing: 0; color: var(--soft); }
+  .warn { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 20px 64px; margin-top: 72px; }
+  .warn > div { max-width: 62ch; }
+  .warn h2 { font-size: 1.35rem; }
+  .warn dl { margin-block: 20px; }
+  .warn dt { font-weight: 600; }
+  .warn dd { margin: 2px 0 14px; }
+  .warn p + p { margin-top: 16px; }
+  .warn :global(strong) { color: var(--fg); font-weight: 550; }
+  @media (max-width: 720px) {
+    .page { padding-top: 48px; }
+    .warn { grid-template-columns: 1fr; margin-top: 56px; }
+  }
+</style>

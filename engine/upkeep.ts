@@ -1,0 +1,166 @@
+// Work the engine does while nobody is looking ("Manutenção" and the worktree rules of the Settings): fetching the projects'
+// repositories now and then, and cleaning up worktrees by the rules the person set. Never in tests unless started on purpose.
+import fs from 'node:fs'
+import path from 'node:path'
+import { effectiveSettled } from '../shared/threadState.js'
+import { pick, type Values } from '../shared/settings.js'
+import type { Clock } from './clock.js'
+import { tx, type Db } from './db.js'
+import { fetchKey, gitOut, repoAt, rootKey } from './git.js'
+import type { Git } from './gitexec.js'
+import type { Conversation, ConversationEntry, Project, Settings } from './model.js'
+import { ACTIVE, convPrs, convView, emit, folderKey, getConv, many, one, patch } from './rows.js'
+
+const DAY = 86_400_000
+const HOUR = 3_600_000
+
+// --- worktree cleanup -------------------------------------------------------------------------------------------
+
+export type KeepWhen = 'any-local-files' | 'uncommitted-changes' | 'tracked-changes'
+export type WtRules = { keep: KeepWhen; afterDays: number; settledAfterDays: number; onMerge: boolean; onDelete: boolean; unchanged: boolean }
+export const wtRules = (prefs: Values | undefined): WtRules => ({ keep: pick(prefs, 'worktreeKeepWhen') as KeepWhen, afterDays: Number(pick(prefs, 'worktreeAfterDays')),
+  settledAfterDays: Number(pick(prefs, 'worktreeSettledAfterDays')), onMerge: pick(prefs, 'worktreeOnMerge') === true, onDelete: pick(prefs, 'worktreeOnDelete') === true,
+  unchanged: pick(prefs, 'worktreeUnchanged') === true })
+export const anyRule = (r: WtRules): boolean => r.afterDays > 0 || r.settledAfterDays > 0 || r.onMerge || r.onDelete || r.unchanged
+
+export type WtFacts = { deleted: boolean; merged: boolean; lastAt: number; settledAt: number | null
+  ignored: boolean; untracked: boolean; tracked: boolean /* what `git status` shows in the folder */; committed: boolean /* the branch has work of its own */ }
+
+/** Work that stops a cleanup, by "Manter quando": any file the repository does not hold, anything uncommitted, or edits to tracked files only. */
+export const keepsWork = (keep: KeepWhen, f: Pick<WtFacts, 'ignored' | 'untracked' | 'tracked'>): boolean =>
+  keep === 'any-local-files' ? f.ignored || f.untracked || f.tracked : keep === 'uncommitted-changes' ? f.untracked || f.tracked : f.tracked
+
+/** Why a worktree goes now, or null. A worktree with work the rules keep never goes; apart from a deleted thread, one is also left alone
+ *  for an hour after its last activity (a reply that changed nothing yet is not "unchanged"). */
+export function cleanupReason(r: WtRules, f: WtFacts, now: number): 'deleted' | 'merged' | 'inactive' | 'settled' | 'unchanged' | null {
+  if (keepsWork(r.keep, f)) return null
+  if (f.deleted) return r.onDelete ? 'deleted' : null
+  const idle = now - f.lastAt
+  if (idle < HOUR) return null
+  if (r.onMerge && f.merged) return 'merged'
+  if (r.afterDays > 0 && idle >= r.afterDays * DAY) return 'inactive'
+  if (r.settledAfterDays > 0 && f.settledAt !== null && now - f.settledAt >= r.settledAfterDays * DAY) return 'settled'
+  if (r.unchanged && !f.tracked && !f.untracked && !f.committed) return 'unchanged'
+  return null
+}
+
+type WtJson = { path: string; branch: string; base: string; removedAt?: number }
+const inside = (dir: string, p: string): boolean => {
+  const rel = path.relative(folderKey(dir), folderKey(p))
+  return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
+export type Sweeper = { db: Db; git: Git; clock: Clock; settings(): Settings; dirs: { worktrees: string } }
+
+/** One pass over the conversations that own a worktree: removes those the rules say go. Returns the conversation ids cleaned. */
+export async function sweepWorktrees(d: Sweeper): Promise<string[]> {
+  const prefs = d.settings().prefs
+  const rules = wtRules(prefs)
+  if (!anyRule(rules)) return []
+  const now = d.clock.now()
+  const gone: string[] = []
+  for (const c of many<Conversation>(d.db, 'SELECT * FROM conversations WHERE worktree IS NOT NULL')) {
+    const wt = JSON.parse(c.worktree!) as WtJson
+    if (wt.removedAt || !wt.path || !inside(d.dirs.worktrees, wt.path) || !fs.existsSync(wt.path)) continue
+    const busy = one(d.db, `SELECT 1 FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE}
+      UNION ALL SELECT 1 FROM deliveries WHERE conversation_id = ? AND state IN ('queued','starting','running')
+      UNION ALL SELECT 1 FROM attention WHERE conversation_id = ? AND state = 'pending' LIMIT 1`, c.id, c.id, c.id)
+    if (busy || c.pinned_at !== null) continue
+    const project = c.project_id ? one<Project>(d.db, 'SELECT * FROM projects WHERE id = ?', c.project_id) : undefined
+    if (!project) continue
+    const lastMsg = one<{ at: number | null }>(d.db, `SELECT max(created_at) at FROM messages WHERE conversation_id = ? AND kind = 'text' AND deleted_batch IS NULL`, c.id)?.at ?? null
+    const prs = convPrs(d.db, c.id)
+    const last = lastMsg ?? c.created_at
+    const shell = { snoozedUntil: c.snoozed_until, pendingAttention: 0, pinnedAt: c.pinned_at, activeTurn: undefined, lastMessageAt: lastMsg, prs, queued: 0,
+      importedAt: c.imported_at ?? null, settledAt: c.settled_at ?? null } as Pick<ConversationEntry,
+      'snoozedUntil' | 'pendingAttention' | 'pinnedAt' | 'activeTurn' | 'lastMessageAt' | 'prs' | 'queued' | 'importedAt' | 'settledAt'>
+    const settled = effectiveSettled(shell, prefs, now)
+    const closed = prs.filter((p) => (p.state === 'closed' || p.state === 'merged') && (p.updatedAt ?? 0) >= last).map((p) => p.updatedAt ?? last)
+    const explicit = c.settled_at != null && c.settled_at >= (lastMsg ?? 0) ? c.settled_at : null
+    const status = await gitOut({ git: d.git }, wt.path, ['status', '--porcelain=v1', '--ignored'], { timeoutMs: 60_000, maxBytes: 4 << 20 })
+    if (status.code !== 0) continue
+    const lines = status.out.split(/\r?\n/).filter(Boolean)
+    const sha = /@([0-9a-f]{7,40})$/.exec(wt.base)?.[1]
+    const head = sha ? (await gitOut({ git: d.git }, wt.path, ['rev-parse', 'HEAD'])).out.trim() : ''
+    const facts: WtFacts = { deleted: c.deleted_at !== null, merged: prs.some((p) => p.state === 'merged'), lastAt: last,
+      settledAt: settled ? (explicit ?? (closed.length ? Math.max(...closed) : Math.max(last, c.imported_at ?? 0) + Number(pick(prefs, 'sidebarAutoSettleAfterDays')) * DAY)) : null,
+      ignored: lines.some((l) => l.startsWith('!!')), untracked: lines.some((l) => l.startsWith('??')),
+      tracked: lines.some((l) => !l.startsWith('!!') && !l.startsWith('??')), committed: !!sha && !head.startsWith(sha) }
+    if (!cleanupReason(rules, facts, now)) continue
+    const repo = await repoAt({ git: d.git }, project.folder)
+    if (!repo || repo.shadow) continue
+    if (d.git.isLocked(rootKey(repo.root))) continue
+    const removed = await d.git.locked(rootKey(repo.root), async () => (await gitOut({ git: d.git }, repo.root, ['worktree', 'remove', '--force', '--force', wt.path], { timeoutMs: 120_000 })).code === 0)
+    if (!removed) continue
+    tx(d.db, () => {
+      patch(d.db, 'conversations', c.id, { worktree: JSON.stringify({ ...wt, removedAt: now }) })
+      emit({ db: d.db, clock: d.clock, now }, 'engine', 'conversation.changed', { conversation: convView(getConv(d.db, c.id)!) })
+    })
+    gone.push(c.id)
+  }
+  return gone
+}
+
+// --- fetching ---------------------------------------------------------------------------------------------------
+
+/** "Perfil de atividade em segundo plano": how much the interval stretches. */
+export const profileFactor = (profile: string): number => (profile === 'performance' ? 0.5 : profile === 'battery-saver' ? 4 : 1)
+export const fetchEveryMs = (prefs: Values | undefined): number => Math.round(Number(pick(prefs, 'automaticGitFetchInterval')) * 1000 * profileFactor(String(pick(prefs, 'backgroundActivityProfile'))))
+
+/** Repositories (folder keys) whose last fetches failed: not again before `until`. */
+export type FetchWaits = Map<string, { until: number; ms: number }>
+/** `git fetch` in every project's repository (a busy one is skipped); a failure (offline, no login) doubles that repository's
+ *  wait, up to 15 min or the interval if longer. */
+export async function fetchProjects(d: Pick<Sweeper, 'db' | 'git' | 'clock' | 'settings'>, waits: FetchWaits = new Map()): Promise<number> {
+  let n = 0
+  const every = fetchEveryMs(d.settings().prefs)
+  const seen = new Set<string>()
+  for (const p of many<Project>(d.db, 'SELECT * FROM projects ORDER BY created_at')) {
+    const repo = await repoAt({ git: d.git }, p.folder)
+    if (!repo || repo.shadow || seen.has(folderKey(repo.root)) || d.git.isLocked(rootKey(repo.root))) continue
+    const key = folderKey(repo.root)
+    seen.add(key)
+    const wait = waits.get(key)
+    if (wait && d.clock.now() < wait.until) continue
+    if (!(await gitOut({ git: d.git }, repo.root, ['remote'])).out.trim()) continue
+    // Its own lock, not the root's: a click landing during a background fetch waits for it (underLock) instead of a 409
+    // git_busy, and the chip is not shown busy for it. A click taken meanwhile wins: the fetch skips.
+    const r = await d.git.locked(fetchKey(repo.root), async () => d.git.isLocked(rootKey(repo.root)) ? null
+      : gitOut({ git: d.git }, repo.root, ['fetch', '--quiet', '--all', '--no-tags'], { timeoutMs: 120_000 }))
+    if (!r) continue
+    if (r.code === 0) (waits.delete(key), n++)
+    else {
+      const ms = Math.min(Math.max(every, 15 * 60_000), (wait?.ms ?? every) * 2)
+      waits.set(key, { until: d.clock.now() + ms, ms })
+    }
+  }
+  return n
+}
+
+/** Starts the timers; pauses/backs off when no window is visible and follows the Settings each time it fires. Returns stop(). */
+export function startUpkeep(d: Sweeper & { closing(): boolean; isVisible?(): boolean }): () => void {
+  const waits: FetchWaits = new Map()
+  let stopped = false, timer: NodeJS.Timeout | undefined, sweeper: NodeJS.Timeout | undefined
+  const fetchLoop = () => {
+    if (stopped) return
+    const visible = !d.isVisible || d.isVisible()
+    const baseMs = Math.max(5_000, fetchEveryMs(d.settings().prefs))
+    const delayMs = visible ? baseMs : Math.min(10 * 60_000, baseMs * 4)
+    timer = setTimeout(() => {
+      const canRun = !d.closing() && (!d.isVisible || d.isVisible())
+      void (canRun ? fetchProjects(d, waits) : Promise.resolve(0)).catch(() => 0).finally(fetchLoop)
+    }, delayMs)
+    timer.unref()
+  }
+  fetchLoop()
+  sweeper = setInterval(() => {
+    if (d.closing() || (d.isVisible && !d.isVisible())) return
+    void sweepWorktrees(d).catch(() => [])
+  }, 10 * 60_000)
+  sweeper.unref()
+  return () => {
+    stopped = true
+    clearTimeout(timer)
+    clearInterval(sweeper)
+  }
+}

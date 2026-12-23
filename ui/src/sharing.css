@@ -1,0 +1,302 @@
+/* Sharing: Configurações → Compartilhamento, the guest band and its popover. Our tokens only; nothing moves on its own. */
+.share-list {
+  display: grid;
+  gap: var(--space-16);
+  margin-bottom: var(--space-16);
+}
+.share-card {
+  margin: 0;
+}
+.share-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  padding: var(--space-12) var(--space-16);
+  border-bottom: 1px solid var(--border);
+}
+.share-card-icon,
+.share-avatar {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-8);
+  background: var(--hover);
+  color: var(--text-2);
+}
+.share-avatar {
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-12);
+  font-weight: 600;
+}
+.share-card-title,
+.share-person-text {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+.share-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-12);
+  padding: var(--space-12) var(--space-16);
+}
+.share-invite {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+.share-invite .set-text {
+  width: 260px;
+}
+.share-link-box {
+  border-top: 0;
+  padding-top: 0;
+}
+.share-code-row {
+  flex-wrap: wrap;
+}
+.share-code-text {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+.share-code {
+  font: 600 var(--fs-18) / 1.3 var(--font-mono);
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  user-select: all;
+}
+.share-err {
+  margin: 0;
+  padding: 0 var(--space-16) var(--space-12);
+}
+.share-sub {
+  padding: var(--space-12) var(--space-16);
+  border-top: 1px solid var(--border);
+  display: grid;
+  gap: var(--space-8);
+}
+.share-sub-title {
+  font-size: var(--fs-12);
+  font-weight: 600;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.share-people {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-8);
+}
+.share-person,
+.share-held {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+}
+.share-held-text {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-13);
+  color: var(--text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.share-held-acts {
+  flex: none;
+  display: flex;
+  gap: var(--space-8);
+}
+.share-audit {
+  padding: var(--space-12) var(--space-16);
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-13);
+}
+.share-audit > summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-weight: 600;
+  font-size: var(--fs-12);
+}
+.share-audit-list {
+  list-style: none;
+  margin: var(--space-8) 0 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-4);
+  max-height: 240px;
+  overflow: auto;
+}
+.share-audit-list > li {
+  display: flex;
+  gap: var(--space-8);
+  min-width: 0;
+}
+.share-audit-time {
+  flex: none;
+  width: 116px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.share-peer-form .set-text {
+  min-width: 0;
+}
+@media (max-width: 599px) {
+  .share-peer-form .share-invite {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .share-peer-form .set-text {
+    flex: 1;
+  }
+}
+
+/* The guest's band: one line, the scope list, their AIs' state and one action. */
+.share-guest-band {
+  gap: var(--space-8);
+}
+.share-guest-band > svg {
+  flex: none;
+  color: var(--text-2);
+}
+.share-guest-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.share-peer-pop {
+  display: grid;
+  gap: var(--space-8);
+}
+.share-peer-pop .dev-link-box {
+  padding: 0;
+}
+
+/* Sidebar: the "+" next to Projetos, and "Compartilhados comigo" (owner's initial on a soft tile, title, their AIs' state as a
+   still dot: green connected, amber away). */
+.side-section-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+.side-plus {
+  width: var(--ctl-24);
+  height: var(--ctl-24);
+  margin-block: calc(-1 * var(--space-4));
+}
+.shared-group {
+  margin-top: var(--space-4);
+}
+.shared-rows {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.shared-row-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.shared-row {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-4) var(--space-8);
+  border: 0;
+  border-radius: var(--radius-8);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.shared-row:hover,
+.shared-row:focus-visible {
+  background: var(--hover);
+}
+.shared-owner {
+  width: 22px;
+  height: 22px;
+  font-size: var(--fs-11);
+}
+.shared-text {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+}
+.shared-title,
+.shared-sub {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.shared-sub {
+  font-size: var(--fs-11);
+  color: var(--text-3);
+}
+.shared-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--text-3);
+}
+.shared-dot[data-state="online"] {
+  background: var(--success);
+}
+.shared-dot[data-state="offline"] {
+  background: var(--warning);
+}
+.shared-more {
+  flex: none;
+  width: var(--ctl-24);
+  height: var(--ctl-24);
+  opacity: 0;
+}
+.shared-row-wrap:hover .shared-more,
+.shared-row-wrap:focus-within .shared-more,
+.shared-more[aria-expanded="true"] {
+  opacity: 1;
+}
+.join-ais {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  padding: var(--space-4) var(--space-8);
+}
+.join-ais-text {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+.shared-menu {
+  gap: var(--space-4);
+}
+.join-hint {
+  margin: 0;
+  font-size: var(--fs-12);
+}
+
+/* Equipe → Pessoas: a guest's line about their machine. */
+.team-org-peer {
+  font-size: var(--fs-12);
+  color: var(--text-3);
+}
+.team-org-peer[data-peer="online"] {
+  color: var(--success);
+}
+.team-org-peer[data-peer="offline"] {
+  color: var(--warning);
+}

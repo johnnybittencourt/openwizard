@@ -1,0 +1,1170 @@
+/* Settings → IA → Conectores: store-style light list + in-page detail view.
+   Tokens only (ui/src/theme.css); no animations except a 120ms fade between list and detail. */
+
+.content.content-connectors {
+  max-width: none;
+}
+
+.conn {
+  display: block;
+}
+
+.conn-view {
+  animation: conn-fade var(--dur-fast) var(--ease-out);
+}
+
+@keyframes conn-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+[data-motion="reduce"] .conn-view {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conn-view {
+    animation: none;
+  }
+}
+
+/* Top bar: page title + segmented tabs on the left, search + new connector on the right */
+.conn-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+}
+
+.conn-topbar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-12);
+  min-width: 0;
+}
+
+.conn-topbar-left .page-title {
+  margin: 0;
+}
+
+.conn-count-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 var(--space-8);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-3);
+  font-size: var(--fs-11);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.conn-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex: none;
+}
+
+.conn-pair-own {
+  border: 1px solid var(--border-strong);
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.conn-pair-link {
+  font-size: var(--fs-13);
+  color: var(--text-3);
+}
+
+.conn-tabs {
+  flex: none;
+}
+
+.conn-tab {
+  border: 0;
+  background: transparent;
+  text-decoration: none;
+}
+
+.conn-tab[aria-current="page"] {
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--border-strong);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.conn-topbar-right {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--space-8);
+  flex: 0 1 auto;
+}
+
+.conn-search-box {
+  width: min(260px, 100%);
+}
+
+.conn-new-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  height: var(--ctl-32);
+  padding: 0 var(--space-12);
+  border-radius: var(--radius-8);
+}
+
+/* Logo tiles */
+.conn-tile {
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: color-mix(in srgb, var(--text-3) 12%, var(--surface-raised));
+  color: var(--text-2);
+}
+
+.conn-tile-xl {
+  width: 56px;
+  height: 56px;
+  border-radius: 14px;
+}
+
+.conn-tile-md {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-12);
+}
+
+.conn-tile-sm {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+}
+
+.conn-tile-xs {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-6);
+}
+
+/* Catalog sections & light list (2 columns >= 900px, 1 column below) */
+.conn-sec {
+  margin-top: var(--space-24);
+}
+
+.conn-sec-saved {
+  margin-top: var(--space-20);
+}
+
+.conn-sec-title {
+  margin: 0 0 var(--space-8);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text-2);
+}
+
+.conn-list-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.conn-list-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-12) var(--space-16);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.conn-list-row:nth-child(odd) {
+  border-right: 1px solid var(--border);
+}
+
+.conn-list-row:hover {
+  background: var(--hover);
+}
+
+.conn-allow-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: var(--ctl-24);
+  padding: 0 var(--space-10);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.conn-list-row:hover .conn-allow-chip {
+  border-color: color-mix(in srgb, var(--text) 24%, var(--border-strong));
+  color: var(--text);
+}
+
+.conn-list-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.conn-list-head {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.35;
+}
+
+.conn-list-name {
+  font-size: var(--fs-14);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.conn-list-creator {
+  font-size: var(--fs-13);
+  font-weight: 400;
+  color: var(--text-3);
+}
+
+.conn-list-desc {
+  font-size: var(--fs-13);
+  line-height: 1.4;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conn-connected-inline {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-12);
+  font-weight: 500;
+  color: var(--success-text);
+  white-space: nowrap;
+}
+
+.conn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+  flex: none;
+}
+
+.conn-empty {
+  padding: var(--space-24) 0;
+  margin: 0;
+}
+
+/* Saved connectors ("Seus conectores"): unified card with hairline dividers */
+.conn-saved-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.conn-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  padding: var(--space-12) var(--space-16);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.conn-item:hover {
+  background: color-mix(in srgb, var(--hover) 60%, transparent);
+}
+
+.conn-item + .conn-item {
+  border-top: 1px solid var(--border);
+}
+
+.conn-item-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: var(--space-4);
+}
+
+.conn-item-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.conn-item-name {
+  font-size: var(--fs-14);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.conn-item-alias {
+  font-size: var(--fs-12);
+  font-weight: 500;
+  color: var(--text-2);
+  padding: var(--space-2) var(--space-8);
+  border-radius: var(--radius-pill);
+  background: var(--field);
+}
+
+.conn-item-scope {
+  font-size: var(--fs-12);
+}
+
+.conn-reauth-btn {
+  display: inline-flex;
+  align-items: center;
+  height: var(--ctl-24);
+  padding: 0 var(--space-8);
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--warning-text);
+  font-size: var(--fs-12);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.conn-reauth-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warning) 24%, transparent);
+}
+
+.conn-reauth-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.conn-row-waiting {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  font-size: var(--fs-12);
+  color: var(--text-2);
+}
+
+.conn-item-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+/* Detail view */
+.conn-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-24);
+}
+
+.conn-crumb {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  font-size: var(--fs-13);
+  color: var(--text-3);
+}
+
+.conn-crumb-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  font-size: inherit;
+  font-weight: 500;
+}
+
+.conn-crumb-btn:hover {
+  color: var(--text);
+}
+
+.conn-crumb-sep {
+  display: inline-grid;
+  place-items: center;
+  color: var(--text-4);
+}
+
+.conn-crumb-cur {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.conn-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-16);
+}
+
+.conn-detail-id {
+  display: flex;
+  align-items: center;
+  gap: var(--space-16);
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.conn-detail-titles {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.conn-detail-name {
+  margin: 0;
+  font-size: var(--fs-18);
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text);
+}
+
+.conn-detail-tagline {
+  margin: 0;
+  font-size: var(--fs-14);
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+.conn-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  flex: none;
+}
+
+.conn-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-6);
+  height: var(--ctl-32);
+  padding: 0 var(--space-16);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-8);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.conn-pill-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.conn-pill-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.conn-pill-primary {
+  border-color: transparent;
+  background: var(--primary-bg);
+  color: var(--primary-fg);
+}
+
+.conn-pill-primary:hover:not(:disabled) {
+  background: var(--primary-bg);
+  opacity: 0.9;
+}
+
+.conn-pill-danger {
+  color: var(--danger-text);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
+.conn-pill-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.conn-pill-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  height: var(--ctl-32);
+  padding: 0 var(--space-12);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--success-text);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* Status / CLI sign-in banners */
+.conn-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  padding: var(--space-12) var(--space-16);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-12);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--fs-13);
+}
+
+.conn-banner-warn {
+  border-color: color-mix(in srgb, var(--warning) 40%, var(--border));
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+}
+
+.conn-banner-col {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.conn-banner-title {
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.conn-banner-sub {
+  font-size: var(--fs-12);
+}
+
+.conn-banner-text {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-6);
+  line-height: 1.5;
+}
+
+.conn-banner-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  flex: none;
+}
+
+.conn-code-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--field);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-13);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.conn-ext-link {
+  text-decoration: none;
+  color: var(--text);
+}
+
+.conn-detail-err {
+  margin: 0;
+}
+
+/* Hero band with soft brand gradient & interactive prompt cards */
+.conn-hero {
+  border-radius: 20px;
+  padding: 40px;
+  height: auto;
+}
+
+.conn-hero-prompts {
+  display: grid;
+  gap: 12px;
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+.conn-prompt-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-16);
+  width: 100%;
+  padding: 18px 20px;
+  border: 1px solid color-mix(in srgb, var(--border-strong) 80%, transparent);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--bg-app) 88%, transparent);
+  color: var(--text);
+  text-align: left;
+}
+
+.conn-prompt-card:hover {
+  background: color-mix(in srgb, var(--bg-app) 96%, transparent);
+}
+
+.conn-prompt-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.conn-prompt-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px 0 8px;
+  border-radius: var(--radius-pill);
+  color: var(--text);
+  font-size: var(--fs-12);
+  font-weight: 500;
+}
+
+.conn-prompt-text {
+  font-size: var(--fs-14);
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.conn-prompt-go {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--primary-bg);
+  color: var(--primary-fg);
+}
+
+.conn-about {
+  margin: 0;
+  font-size: var(--fs-14);
+  line-height: 1.6;
+  color: var(--text-2);
+  max-width: 760px;
+}
+
+.conn-detail-sec {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border);
+}
+
+.conn-detail-heading {
+  margin: 0;
+  font-size: var(--fs-14);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.conn-meta-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  padding: 10px 0;
+  min-width: 0;
+}
+
+.conn-connection-addr {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conn-info-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.conn-info-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-16);
+  padding: 10px 0;
+  font-size: var(--fs-13);
+}
+
+.conn-info-row + .conn-info-row {
+  border-top: 1px solid var(--border);
+}
+
+.conn-info-key {
+  color: var(--text-3);
+  flex: none;
+}
+
+.conn-info-val {
+  margin: 0;
+  color: var(--text);
+  font-weight: 500;
+  text-align: right;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Row menu & per-bot access popover */
+.conn-menu-pop {
+  min-width: 184px;
+}
+
+.conn-bots-pop {
+  width: 264px;
+  padding: var(--space-8);
+  gap: var(--space-8);
+}
+/* Only while open: a display value on the closed popover would show it. */
+.conn-bots-pop:popover-open {
+  display: grid;
+}
+
+.conn-bots-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  padding: var(--space-4) var(--space-6) var(--space-8);
+  border-bottom: 1px solid var(--border);
+}
+
+.conn-bots-head-text {
+  min-width: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.conn-bots-title {
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.conn-bots-sub {
+  font-size: var(--fs-12);
+  line-height: 1.3;
+}
+
+.conn-bots-list {
+  display: grid;
+  gap: var(--space-2);
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.conn-bot-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-6);
+  border-radius: var(--radius-6);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.conn-bot-row:hover {
+  background: var(--hover);
+}
+
+.conn-bot-mark {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--text-2);
+}
+
+.conn-bot-name {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-13);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conn-bots-empty {
+  margin: 0;
+  padding: var(--space-6);
+  font-size: var(--fs-12);
+}
+
+.conn-test-status {
+  font-size: var(--fs-12);
+}
+
+.conn-test-ok {
+  color: var(--success-text);
+  font-size: var(--fs-12);
+  overflow-wrap: anywhere;
+}
+
+/* A failed test shows its first lines; the whole text is in the tooltip. */
+.conn-test-err {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font: var(--fs-11) / 1.5 var(--font-mono);
+}
+
+/* Modal dialog */
+.conn-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-modal);
+  background: var(--bg-app);
+  color: var(--text);
+  overflow: hidden;
+  box-shadow: var(--shadow-modal);
+}
+
+.conn-dialog-sm {
+  width: min(440px, calc(100vw - 32px));
+}
+
+.conn-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.conn-dialog::backdrop {
+  background: var(--scrim);
+}
+
+.conn-dialog-form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: calc(100vh - 50px);
+}
+
+.conn-dialog-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  padding: var(--space-16) var(--space-24);
+  border-bottom: 1px solid var(--border);
+}
+
+.conn-dialog-head-text {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.conn-dialog-title {
+  margin: 0;
+  font-size: var(--fs-16);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conn-dialog-sub {
+  margin: 0;
+  font-size: var(--fs-12);
+  line-height: 1.4;
+}
+
+.conn-dialog-close {
+  align-self: flex-start;
+}
+
+.conn-help-box {
+  padding: var(--space-12) var(--space-16);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  line-height: 1.45;
+}
+
+.conn-dialog-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-16) var(--space-24);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.conn-fields-card {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+:root:not([data-theme="light"]) .conn-fields-card {
+  background: var(--bg-sheet);
+}
+
+.conn-field-row {
+  display: grid;
+  grid-template-columns: 128px minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-12);
+  padding: 10px 14px;
+}
+
+.conn-field-row + .conn-field-row {
+  border-top: 1px solid var(--border);
+}
+
+.conn-field-label {
+  padding-top: 7px;
+  font-size: var(--fs-13);
+  font-weight: 500;
+  color: var(--text-2);
+  line-height: 1.4;
+}
+
+.conn-field-val {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.conn-input {
+  width: 100%;
+  min-width: 0;
+  height: var(--ctl-32);
+  padding: 0 var(--space-12);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-8);
+  background: var(--field);
+  color: var(--text);
+  font: var(--fs-13) / 1.45 var(--font-ui);
+}
+
+.conn-input::placeholder {
+  color: var(--text-3);
+}
+
+.conn-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.conn-mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+}
+
+.conn-small-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  height: var(--ctl-28);
+  padding: 0 var(--space-8);
+  font-size: var(--fs-12);
+}
+
+.conn-kv-list {
+  width: 100%;
+  display: grid;
+  gap: var(--space-6);
+}
+
+.conn-kv-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+.conn-kv-row .conn-input {
+  flex: 1;
+}
+
+.conn-secret-tag {
+  flex: none;
+  padding: var(--space-2) var(--space-8);
+  border-radius: var(--radius-pill);
+  background: var(--hover);
+  color: var(--text-3);
+  font-size: var(--fs-11);
+}
+
+.conn-projects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8) var(--space-16);
+  padding-top: var(--space-2);
+}
+
+.conn-proj-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  font-size: var(--fs-13);
+  cursor: pointer;
+}
+
+.conn-dialog-msg {
+  margin: 0;
+}
+
+.conn-dialog-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-8);
+  padding: 14px var(--space-24);
+  border-top: 1px solid var(--border);
+  background: var(--bg-app);
+}
+
+.conn-dialog-test {
+  margin-right: auto;
+}
+
+@media (max-width: 899px) {
+  .conn-list-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .conn-list-row:nth-child(odd) {
+    border-right: 0;
+  }
+}
+
+@media (max-width: 599px) {
+  .conn-topbar-right {
+    width: 100%;
+  }
+
+  .conn-search-box {
+    flex: 1 1 180px;
+    width: auto;
+  }
+
+  .conn-hero {
+    padding: 20px;
+  }
+
+  .conn-prompt-card {
+    padding: 14px 16px;
+  }
+}
+
+@media (max-width: 479px) {
+  .conn-dialog-head {
+    padding: var(--space-12) var(--space-16);
+  }
+
+  .conn-dialog-scroll {
+    padding: var(--space-12) var(--space-16);
+  }
+
+  .conn-field-row {
+    grid-template-columns: 1fr;
+    gap: var(--space-6);
+  }
+
+  .conn-field-label {
+    padding-top: 0;
+  }
+
+  .conn-dialog-foot {
+    padding: var(--space-12) var(--space-16);
+    flex-wrap: wrap;
+  }
+}
+
+/* Narrow: the search takes its own line and the button wraps under it; nothing scrolls sideways. */
+@media (max-width: 640px) {
+  .conn-topbar-right { flex-wrap: wrap; width: 100%; }
+  .conn-topbar-right .conn-search-box { flex: 1 1 100%; width: 100%; }
+}
+.conn-view, .conn-catalog, .conn-list { min-width: 0; max-width: 100%; }
+.conn-view { overflow-x: clip; }
+.content.content-connectors { padding-top: 0; }
+.conn-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: var(--space-24) 0 var(--space-12);
+  background: var(--bg-app);
+  scroll-margin-top: 72px;
+}
+.conn-search-box,
+.conn-search-box input {
+  scroll-margin-top: 72px;
+}
+
+.conn-scm-desc { margin: 0 0 var(--space-8); font-size: var(--fs-13); }
+.conn-scm-line { font-size: var(--fs-13); }
+.conn-scm-host { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); font-size: var(--fs-13); }
+.conn-scm-form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); margin-top: var(--space-4); }
+.conn-scm-form .conn-input { flex: 1 1 180px; min-width: 0; }
+.conn-scm-form .conn-scm-line, .conn-scm-form .pop-error { flex-basis: 100%; }
+.conn-scm-add { justify-self: start; }
+.conn-dot[data-off] { background: var(--text-4); opacity: 0.4; }

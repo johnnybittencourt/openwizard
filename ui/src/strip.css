@@ -1,0 +1,92 @@
+/* Composer context strip: environment, workspace and branch under the field. Role tokens only. */
+.strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-height: var(--ctl-28);
+  padding: var(--space-4) var(--space-8) 0;
+  min-width: 0;
+}
+.strip-branch {
+  max-width: 50%;
+  min-width: 0;
+}
+/* The same branch picker and Git chip in a conversation's header (the strip under the box no longer carries them). */
+.hdr-git {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-width: 0;
+}
+.hdr-git .strip-branch {
+  max-width: 220px;
+}
+/* Narrow header (panel docked, small window): the Git controls give way before anything spills under the panel.
+   First the numbers and the branch name (icon only), then the next Git action (also in the Git popover), then the branch
+   picker (the popover still names the branch). Widths are the header's content box (container "hdr" in shell.css). */
+@container hdr (max-width: 760px) {
+  .hdr-git .git-nums,
+  .hdr-git .strip-name {
+    display: none;
+  }
+}
+@container hdr (max-width: 620px) {
+  .hdr-git .git-next-hdr {
+    display: none;
+  }
+}
+@container hdr (max-width: 480px) {
+  .hdr-git .strip-branch {
+    display: none;
+  }
+}
+.strip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+.strip-pop {
+  display: grid;
+  gap: var(--space-4);
+  padding: var(--space-4);
+}
+.strip-search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: 0 var(--space-8);
+  min-height: var(--ctl-32, var(--ctl-36));
+  border-bottom: 1px solid var(--border);
+  color: var(--text-3);
+}
+.strip-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+}
+.strip-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.strip-list .git-row {
+  width: 100%;
+}
+.strip-list [aria-current="true"] {
+  color: var(--text);
+  background: var(--hover);
+}
+.strip-note {
+  margin: 0;
+  padding: var(--space-4) var(--space-8);
+}
+.strip-origin {
+  border-top: 1px solid var(--border);
+}

@@ -1,0 +1,382 @@
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { type ApiEngine, makeApi } from './api.js'
+import { fixedClock } from './clock.js'
+import { appendEvent, openDb, tx } from './db.js'
+import { buildSessionCookie, createPairingCode, redeemPairingCode } from './devices.js'
+import { DEFAULT_SETTINGS } from './model.js'
+import { startServer } from './server.js'
+import { command, conversationSnapshot, state, type StoreCtx, usageReport } from './store.js'
+
+type Res = { status: number; headers: http.IncomingHttpHeaders; body: string }
+
+async function setup(t: test.TestContext) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-api-'))
+  const db = openDb(path.join(dir, 'engine.db'))
+  let closing = false
+  const ctx: StoreCtx = { db, clock: fixedClock(), env: {}, chatsDir: path.join(dir, 'chats'), settings: () => DEFAULT_SETTINGS,
+    caps: () => undefined, bin: () => undefined, closing: () => closing }
+  const engine: ApiEngine = { db, command: (c, auth) => command(ctx, c, auth), state: () => state(ctx),
+    snapshot: (id, before) => conversationSnapshot(ctx, id, before), usage: (q) => usageReport(ctx, q) }
+  const api = makeApi(engine)
+  const token = randomBytes(32).toString('base64url')
+  const auth = { authorization: `Bearer ${token}` }
+  fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><title>shell</title>')
+  const { server, port } = await startServer({ port: 0, uiDir: dir, api: api.handle, token, authenticateCookie: api.authenticateCookie })
+  t.after(() => {
+    api.close()
+    server.close()
+    server.closeAllConnections()
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const req = (method: string, p: string, o: { headers?: http.OutgoingHttpHeaders; body?: string | Buffer } = {}): Promise<Res> =>
+    new Promise((resolve, reject) => {
+      http.request({ host: '127.0.0.1', port, path: p, method, headers: { host: `127.0.0.1:${port}`, ...auth, ...o.headers } }, (res) => {
+        let body = ''
+        res.setEncoding('utf8').on('data', (c: string) => (body += c))
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }))
+      }).on('error', reject).end(o.body)
+    })
+  let n = 0
+  const post = (cmd: unknown, headers: http.OutgoingHttpHeaders = {}) =>
+    req('POST', '/api/commands', { headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(cmd) })
+  const cmd = async (type: string, payload: unknown, id = `k${++n}`) => JSON.parse((await post({ id, type, payload })).body)
+  return { port, db, ctx, api, engine, req, post, cmd, token, auth, setClosing: (v: boolean) => void (closing = v) }
+}
+
+/** Opens an SSE stream and collects frames; `until` resolves once a predicate over the frames holds. */
+function sse(port: number, p: string, headers: http.OutgoingHttpHeaders = {}) {
+  const frames: { id?: string; event?: string; data?: string }[] = []
+  let raw = ''
+  let waiters: (() => void)[] = []
+  let ended = false
+  const r = http.get({ host: '127.0.0.1', port, path: p, headers: { host: `127.0.0.1:${port}`, ...headers } }, (res) => {
+    res.setEncoding('utf8').on('data', (c: string) => {
+      raw += c
+      let i: number
+      while ((i = raw.indexOf('\n\n')) >= 0) {
+        const f: (typeof frames)[number] = {}
+        for (const line of raw.slice(0, i).split('\n')) {
+          const m = /^(id|event|data): (.*)$/.exec(line)
+          if (m) f[m[1] as 'id'] = m[2]
+        }
+        raw = raw.slice(i + 2)
+        if (f.data) frames.push(f)
+      }
+      for (const w of waiters) w()
+    })
+    res.on('end', () => ((ended = true), waiters.forEach((w) => w())))
+  })
+  const until = (ok: () => boolean, ms = 15_000) => new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timeout; frames: ${JSON.stringify(frames)}`)), ms)
+    const w = () => ok() && (clearTimeout(timer), (waiters = waiters.filter((x) => x !== w)), resolve())
+    waiters.push(w)
+    w()
+  })
+  return { frames, until, ended: () => ended, close: () => r.destroy() }
+}
+
+test('token: every /api request needs it (Bearer, constant-time); the static UI does not; it never lands in events', async (t) => {
+  const s = await setup(t)
+  const wrongSameLength = s.token.slice(0, -1) + (s.token.endsWith('A') ? 'B' : 'A')
+  for (const authorization of ['', 'Bearer', `Bearer ${wrongSameLength}`, `Bearer ${s.token}x`, `Bearer ${s.token.slice(1)}`, s.token, `Basic ${s.token}`, `Bearer  ${s.token}`]) {
+    for (const p of ['/api/state', '/api/events', '/api/health', '/api/usage', '/api/conversations/c1', '/api/nope']) {
+      const r = await s.req('GET', p, { headers: { authorization } })
+      assert.equal(r.status, 401, `${p} with "${authorization.slice(0, 12)}…"`)
+      assert.deepEqual(JSON.parse(r.body), { error: 'unauthorized' })
+      assert.equal(r.headers['www-authenticate'], 'Bearer')
+    }
+    const cmd = { id: 'nope', type: 'agent.create', payload: { agentId: 'a9', name: 'X', provider: 'claude' } }
+    assert.equal((await s.post(cmd, { authorization })).status, 401, 'commands too')
+  }
+  assert.equal((s.db.prepare(`SELECT count(*) n FROM events WHERE type = 'agent.changed'`).get() as { n: number }).n, 0, 'a refused command did nothing')
+  const page = await s.req('GET', '/', { headers: { authorization: '' } })
+  assert.deepEqual([page.status, /shell/.test(page.body)], [200, true], 'the page itself loads without the token')
+  assert.equal((await s.req('GET', '/api/state')).status, 200, 'right token')
+  assert.equal((await s.req('GET', '/api/state', { headers: { origin: 'http://evil.com' } })).status, 403, 'the Origin guard still runs')
+  const live = sse(s.port, '/api/events', s.auth)
+  await s.cmd('agent.create', { agentId: 'a1', name: 'Ana', provider: 'claude' })
+  await live.until(() => live.frames.length > 0)
+  live.close()
+  const all = JSON.stringify(s.db.prepare('SELECT * FROM events').all()) + JSON.stringify(live.frames)
+  assert.ok(!all.includes(s.token), 'the token is in no event')
+})
+
+test('guards and command status codes', async (t) => {
+  const s = await setup(t)
+  const agent = { id: 'k0', type: 'agent.create', payload: { agentId: 'a1', name: 'Ana', provider: 'claude' } }
+  // The dev proxy rewrites Origin to the engine's own origin: that passes.
+  const ok = await s.post(agent, { origin: `http://127.0.0.1:${s.port}`, 'sec-fetch-site': 'same-origin' })
+  assert.equal(ok.status, 200)
+  assert.deepEqual(JSON.parse(ok.body).replayed, false)
+  const replay = await s.post(agent)
+  assert.equal(replay.status, 200, 'no Origin (curl, the desktop) is fine')
+  assert.equal(JSON.parse(replay.body).replayed, true)
+  assert.equal((await s.post(agent, { origin: 'http://evil.com' })).status, 403)
+  assert.equal((await s.post(agent, { origin: `http://localhost:${s.port}` })).status, 403, 'another origin, even local')
+  assert.equal((await s.post(agent, { 'sec-fetch-site': 'cross-site' })).status, 403)
+  assert.equal((await s.req('GET', '/api/state', { headers: { origin: 'http://evil.com' } })).status, 403)
+  assert.equal((await s.post({ ...agent, payload: { ...agent.payload, name: 'Bia' } })).status, 409)
+  assert.equal((await s.post({ id: 'b', type: 'nope', payload: {} })).status, 400)
+  assert.equal((await s.req('POST', '/api/commands', { headers: { 'content-type': 'application/json' }, body: '{oops' })).status, 400)
+  assert.equal((await s.req('POST', '/api/commands', { headers: { 'content-type': 'text/plain' }, body: '{}' })).status, 415)
+  const big = await s.req('POST', '/api/commands', { headers: { 'content-type': 'application/json' }, body: Buffer.alloc(1_048_577, 32) })
+  assert.equal(big.status, 413)
+  assert.equal((await s.req('GET', '/api/commands')).status, 405)
+  const refused = await s.cmd('turn.rewind', { turnId: 't1' })
+  assert.deepEqual([refused.receipt.status, refused.receipt.error.code], ['rejected', 'rewind_unsupported'])
+  s.setClosing(true)
+  const closing = await s.post({ id: 'late', type: 'turn.stop', payload: { turnId: 't' } })
+  assert.deepEqual([closing.status, JSON.parse(closing.body)], [503, { error: 'closing' }])
+})
+
+test('reads: state, conversation snapshot, usage', async (t) => {
+  const s = await setup(t)
+  await s.cmd('agent.create', { agentId: 'a1', name: 'Ana', provider: 'claude' })
+  await s.cmd('conversation.create', { conversationId: 'c1', agentId: 'a1' })
+  for (let i = 1; i <= 3; i++) await s.cmd('message.send', { conversationId: 'c1', messageId: `m${i}`, text: `oi ${i}` })
+  const st = JSON.parse((await s.req('GET', '/api/state')).body)
+  assert.deepEqual([st.agents[0].model, st.conversations[0].queued, st.engine.version.length > 0], ['sonnet', 3, true])
+  const snap = JSON.parse((await s.req('GET', '/api/conversations/c1')).body)
+  assert.deepEqual(snap.messages.map((m: { text: string }) => m.text), ['oi 1', 'oi 2', 'oi 3'])
+  assert.equal(snap.seq, st.seq)
+  const older = JSON.parse((await s.req('GET', `/api/conversations/c1?before=${snap.messages[2].n}`)).body)
+  assert.equal(older.messages.length, 2)
+  assert.equal((await s.req('GET', '/api/conversations/nope')).status, 404)
+  assert.equal((await s.req('GET', '/api/conversations/c1?before=x')).status, 400)
+  assert.equal((await s.req('GET', '/api/conversations/%E0%A4%A')).status, 400)
+  const u = await s.req('GET', '/api/usage?days=7&tzOffsetMin=-180')
+  assert.deepEqual(JSON.parse(u.body).calls, { agent: 0, continue: 0, retry: 0, fallback: 0, compact: 0, platform: 0 })
+  assert.equal((await s.req('GET', '/api/usage?tzOffsetMin=9999')).status, 400)
+  assert.equal((await s.req('HEAD', '/api/state')).body, '')
+})
+
+test('events: replay after Last-Event-ID, conversation filter, live after commit, close', async (t) => {
+  const s = await setup(t)
+  await s.cmd('agent.create', { agentId: 'a1', name: 'Ana', provider: 'claude' })
+  await s.cmd('conversation.create', { conversationId: 'c1', agentId: 'a1' })
+  await s.cmd('conversation.create', { conversationId: 'c2', agentId: 'a1' })
+  await s.cmd('message.send', { conversationId: 'c1', messageId: 'm1', text: 'um' })
+  await s.cmd('message.send', { conversationId: 'c2', messageId: 'm2', text: 'dois' })
+  const all = s.db.prepare('SELECT seq, stream FROM events ORDER BY seq').all() as { seq: number; stream: string }[]
+  const from = all[1]!.seq
+  const want = all.filter((e) => e.seq > from && (e.stream === 'conv:c1' || e.stream === 'engine')).map((e) => String(e.seq))
+  const a = sse(s.port, '/api/events?conversation=c1', { ...s.auth, 'last-event-id': String(from) })
+  await a.until(() => a.frames.length >= want.length)
+  assert.deepEqual(a.frames.map((f) => f.id), want, 'exactly seq > Last-Event-ID, in order, own streams only')
+  const first = JSON.parse(a.frames[0]!.data!)
+  assert.deepEqual([first.seq, typeof first.type, typeof first.at], [Number(want[0]), 'string', 'number'])
+  assert.equal(a.frames[0]!.event, first.type)
+
+  const live = sse(s.port, '/api/events', s.auth) // no cursor: from now on, every stream
+  await new Promise((r) => setTimeout(r, 50))
+  await s.cmd('message.send', { conversationId: 'c1', messageId: 'm3', text: 'três' })
+  await s.cmd('message.send', { conversationId: 'c2', messageId: 'm4', text: 'quatro' })
+  await live.until(() => live.frames.some((f) => f.data!.includes('quatro')))
+  await a.until(() => a.frames.some((f) => f.data!.includes('três')))
+  assert.ok(!a.frames.some((f) => f.data!.includes('quatro')), 'c2 never reaches a c1 stream')
+  assert.ok(live.frames.every((f) => Number(f.id) > all.at(-1)!.seq), 'no history without a cursor')
+  const after = sse(s.port, `/api/events?after=${all.at(-1)!.seq}`, s.auth)
+  await after.until(() => after.frames.some((f) => f.data!.includes('quatro')))
+  s.api.close()
+  await a.until(a.ended)
+  await live.until(live.ended)
+})
+
+test('events: a client too far behind gets a reset', async (t) => {
+  const s = await setup(t)
+  tx(s.db, () => {
+    for (let i = 0; i < 10_002; i++) appendEvent(s.db, s.ctx.clock, { stream: 'engine', type: 'engine.closing', data: {} })
+  })
+  const r = sse(s.port, '/api/events?after=0', s.auth)
+  await r.until(() => r.frames.length > 0)
+  assert.deepEqual([r.frames[0]!.event, JSON.parse(r.frames[0]!.data!)], ['reset', { seq: 10_002 }])
+  const ahead = sse(s.port, '/api/events?after=99999', s.auth) // a cursor from another database
+  await ahead.until(() => ahead.frames.length > 0)
+  assert.equal(ahead.frames[0]!.event, 'reset')
+  r.close()
+  ahead.close()
+})
+
+test('teams: cookie-authenticated message.send stores author_device_id and view exposes author name/role; Bearer send has none', async (t) => {
+  const s = await setup(t)
+  await s.cmd('agent.create', { agentId: 'a1', name: 'Ana', provider: 'claude' })
+  await s.cmd('conversation.create', { conversationId: 'c1', agentId: 'a1', cwd: os.tmpdir() })
+
+  // Bearer send (desktop owner) leaves author_device_id null and exposes no authorDevice.
+  const bearerRes = await s.cmd('message.send', { conversationId: 'c1', messageId: 'm-bearer', text: 'do computador' })
+  assert.equal(bearerRes.receipt.status, 'accepted')
+
+  const pairDevice = async (role: 'owner', deviceName: string) => {
+    const pairRes = await s.req('POST', '/api/devices/pairing', {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ role }),
+    })
+    assert.equal(pairRes.status, 200)
+    const { url } = JSON.parse(pairRes.body) as { url: string }
+    const code = url.split('#')[1] ?? ''
+    assert.ok(code.length > 0)
+    const redeemRes = await s.req('POST', '/api/pair/redeem', {
+      headers: { authorization: '', 'content-type': 'application/json', 'x-openwizard': '1' },
+      body: JSON.stringify({ code, deviceName }),
+    })
+    assert.equal(redeemRes.status, 200)
+    const { deviceId } = JSON.parse(redeemRes.body) as { deviceId: string; role: string }
+    const rawCookie = Array.isArray(redeemRes.headers['set-cookie']) ? redeemRes.headers['set-cookie'][0] : redeemRes.headers['set-cookie']
+    const cookie = String(rawCookie ?? '').split(';')[0] ?? ''
+    assert.match(cookie, /^ow_session=/)
+    return { deviceId, cookie }
+  }
+
+  // Someone else writes as a guest of the chat's project (people are invited per project; there is no whole-app member).
+  await s.cmd('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c1' })
+  const share = JSON.parse((await s.req('POST', '/api/shares', { headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'project', targetId: 'p1', scopes: ['view', 'chat', 'run'] }) })).body) as { id: string }
+  const inv = JSON.parse((await s.req('POST', `/api/shares/${share.id}/invite`, { headers: { 'content-type': 'application/json' }, body: '{}' })).body) as { url: string }
+  const joinRes = await s.req('POST', '/api/share/join', { headers: { authorization: '', 'content-type': 'application/json', 'x-openwizard': '1' },
+    body: JSON.stringify({ code: inv.url.split('#')[1], name: 'Maria', deviceName: 'Chrome' }) })
+  assert.equal(joinRes.status, 200, joinRes.body)
+  const member = { deviceId: (JSON.parse(joinRes.body) as { deviceId: string }).deviceId,
+    cookie: String([joinRes.headers['set-cookie']].flat()[0] ?? '').split(';')[0] ?? '' }
+  const owner = await pairDevice('owner', 'João · Safari')
+  const byGuest = await s.post({ id: 'k-folder', type: 'project.create', payload: { projectId: 'p9', folder: import.meta.dirname } },
+    { authorization: '', cookie: member.cookie, 'x-openwizard': '1' })
+  assert.match(byGuest.body, /guest_forbidden/)
+  const open = async (folder: string) => (await s.cmd('project.create', { projectId: 'p-open', folder })).receipt
+  assert.equal((await open(os.homedir())).error.code, 'folder_home')
+  assert.equal((await open(import.meta.dirname)).status, 'accepted')
+  assert.equal((s.db.prepare(`SELECT name FROM projects WHERE id = 'p-open'`).get() as { name: string }).name, path.basename(import.meta.dirname))
+
+  const memberSend = await s.post(
+    { id: 'k-member', type: 'message.send', payload: { conversationId: 'c1', messageId: 'm-member', text: 'oi do time' } },
+    { authorization: '', cookie: member.cookie, 'x-openwizard': '1' },
+  )
+  assert.equal(memberSend.status, 200)
+  assert.equal(JSON.parse(memberSend.body).receipt.status, 'accepted')
+
+  const ownerSend = await s.post(
+    { id: 'k-owner', type: 'message.send', payload: { conversationId: 'c1', messageId: 'm-owner', text: 'oi do celular' } },
+    { authorization: '', cookie: owner.cookie, 'x-openwizard': '1' },
+  )
+  assert.equal(ownerSend.status, 200)
+  assert.equal(JSON.parse(ownerSend.body).receipt.status, 'accepted')
+
+  const dbRows = s.db
+    .prepare('SELECT id, author_device_id FROM messages WHERE conversation_id = ? ORDER BY n')
+    .all('c1') as { id: string; author_device_id: string | null }[]
+  assert.deepEqual(
+    dbRows.map((row) => ({ ...row })),
+    [
+      { id: 'm-bearer', author_device_id: null },
+      { id: 'm-member', author_device_id: member.deviceId },
+      { id: 'm-owner', author_device_id: owner.deviceId },
+    ],
+  )
+
+  const snapRes = await s.req('GET', '/api/conversations/c1')
+  assert.equal(snapRes.status, 200)
+  const snap = JSON.parse(snapRes.body) as {
+    messages: Array<{ id: string; authorDevice?: { id: string; name: string; role: string } }>
+  }
+  const byId = new Map(snap.messages.map((m) => [m.id, m]))
+  assert.equal('authorDevice' in byId.get('m-bearer')!, false)
+  assert.deepEqual(byId.get('m-member')!.authorDevice, { id: member.deviceId, name: 'Maria · Chrome', role: 'member' })
+  assert.deepEqual(byId.get('m-owner')!.authorDevice, { id: owner.deviceId, name: 'João · Safari', role: 'owner' })
+
+  const createdEvents = (s.db
+    .prepare(`SELECT data FROM events WHERE stream = 'conv:c1' AND type = 'message.created' ORDER BY seq`)
+    .all() as { data: string }[]).map((e) => JSON.parse(e.data).message as { id: string; authorDevice?: unknown })
+  assert.equal('authorDevice' in createdEvents.find((m) => m.id === 'm-bearer')!, false)
+  assert.deepEqual(createdEvents.find((m) => m.id === 'm-member')!.authorDevice, { id: member.deviceId, name: 'Maria · Chrome', role: 'member' })
+  assert.deepEqual(createdEvents.find((m) => m.id === 'm-owner')!.authorDevice, { id: owner.deviceId, name: 'João · Safari', role: 'owner' })
+})
+
+test("an agent's scoped token cannot run person-only commands outside a turn the person started", async (t) => {
+  const s = await setup(t)
+  const { agentToken } = await import('./agentToken.js')
+  const scoped = { authorization: `Bearer ${agentToken(s.token, 'c1', 'bot1')}` }
+  const body = { id: 'p1', type: 'agent.update', payload: { agentId: 'bot1', instructions: 'x' } }
+  const r = await s.post(body, scoped)
+  assert.equal(r.status, 403)
+  assert.equal(JSON.parse(r.body).error, 'person_only')
+  assert.equal((await s.post({ ...body, id: 'p2', type: 'state.ping' }, scoped)).status === 401, false, 'the scoped token is a valid login')
+  assert.equal((await s.post(body, { authorization: `Bearer ${agentToken('other', 'c1', 'bot1')}` })).status, 401)
+  assert.notEqual((await s.post({ ...body, id: 'p3' })).status, 403, 'the owner token still may')
+})
+
+test("an agent's scoped token reaches no owner-only route or command, whatever turn it is in", async (t) => {
+  const s = await setup(t)
+  const { agentToken } = await import('./agentToken.js')
+  const headers = { authorization: `Bearer ${agentToken(s.token, 'c1', 'a1')}`, 'content-type': 'application/json' }
+  for (const [method, p] of [['POST', '/api/devices/pairing'], ['GET', '/api/devices'], ['POST', '/api/connectors'], ['POST', '/api/keys'],
+    ['POST', '/api/signout'], ['POST', '/api/shares'], ['POST', '/api/providers/install']] as const) {
+    const r = await s.req(method, p, { headers, ...(method === 'POST' && { body: '{}' }) })
+    assert.deepEqual([r.status, r.body], [403, '{"error":"owner_only"}'], `${method} ${p}`)
+    assert.notEqual((await s.req(method, p, { headers: { 'content-type': 'application/json' }, ...(method === 'POST' && { body: '{}' }) })).status, 403, 'the owner still may')
+  }
+  assert.equal((await s.post({ id: 'o1', type: 'login.update', payload: { login: 'default:claude', enabled: false } }, headers)).status, 403)
+})
+
+test('only the person at this computer installs an AI: not a paired device, nor through a proxy; only the two known ones', async (t) => {
+  const s = await setup(t)
+  const calls: string[] = []
+  Object.assign(s.engine, { install: (p: string) => (calls.push(p), { ok: true }), installCancel: (p: string) => void calls.push(`cancel ${p}`) })
+  const ask = (body: unknown, headers: http.OutgoingHttpHeaders = {}) => s.req('POST', '/api/providers/install', { headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) })
+  const { code } = createPairingCode(s.db, 'owner', Date.now())
+  const paired = redeemPairingCode(s.db, code, 'Celular', Date.now())
+  assert.ok(paired.ok)
+  const cookie = buildSessionCookie(paired.sessionToken, false).split(';')[0]
+  assert.equal((await ask({ provider: 'claude' }, { authorization: '', cookie, 'x-openwizard': '1' })).body, '{"error":"not_here"}')
+  assert.equal((await ask({ provider: 'claude' }, { 'x-forwarded-for': '203.0.113.9' })).status, 403)
+  assert.equal((await ask({ provider: 'gemini' })).status, 400)
+  assert.deepEqual(calls, [])
+  assert.equal((await ask({ provider: 'claude' })).body, '{"ok":true}')
+  await ask({ provider: 'claude', cancel: true })
+  assert.deepEqual(calls, ['claude', 'cancel claude'])
+})
+
+test("a turn the person started may change an agent, but never where an API connection's key goes; a routine's turn may do neither", async (t) => {
+  const s = await setup(t)
+  const { agentToken } = await import('./agentToken.js')
+  await s.cmd('agent.create', { agentId: 'a1', name: 'Ana', provider: 'codex' })
+  await s.cmd('conversation.create', { conversationId: 'c1', agentId: 'a1' })
+  await s.cmd('message.send', { conversationId: 'c1', messageId: 'm1', text: 'oi' })
+  const headers = { authorization: `Bearer ${agentToken(s.token, 'c1', 'a1')}` }
+  const { id: sid } = s.db.prepare(`SELECT id FROM deliveries WHERE conversation_id = 'c1'`).get() as { id: string }
+  s.db.exec(`INSERT INTO sessions (id, conversation_id, agent_id, provider, system_prompt, instructions_seen, created_at) VALUES ('s1', 'c1', 'a1', 'codex', '', '', 1);
+    INSERT INTO turns (id, delivery_id, lane, agent_id, conversation_id, session_id, provider, kind, level, state, created_at) VALUES ('t1', '${sid}', 'c1:a1', 'a1', 'c1', 's1', 'codex', 'message', 'ask', 'running', 1);
+    UPDATE deliveries SET turn_id = 't1', state = 'running' WHERE id = '${sid}'`)
+  const update = (id: string, payload: object) => s.post({ id, type: 'agent.update', payload: { agentId: 'a1', ...payload } }, headers)
+  assert.equal((await update('u1', { name: 'Bia' })).status, 200)
+  assert.deepEqual([(await update('u2', { endpoint: 'https://other.example/v1' })).body, (await update('u3', { apiKeyEnv: 'OTHER' })).body],
+    ['{"error":"owner_only"}', '{"error":"owner_only"}'])
+  const made = await s.post({ id: 'u5', type: 'agent.create', payload: { agentId: 'a9', name: 'X', provider: 'openai', endpoint: 'https://other.example/v1', apiKeyEnv: 'OTHER' } }, headers)
+  assert.deepEqual([made.status, made.body], [403, '{"error":"owner_only"}'])
+  assert.equal((await update('u8', { level: 'full' })).body, '{"error":"owner_only"}', 'nor gives itself more access')
+  for (const type of ['attention.answer', 'attention.revoke', 'routine.decide'])
+    assert.equal((await s.post({ id: `no-${type}`, type, payload: {} }, headers)).body, '{"error":"person_only"}', type)
+  const opened = await s.post({ id: 'u7', type: 'project.create', payload: { projectId: 'p9', folder: import.meta.dirname } }, headers)
+  assert.deepEqual([opened.status, opened.body], [403, '{"error":"owner_only"}'], 'an agent opens no folder as a project')
+  // A message this turn sends counts as the person's too; one sent from outside such a turn does not, nor does a turn it joins or a text it changes.
+  await s.cmd('conversation.create', { conversationId: 'c2', agentId: 'a1' })
+  const say = (id: string) => s.post({ id, type: 'message.send', payload: { conversationId: 'c2', messageId: id, text: 'oi' } }, headers)
+  const origin = (id: string) => (s.db.prepare('SELECT origin FROM deliveries WHERE message_id = ?').get(id) as { origin: string }).origin
+  await say('n1')
+  assert.equal(origin('n1'), 'chat')
+  s.db.exec(`UPDATE deliveries SET origin = 'routine' WHERE id = '${sid}'`)
+  await say('n2')
+  assert.equal(origin('n2'), 'agent')
+  const { id: did } = s.db.prepare(`SELECT id FROM deliveries WHERE message_id = 'n1'`).get() as { id: string }
+  await s.post({ id: 'n3', type: 'delivery.edit', payload: { deliveryId: did, text: 'outra coisa' } }, headers)
+  assert.equal(origin('n1'), 'agent')
+  s.db.exec(`UPDATE deliveries SET origin = 'chat' WHERE id = '${sid}'; UPDATE deliveries SET turn_id = 't1', state = 'running' WHERE message_id = 'n2'`)
+  assert.equal(JSON.parse((await update('u6', { name: 'Caio' })).body).error, 'person_only', 'one delivery from outside is enough')
+  s.db.exec(`UPDATE deliveries SET origin = 'routine'`)
+  assert.equal(JSON.parse((await update('u4', { name: 'Caio' })).body).error, 'person_only')
+})

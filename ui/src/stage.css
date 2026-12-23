@@ -1,0 +1,69 @@
+/* Environment identification: channel artwork behind the sidebar header and the send button, and the version pill. */
+:root {
+  --stage-art-top: oklch(0.58 0.15 257);
+  --stage-art-mid: oklch(0.457 0.159 262);
+  --stage-art-bottom: oklch(0.291 0.137 268);
+  --stage-art-highlight: oklch(0.952 0.037 215);
+  --stage-art-secondary: oklch(0.795 0.121 235);
+  --stage-art-line: oklch(0.96 0.029 218);
+  --stage-art-grid-line: oklch(0.967 0.018 240);
+  --stage-night-top: oklch(0.284 0.117 297);
+  --stage-night-mid: oklch(0.227 0.086 278);
+  --stage-night-bottom: oklch(0.2 0.056 261);
+  --stage-night-highlight: oklch(0.707 0.157 252);
+  --stage-night-secondary: oklch(0.6 0.182 277);
+  --stage-night-tertiary: oklch(0.626 0.211 306);
+  --stage-night-line: oklch(0.939 0.029 273);
+  --stage-night-glow-highlight: oklch(0.554 0.177 272);
+  --stage-night-glow-secondary: oklch(0.346 0.117 274);
+  --stage-night-sparkle: oklch(0.881 0.058 269);
+}
+.stage-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.stage-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, black 0%, black 55%, transparent 92%);
+}
+.sidebar > .top[data-stage] {
+  position: relative;
+}
+.sidebar > .top[data-stage] > :not(.stage-backdrop) {
+  position: relative;
+  z-index: 1;
+}
+.sidebar > .top[data-stage] .side-brand,
+.sidebar > .top[data-stage] .side-brand-link,
+.sidebar > .top[data-stage] .side-logo,
+.sidebar > .top[data-stage] .icon-btn,
+.sidebar > .top[data-stage] .env-name,
+.sidebar > .top[data-stage] .env-btn {
+  color: #fff;
+}
+.stage-pill {
+  flex: none;
+  padding: 0 var(--space-6);
+  border-radius: var(--radius-pill);
+  background: var(--hover);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+.send[data-stage] {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: transparent;
+  color: #fff;
+}
+.send[data-stage] > .stage-btn-art {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}

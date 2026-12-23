@@ -1,0 +1,52 @@
+---
+import { DOC_SLUGS, docFor } from "../../i18n/docs";
+import { localeStaticPaths } from "../../i18n/locales";
+import Layout from "../../layouts/Layout.astro";
+
+export const getStaticPaths = () =>
+  localeStaticPaths().flatMap(({ params, props }) => DOC_SLUGS.map((doc) => ({ params: { ...params, doc }, props: { ...props, slug: doc } })));
+
+const { locale, slug } = Astro.props;
+const doc = docFor(locale, slug);
+---
+
+<Layout title={`${doc.title} | OpenWizard`} description={doc.lede} locale={locale} path={`/${slug}`}>
+  <article class="wrap doc">
+    <header>
+      <h1>{doc.title}</h1>
+      <p class="soft lede">{doc.lede}</p>
+      {doc.updated && <p class="soft date">{doc.updated}</p>}
+    </header>
+    {doc.sections.map(([id, heading, html]) => (
+      <section id={id}>
+        <h2><a href={`#${id}`}>{heading}</a></h2>
+        <div class="body" set:html={html} />
+      </section>
+    ))}
+  </article>
+</Layout>
+
+<style>
+  .doc { padding-top: 72px; }
+  .lede { margin-top: 16px; max-width: 56ch; font-size: 1.12em; }
+  .date { margin-top: 12px; font-size: 15px; }
+  section { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 12px 64px; margin-top: 40px; padding-top: 32px; border-top: 1px solid var(--line); }
+  header + section { margin-top: 56px; }
+  h2 { font-size: 1.2rem; letter-spacing: -0.015em; line-height: 1.3; }
+  h2 a { text-decoration: none; }
+  h2 a:hover { text-decoration: underline; }
+  section:target h2 { color: #fff; text-decoration: underline; text-underline-offset: 6px; }
+  .body { max-width: 66ch; color: var(--soft); }
+  .body :global(* + *) { margin-top: 14px; }
+  .body :global(strong), .body :global(dt), .body :global(a), .body :global(code) { color: var(--fg); }
+  .body :global(strong) { font-weight: 550; }
+  .body :global(p > *), .body :global(li > *) { margin-top: 0; }
+  .body :global(ul) { padding-left: 1.1em; list-style: disc; }
+  .body :global(li + li) { margin-top: 8px; }
+  .body :global(dt) { font-weight: 550; }
+  .body :global(dt + dd) { margin: 2px 0 0; }
+  @media (max-width: 720px) {
+    .doc { padding-top: 48px; }
+    section { grid-template-columns: 1fr; }
+  }
+</style>

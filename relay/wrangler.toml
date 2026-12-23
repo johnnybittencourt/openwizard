@@ -1,0 +1,22 @@
+# The OpenWizard relay (relay/README.md). Deploy only after the owner approves: npx wrangler deploy --config relay/wrangler.toml
+name = "openwizard-relay"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+
+# One Durable Object per room (a host and its guests). SQLite-backed: the class the free plan allows. Nothing is stored in it.
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
+
+# Code lookups per address: 30 guest connections a minute (shared/relay.ts RELAY_LIMITS.lookupsPerIpPerMinute).
+[[unsafe.bindings]]
+name = "LOOKUPS"
+type = "ratelimit"
+namespace_id = "4420"
+simple = { limit = 30, period = 60 }
+
+routes = [{ pattern = "relay.openwizard.site", custom_domain = true }]

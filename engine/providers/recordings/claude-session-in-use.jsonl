@@ -1,0 +1,4 @@
+{"kind":"header","cli":"claude","cliVersion":"2.1.302","model":"unknown","recordedAt":"2026-10-30","transport":"stdio","args":["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--include-partial-messages","--replay-user-messages","--model","haiku","--permission-mode","manual","--permission-prompt-tool","stdio","--strict-mcp-config","--mcp-config","{\"mcpServers\":{}}","--session-id","f6c12537-d439-43aa-a735-2a64ad0ac686"],"scenario":"session-in-use","notes":"--session-id de uma sessão que já existe (a do cenário turn)."}
+{"dir":"in","dt":1,"line":"{\"type\":\"user\",\"uuid\":\"eefa60a4-00a0-462b-883e-e9ff91d81f1e\",\"message\":{\"role\":\"user\",\"content\":\"ok\"}}"}
+{"dir":"err","dt":272,"line":"Error: Session ID f6c12537-d439-43aa-a735-2a64ad0ac686 is already in use."}
+{"kind":"exit","code":1,"signal":null}

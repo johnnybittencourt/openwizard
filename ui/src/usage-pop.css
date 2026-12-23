@@ -1,0 +1,176 @@
+/* Footer usage: the trigger with mini bars, the list popover and its inline windows detail. Role tokens only; nothing animates. */
+.usage-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-10);
+  height: 20px;
+  padding: 0 var(--space-6);
+  border: 0;
+  border-radius: var(--radius-6);
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.usage-trigger:hover {
+  background: var(--hover);
+}
+.usage-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.usage-initial {
+  position: absolute;
+  right: -3px;
+  bottom: -2px;
+  min-width: 9px;
+  height: 9px;
+  padding: 0 1px;
+  border-radius: 999px;
+  background: var(--bg-frame);
+  color: var(--text);
+  font: 700 7px / 9px var(--font-ui);
+  text-align: center;
+  box-shadow: 0 0 0 1px var(--border);
+}
+.usage-session {
+  font-variant-numeric: tabular-nums;
+}
+.usage-wk {
+  font-size: 10px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.usage-more {
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--hover);
+  color: var(--text-2);
+  font-size: 10px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.usage-mini,
+.usage-track {
+  display: inline-block;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--hover);
+  overflow: hidden;
+}
+.usage-mini {
+  width: 18px;
+}
+.usage-mini > i,
+.usage-track > i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+}
+[data-warn] > .usage-mini > i,
+[data-warn] .usage-track > i {
+  background: var(--warning);
+}
+.footer-pop {
+  overflow-y: auto;
+}
+.usage-pop-wrap {
+  font: var(--fs-13) / 1.4 var(--font-ui);
+  white-space: normal;
+  letter-spacing: normal;
+}
+.usage-pop {
+  display: grid;
+  gap: var(--space-8);
+  padding: var(--space-8);
+  font-size: var(--fs-13);
+}
+.usage-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.usage-row {
+  width: 100%;
+  display: grid;
+  gap: var(--space-6);
+  padding: var(--space-8);
+  border: 0;
+  border-radius: var(--radius-6);
+  background: none;
+  color: var(--text);
+  text-align: left;
+  font: inherit;
+}
+.usage-row:hover,
+.usage-row[aria-expanded="true"] {
+  background: var(--hover);
+}
+.usage-row[data-warn] .usage-pct {
+  padding: 1px var(--space-6);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--warning-text);
+  font-weight: 600;
+}
+.usage-row-top,
+.usage-win-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+.usage-row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.usage-pct {
+  margin-left: auto;
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+.usage-row-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+.usage-row-bar .usage-track {
+  flex: 1;
+}
+.usage-left {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+.usage-side {
+  display: grid;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-8) var(--space-4);
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-13);
+}
+.usage-side-title {
+  margin: 0;
+  font-size: var(--fs-12);
+  font-weight: 600;
+  color: var(--text-2);
+}
+.usage-side-foot {
+  margin: 0;
+}
+.usage-win {
+  display: grid;
+  gap: var(--space-4);
+}
+.usage-win .usage-track {
+  display: block;
+}

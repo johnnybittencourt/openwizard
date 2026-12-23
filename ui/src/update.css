@@ -1,0 +1,463 @@
+/* Unified update notices: app update pill, sidebar provider update strip and provider card inline notice.
+   Role tokens only. Zero idle animation: the spinner only mounts while checking/updating. */
+.updn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.updn[data-state="ready"],
+.updn[data-state="done"] {
+  color: var(--success-text);
+}
+
+.updn[data-state="failed"] {
+  color: var(--danger-text);
+}
+
+/* Variant: sidebar strip (docked flat above the sidebar footer). */
+.updn[data-variant="strip"] {
+  flex: none;
+  margin: 0;
+  min-height: var(--ctl-32);
+  padding: var(--space-2) var(--space-4) var(--space-2) var(--space-12);
+  border-top: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg-app);
+  white-space: nowrap;
+}
+.updn[data-variant="strip"] .updn-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.updn[data-variant="strip"] .updn-action { height: var(--ctl-24); padding-inline: var(--space-8); font-size: var(--fs-12); }
+
+/* Variant: inline notice inside a Providers settings card. */
+.updn[data-variant="inline"] {
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-8);
+  background: var(--bg-app);
+}
+
+/* Variant: icon-only check button in the sidebar footer (idle/checking). */
+.updn-icon-wrap {
+  margin-left: auto;
+  display: inline-flex;
+}
+
+.updn-icon-btn[aria-disabled="true"] {
+  cursor: default;
+}
+
+/* Variant: compact pill in the sidebar footer when an app update is active. */
+.updn[data-variant="pill"] {
+  margin-left: auto;
+  min-width: 0;
+  max-width: calc(100% - 40px);
+  padding: 2px var(--space-6);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-8);
+  background: var(--surface);
+}
+
+.updn-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  color: inherit;
+  text-decoration: none;
+}
+
+.updn-main-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.updn-main-btn[aria-disabled="true"] {
+  cursor: default;
+}
+
+.updn-main > svg {
+  flex: none;
+  color: var(--text-3);
+}
+
+.updn[data-state="ready"] .updn-main > svg,
+.updn[data-state="done"] .updn-main > svg {
+  color: var(--success-text);
+}
+
+.updn[data-state="failed"] .updn-main > svg {
+  color: var(--danger-text);
+}
+
+.updn-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.updn[data-variant="pill"] .updn-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.updn-action {
+  flex: none;
+  height: var(--ctl-24);
+  padding: 0 var(--space-8);
+  font-size: var(--fs-12);
+}
+
+.updn-ext {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  height: var(--ctl-24);
+  padding: 0 var(--space-6);
+  border-radius: var(--radius-6);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.updn-ext:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.updn-x {
+  flex: none;
+  width: var(--ctl-24);
+  height: var(--ctl-24);
+  color: var(--text-3);
+}
+
+.updn-x:hover {
+  color: var(--text);
+}
+
+/* Progress ring: static conic arc for known percent, or one CSS spinner only while actively running. */
+.updn-ring {
+  flex: none;
+  display: inline-block;
+  border-radius: 50%;
+}
+
+.updn-pct {
+  background: conic-gradient(var(--text-2) var(--pct), color-mix(in srgb, var(--text-3) 30%, transparent) 0);
+  mask-image: radial-gradient(circle, transparent 4px, black 5px);
+}
+
+.updn-spin {
+  border: 1.5px solid color-mix(in srgb, var(--text-3) 30%, transparent);
+  border-top-color: var(--text-2);
+}
+
+/* Quiet hover/focus release notes card. */
+.updn-notes {
+  display: none;
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + var(--space-6));
+  z-index: 30;
+  width: 280px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-12);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-pop);
+  font-size: var(--fs-12);
+  color: var(--text-2);
+  text-align: left;
+}
+
+.updn[data-variant="icon"] .updn-notes,
+.updn[data-variant="pill"] .updn-notes {
+  left: auto;
+  right: 0;
+}
+
+.updn:hover .updn-notes,
+.updn:focus-within .updn-notes {
+  display: block;
+}
+
+.updn-notes-title {
+  margin: 0;
+  font-size: var(--fs-13);
+  font-weight: 500;
+  color: var(--text);
+}
+
+.updn-notes-sub {
+  margin: var(--space-2) 0 0;
+  color: var(--text-3);
+}
+
+.updn-notes-head {
+  margin: var(--space-8) 0 var(--space-4);
+  font-size: var(--fs-12);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.updn-notes ul {
+  margin: 0;
+  padding-left: var(--space-16);
+  display: grid;
+  gap: var(--space-4);
+}
+
+.updn-notes-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  margin-top: var(--space-8);
+  color: var(--text-3);
+  text-decoration: none;
+}
+
+.updn-notes-link:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+/* The update notice: a line of its own above the sidebar's bottom row; the text wraps in a narrow sidebar. */
+.side-upd { flex: none; background: var(--bg-app); border-right: 1px solid var(--border); border-top: 1px solid var(--border); }
+.side-upd-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border: 0;
+  background: none;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.side-upd-btn:hover { background: var(--hover); color: var(--text); }
+.side-upd-btn > svg { flex: none; }
+.side-upd-text { flex: 1; min-width: 0; }
+.side-upd-btn b { flex: none; font-weight: 500; color: var(--link); }
+
+/* "Atualizar tudo" and "Novidades" modals. */
+.updn-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: var(--space-16);
+  background: color-mix(in srgb, var(--bg-app) 68%, transparent);
+  backdrop-filter: blur(4px);
+}
+
+.updn-modal {
+  width: min(520px, 100%);
+  max-height: min(640px, calc(100vh - 32px));
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-12);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
+  text-align: left;
+}
+
+.updn-modal-sm {
+  width: min(440px, 100%);
+}
+
+.updn-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-12);
+  padding: var(--space-16) var(--space-16) var(--space-12);
+  border-bottom: 1px solid var(--border);
+}
+
+.updn-modal-title {
+  margin: 0;
+  font-size: var(--fs-15);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.updn-modal-sub {
+  margin: var(--space-4) 0 0;
+  font-size: var(--fs-12);
+  color: var(--text-3);
+}
+
+.updn-modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-16);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.updn-sec {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.updn-sec-title {
+  margin: 0;
+  font-size: var(--fs-12);
+  font-weight: 600;
+  color: var(--text-3);
+}
+
+.updn-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-8);
+  background: var(--bg-app);
+  overflow: hidden;
+}
+
+.updn-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-10);
+  padding: var(--space-10) var(--space-12);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-13);
+}
+
+.updn-row:last-child {
+  border-bottom: 0;
+}
+
+.updn-row-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-6);
+  background: var(--surface);
+  color: var(--text-2);
+}
+
+.updn-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.updn-row-name {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-6);
+  font-weight: 500;
+  color: var(--text);
+}
+
+.updn-row-ver {
+  font-size: var(--fs-12);
+  font-weight: 400;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.updn-row-meta {
+  margin-top: 2px;
+  font-size: var(--fs-12);
+  color: var(--text-3);
+}
+
+.updn-row-err {
+  margin-top: 2px;
+  font-size: var(--fs-12);
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+}
+
+.updn-row-end {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.updn-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: 2px var(--space-8);
+  border-radius: 999px;
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+  background: var(--surface);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.updn-badge[data-tone="green"] {
+  background: color-mix(in srgb, var(--success-text) 14%, transparent);
+  color: var(--success-text);
+}
+
+.updn-badge[data-tone="amber"] {
+  background: color-mix(in srgb, var(--warning-text, #d97706) 14%, transparent);
+  color: var(--warning-text, #d97706);
+}
+
+.updn-badge[data-tone="red"] {
+  background: color-mix(in srgb, var(--danger-text) 14%, transparent);
+  color: var(--danger-text);
+}
+
+.updn-row-btn {
+  height: var(--ctl-24);
+  padding: 0 var(--space-8);
+  font-size: var(--fs-12);
+}
+
+.updn-whats-list {
+  margin: 0;
+  padding-left: var(--space-16);
+  display: grid;
+  gap: var(--space-6);
+  font-size: var(--fs-13);
+  color: var(--text-2);
+}
+
+.updn-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: var(--space-12) var(--space-16);
+  border-top: 1px solid var(--border);
+}
+
+.updn-modal-foot-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  margin-left: auto;
+}

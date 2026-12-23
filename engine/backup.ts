@@ -1,0 +1,389 @@
+// Copies of the person's own data (conversations database, attachments, Segundo Cérebro), kept in a folder they can
+// point at a synced drive. Stored keys, account logins, logs and leases are left out (from the first OpenWizard).
+//   <root>/<YYYY-MM-DD_HHmmss>/   one complete copy      backup.json   what it holds
+// A restore is only staged here; it is applied at the next start, before the database is opened.
+import fs from 'node:fs'
+import path from 'node:path'
+import { backup as sqliteBackup, DatabaseSync, type StatementSync } from 'node:sqlite'
+import { within } from './rows.js'
+
+/** What a copy holds, by name: the engine's data dir and the notes folder (next to the chats folder). */
+export type Sources = { data: string; brain: string }
+const SKIP = /\.(sqlite|db)-(wal|shm|journal)$/ // a database is copied whole through copyDb
+// What a copy takes from the data dir: the database, attachments and the notes' index. Never the rest (stored keys,
+// the browser profile and its caches, ports, settings).
+const DATA = ['engine.db', 'attachments', 'brain']
+const MANIFEST = 'backup.json'
+const PENDING = 'restore-pending.json'
+const NAME = /^\d{4}-\d{2}-\d{2}_\d{6}$/
+
+export interface BackupInfo {
+  name: string
+  createdAt: number
+  appVersion: string
+  reason: 'daily' | 'manual' | 'before-update' | 'before-restore'
+  bytes: number
+}
+export interface BackupSettings {
+  enabled: boolean // a copy by itself once a day and after each app update
+  folder: string // '' = the default folder
+  keep: number
+}
+export const DEFAULT_BACKUP: BackupSettings = { enabled: true, folder: '', keep: 7 }
+const DAY = 24 * 60 * 60 * 1000
+
+const pad = (n: number) => String(n).padStart(2, '0')
+const nameOf = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+
+/** A consistent copy of a database that may be in use, without its write-ahead files. */
+async function copyDb(from: string, to: string): Promise<void> {
+  const db = new DatabaseSync(from, { readOnly: true })
+  try {
+    await sqliteBackup(db, to)
+  } finally {
+    db.close()
+  }
+}
+
+// Secrets inside engine.db that never go into a copy (a synced drive is someone else's computer): this host's relay identity
+// and invite keys, links into other people's shares, routine webhook tokens and notice destinations. A copy has them blanked
+// (and its free pages wiped); a restore puts back this machine's current ones. A table an older copy lacks is skipped.
+const DB_SECRETS = [
+  { read: `SELECT key, value FROM kv WHERE key = 'relay.identity' OR key LIKE 'relay.invite:%'`,
+    blank: `DELETE FROM kv WHERE key = 'relay.identity' OR key LIKE 'relay.invite:%'`, put: 'INSERT OR REPLACE INTO kv (key, value) VALUES (:key, :value)' },
+  { read: 'SELECT id, token FROM peer_links', blank: `UPDATE peer_links SET token = ''`, put: 'UPDATE peer_links SET token = :token WHERE id = :id' },
+  { read: 'SELECT id, session FROM joined_shares', blank: `UPDATE joined_shares SET session = ''`, put: 'UPDATE joined_shares SET session = :session WHERE id = :id' },
+  { read: 'SELECT id, webhook_token, notify FROM routines', blank: 'UPDATE routines SET webhook_token = NULL, notify = NULL',
+    put: 'UPDATE routines SET webhook_token = :webhook_token, notify = :notify WHERE id = :id' },
+]
+type Kept = { put: string; rows: ReturnType<StatementSync['all']> }[]
+
+function blankSecrets(file: string): void {
+  const db = new DatabaseSync(file)
+  try {
+    db.exec('PRAGMA secure_delete = ON')
+    for (const s of DB_SECRETS) try { db.exec(s.blank) } catch { /* not in this version */ }
+    db.exec('VACUUM')
+  } finally {
+    db.close()
+  }
+}
+function keepSecrets(file: string): Kept {
+  if (!fs.existsSync(file)) return []
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    return DB_SECRETS.flatMap((s) => { try { return [{ put: s.put, rows: db.prepare(s.read).all() }] } catch { return [] } })
+  } finally {
+    db.close()
+  }
+}
+function putSecrets(file: string, kept: Kept): void {
+  if (!kept.length || !fs.existsSync(file)) return
+  const db = new DatabaseSync(file)
+  try {
+    for (const k of kept) try {
+      const st = db.prepare(k.put)
+      for (const row of k.rows) st.run(row)
+    } catch { /* not in this version */ }
+  } finally {
+    db.close()
+  }
+}
+
+/** Who still has access is decided by this machine as it is now, never by an old copy: a device, share or guest removed since stays
+ *  out, and so does one this machine does not know (all of them on a new computer). Runs on the restored file, before it is opened. */
+const ACCESS = [
+  { read: 'SELECT id, revoked_at FROM devices', shut: 'UPDATE devices SET revoked_at = coalesce(revoked_at, :now)',
+    put: 'UPDATE devices SET revoked_at = :revoked_at WHERE id = :id' },
+  { read: 'SELECT id, revoked_at, scopes FROM shares', shut: 'UPDATE shares SET revoked_at = coalesce(revoked_at, :now)',
+    put: 'UPDATE shares SET revoked_at = :revoked_at, scopes = :scopes WHERE id = :id' },
+  { read: 'SELECT id, revoked_at, peer_hash FROM share_people',
+    shut: 'UPDATE share_people SET revoked_at = coalesce(revoked_at, :now), peer_hash = NULL, peer_code_hash = NULL',
+    put: 'UPDATE share_people SET revoked_at = :revoked_at, peer_hash = :peer_hash WHERE id = :id' },
+]
+/** One-use codes of the copy are spent, and the AIs of guests who are out leave with them (as in shares.ts endPerson). */
+const SPENT = ['UPDATE pairing_codes SET used_at = :now WHERE used_at IS NULL', 'UPDATE share_invites SET used_at = :now WHERE used_at IS NULL',
+  `UPDATE agents SET archived_at = :now WHERE archived_at IS NULL AND peer_person_id IN (SELECT id FROM share_people WHERE revoked_at IS NOT NULL)`]
+function readAccess(file: string): Kept {
+  if (!fs.existsSync(file)) return []
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    return ACCESS.flatMap((a) => { try { return [{ put: a.put, rows: db.prepare(a.read).all() }] } catch { return [] } })
+  } finally {
+    db.close()
+  }
+}
+function putAccess(file: string, current: Kept, now: number): void {
+  if (!fs.existsSync(file)) return
+  const db = new DatabaseSync(file)
+  const run = (sql: string, ...rows: Parameters<StatementSync['run']>[0][]) => {
+    try {
+      const st = db.prepare(sql)
+      for (const r of rows) st.run(r)
+    } catch { /* not in this version */ }
+  }
+  try {
+    for (const a of ACCESS) run(a.shut, { now })
+    for (const k of current) run(k.put, ...k.rows)
+    for (const q of SPENT) run(q, { now })
+  } finally {
+    db.close()
+  }
+}
+
+async function copyFolder(from: string, to: string): Promise<void> {
+  fs.mkdirSync(to, { recursive: true })
+  for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+    const s = path.join(from, e.name), t = path.join(to, e.name)
+    if (e.isDirectory()) await copyFolder(s, t)
+    else if (!e.isFile() || SKIP.test(e.name)) continue
+    else if (/\.(sqlite|db)$/.test(e.name)) await copyDb(s, t)
+    else fs.copyFileSync(s, t)
+  }
+}
+
+function bytes(dir: string): number {
+  let n = 0
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) n += e.isDirectory() ? bytes(path.join(dir, e.name)) : fs.statSync(path.join(dir, e.name)).size
+  return n
+}
+
+function manifest(dir: string): BackupInfo | undefined {
+  try {
+    const m = JSON.parse(fs.readFileSync(path.join(dir, MANIFEST), 'utf8')) as Partial<BackupInfo>
+    const name = path.basename(dir)
+    if (!NAME.test(name) || typeof m.createdAt !== 'number') return undefined
+    return { name, createdAt: m.createdAt, appVersion: String(m.appVersion ?? ''), reason: m.reason ?? 'manual', bytes: Number(m.bytes) || 0 }
+  } catch {
+    return undefined
+  }
+}
+
+/** Complete copies in root, newest first (one cut short is never listed: it is built under another name). */
+export function listBackups(root: string): BackupInfo[] {
+  let names: string[]
+  try {
+    names = fs.readdirSync(root)
+  } catch {
+    return []
+  }
+  return names.map((n) => manifest(path.join(root, n))).filter((x): x is BackupInfo => !!x).sort((a, b) => b.name.localeCompare(a.name))
+}
+
+export async function createBackup(o: { src: Sources; root: string; appVersion: string; reason: BackupInfo['reason']; now: Date; keep: number; hold?: string }): Promise<BackupInfo> {
+  const name = nameOf(o.now)
+  const final = path.join(o.root, name)
+  const staging = path.join(o.root, `.incompleto-${name}`)
+  fs.rmSync(staging, { recursive: true, force: true })
+  fs.mkdirSync(staging, { recursive: true, mode: 0o700 }) // every conversation is in it: private to this user
+  // Copies cut short by a kill. Only from a day ago or more: a newer one may still be in the making (an engine being replaced,
+  // another computer on the same synced folder).
+  const old = `.incompleto-${nameOf(new Date(o.now.getTime() - DAY))}`
+  try {
+    for (const n of fs.readdirSync(o.root)) if (/^\.incompleto-\d{4}-\d{2}-\d{2}_\d{6}$/.test(n) && n < old) {
+      try { fs.rmSync(path.join(o.root, n), { recursive: true, force: true }) } catch { /* held by another program: the next copy tries again */ }
+    }
+    for (const [k, dir] of Object.entries(o.src)) {
+      if (!fs.existsSync(dir)) continue
+      if (k !== 'data') await copyFolder(dir, path.join(staging, k))
+      else for (const item of DATA) {
+        const s = path.join(dir, item), t = path.join(staging, k, item)
+        if (!fs.existsSync(s)) continue
+        fs.mkdirSync(path.dirname(t), { recursive: true })
+        if (fs.statSync(s).isDirectory()) await copyFolder(s, t)
+        else {
+          await copyDb(s, t)
+          if (item === 'engine.db') blankSecrets(t)
+        }
+      }
+    }
+    const info: BackupInfo = { name, createdAt: o.now.getTime(), appVersion: o.appVersion, reason: o.reason, bytes: bytes(staging) }
+    fs.writeFileSync(path.join(staging, MANIFEST), JSON.stringify(info, null, 2))
+    fs.rmSync(final, { recursive: true, force: true })
+    fs.renameSync(staging, final)
+    const hold = o.hold ?? pendingRestore(o.src.data ?? '') // the copy waiting to be restored never goes
+    for (const old of listBackups(o.root).slice(Math.max(1, o.keep))) {
+      if (old.name === hold) continue
+      try { fs.rmSync(path.join(o.root, old.name), { recursive: true, force: true }) } catch { /* the new copy is made; the next one tries again */ }
+    }
+    return info
+  } catch (e) {
+    fs.rmSync(staging, { recursive: true, force: true })
+    throw e
+  }
+}
+
+export function readBackupSettings(dataDir: string): BackupSettings {
+  try {
+    const r = JSON.parse(fs.readFileSync(path.join(dataDir, 'backup-settings.json'), 'utf8')) as Partial<BackupSettings>
+    return { enabled: r.enabled !== false, folder: typeof r.folder === 'string' ? r.folder.trim() : '',
+      keep: Number.isInteger(r.keep) && r.keep! >= 1 && r.keep! <= 60 ? r.keep! : DEFAULT_BACKUP.keep }
+  } catch {
+    return DEFAULT_BACKUP
+  }
+}
+export function writeBackupSettings(dataDir: string, s: BackupSettings): void {
+  fs.writeFileSync(path.join(dataDir, 'backup-settings.json'), JSON.stringify(s, null, 2))
+}
+/** Where copies go: the chosen folder (a synced drive, say), else `backups` beside the notes and chats. */
+export const backupRoot = (s: BackupSettings, src: Sources) => (s.folder && !insideCopied(s.folder, src) ? s.folder : path.join(path.dirname(src.brain), 'backups'))
+/** In a folder that is itself copied, a copy would hold itself, over and over, until the disk is full. */
+const insideCopied = (folder: string, src: Sources) => [src.brain, ...DATA.map((d) => path.join(src.data, d))].some((d) => within(folder, d))
+
+/** Asks for `name` to be restored at the next start. Nothing changes until then. */
+export function stageRestore(dataDir: string, root: string, name: string): void {
+  if (!NAME.test(name) || !manifest(path.join(root, name))) throw new Error(`no backup named ${name}`)
+  fs.writeFileSync(path.join(dataDir, PENDING), JSON.stringify({ root, name }))
+}
+export const cancelRestore = (dataDir: string) => fs.rmSync(path.join(dataDir, PENDING), { force: true })
+export function pendingRestore(dataDir: string): string | undefined {
+  try {
+    const n = (JSON.parse(fs.readFileSync(path.join(dataDir, PENDING), 'utf8')) as { name?: unknown }).name
+    return typeof n === 'string' && NAME.test(n) ? n : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** What went wrong in a copy nobody was watching (at start, or the daily one), for the Backup page. */
+let problem: { code: string; restore: boolean } | null = null
+const failed = (code: string, restore: boolean) => ((problem = { code, restore }), { error: code })
+const codeOf = (e: unknown): string => {
+  const code = (e as NodeJS.ErrnoException).code
+  return code === 'ENOSPC' ? 'disk_full' : code && ['ENOENT', 'EACCES', 'EPERM', 'EROFS', 'ENOTDIR', 'EEXIST', 'EINVAL'].includes(code) ? 'folder_unusable' : 'failed'
+}
+
+/** Before the database opens: a staged restore (after a safety copy of what it replaces, so it can be undone), else a
+ *  copy when the app was updated since the last one (the data as the old version left it) or there is no copy yet. onCopy: a copy, which can take
+ *  minutes, begins. Never throws. */
+export async function backupAtStart(o: { src: Sources; dataDir: string; appVersion: string; now: Date; onCopy?(): void }): Promise<{ restored?: string; error?: string }> {
+  let restoring = false
+  try {
+    const s = readBackupSettings(o.dataDir)
+    // Copies made before they were private to this user.
+    if (process.platform !== 'win32') for (const b of listBackups(backupRoot(s, o.src))) try { fs.chmodSync(path.join(backupRoot(s, o.src), b.name), 0o700) } catch { /* a drive without permissions */ }
+    const marker = path.join(o.dataDir, PENDING)
+    let staged: { root?: unknown; name?: unknown } | undefined
+    try {
+      staged = JSON.parse(fs.readFileSync(marker, 'utf8'))
+    } catch {}
+    if (staged) {
+      restoring = true
+      fs.rmSync(marker, { force: true }) // one attempt: a restore that fails must not run on every start
+      const { root, name } = staged
+      if (typeof root !== 'string' || typeof name !== 'string' || !NAME.test(name) || !manifest(path.join(root, name))
+        || !Object.keys(o.src).some((k) => fs.existsSync(path.join(root, name, k)))) return failed('restore_gone', true)
+      o.onCopy?.()
+      await createBackup({ src: o.src, root, appVersion: o.appVersion, reason: 'before-restore', now: o.now, keep: s.keep + 1, hold: name })
+      for (const [k, dir] of Object.entries(o.src)) {
+        const from = path.join(root, name, k)
+        if (!fs.existsSync(from)) continue
+        const aside = `${dir}.substituida`
+        fs.rmSync(aside, { recursive: true, force: true })
+        // In the data dir only what a copy holds is replaced (keys, settings and the browser profile stay). The database's
+        // side files go too: an old WAL next to the restored database would corrupt it.
+        if (k === 'data') {
+          const file = path.join(dir, 'engine.db')
+          const kept = keepSecrets(file) // the copy has none: this machine's go back in
+          const access = readAccess(file)
+          for (const f of [...DATA, 'engine.db-wal', 'engine.db-shm']) fs.rmSync(path.join(dir, f), { recursive: true, force: true })
+          fs.cpSync(from, dir, { recursive: true })
+          putAccess(file, access, o.now.getTime())
+          putSecrets(file, kept)
+        } else {
+          if (fs.existsSync(dir)) fs.renameSync(dir, aside)
+          try {
+            fs.cpSync(from, dir, { recursive: true })
+            fs.rmSync(aside, { recursive: true, force: true })
+          } catch (e) {
+            fs.rmSync(dir, { recursive: true, force: true })
+            if (fs.existsSync(aside)) fs.renameSync(aside, dir)
+            throw e
+          }
+        }
+      }
+      return { restored: name }
+    }
+    if (!s.enabled) return {}
+    const root = backupRoot(s, o.src)
+    const latest = listBackups(root)[0]
+    if (latest ? latest.appVersion !== o.appVersion : fs.existsSync(path.join(o.src.data!, 'engine.db'))) {
+      o.onCopy?.()
+      await createBackup({ src: o.src, root, appVersion: o.appVersion, reason: 'before-update', now: o.now, keep: s.keep })
+    }
+    return {}
+  } catch (e) {
+    failed(codeOf(e), restoring)
+    return { error: (e as Error).message }
+  }
+}
+
+/** Before the app rewrites rows by itself: a copy made now, even with the automatic ones off, or `had`, the one this rewrite made before it
+ *  was cut short. Never just the newest: in a synced folder it may be another computer's. Throws without one. */
+export async function freshBackup(o: { src: Sources; dataDir: string; appVersion: string; now: Date; had?: string }): Promise<BackupInfo> {
+  const s = readBackupSettings(o.dataDir)
+  const root = backupRoot(s, o.src)
+  return listBackups(root).find((b) => b.name === o.had) ?? createBackup({ src: o.src, root, appVersion: o.appVersion, reason: 'before-update', now: o.now, keep: s.keep })
+}
+
+/** The daily copy, when it is on and due (none yet, or the newest is a day old). */
+export async function backupIfDue(o: { src: Sources; dataDir: string; appVersion: string; now: Date }): Promise<BackupInfo | undefined> {
+  const s = readBackupSettings(o.dataDir)
+  if (!s.enabled) return undefined
+  const root = backupRoot(s, o.src)
+  const latest = listBackups(root)[0]
+  if (latest && o.now.getTime() - latest.createdAt < DAY) return undefined
+  try {
+    const made = await createBackup({ src: o.src, root, appVersion: o.appVersion, reason: 'daily', now: o.now, keep: s.keep })
+    if (!problem?.restore) problem = null
+    return made
+  } catch (e) {
+    failed(codeOf(e), problem?.restore ?? false)
+    throw e
+  }
+}
+
+// --- local API: Configurações → Backup ------------------------------------------------------------
+import type { Route } from './api.js'
+import pkg from '../package.json' with { type: 'json' }
+
+const srcOf = (dirs: { data: string; chats: string }): Sources => ({ data: dirs.data, brain: path.join(path.dirname(dirs.chats), 'brain') })
+const view = (dirs: { data: string; chats: string }) => {
+  const settings = readBackupSettings(dirs.data)
+  const root = backupRoot(settings, srcOf(dirs))
+  return { settings, root, backups: listBackups(root), pending: pendingRestore(dirs.data) ?? null, problem: problem?.code ?? null }
+}
+export const backupRoutes: Route[] = [
+  { method: 'GET', path: /^\/api\/backups$/, run: async (c) => ({ status: 200, body: view(c.dirs) }) },
+  // { action: 'now' } | { action: 'settings', enabled, folder, keep } | { action: 'restore', name } | { action: 'cancel' }
+  { method: 'POST', path: /^\/api\/backups$/, run: async (c, _r, _u, _m, body) => {
+    const b = (body ?? {}) as { action?: unknown; enabled?: unknown; folder?: unknown; keep?: unknown; name?: unknown }
+    const { settings, root } = view(c.dirs)
+    try {
+      if (b.action === 'now') await createBackup({ src: srcOf(c.dirs), root, appVersion: pkg.version, reason: 'manual', now: new Date(), keep: settings.keep })
+      else if (b.action === 'settings') {
+        const folder = typeof b.folder === 'string' ? b.folder.trim() : settings.folder
+        if (folder && !path.isAbsolute(folder)) return { status: 400, body: { error: 'folder_not_absolute' } }
+        if (folder && insideCopied(folder, srcOf(c.dirs))) return { status: 400, body: { error: 'folder_inside_data' } }
+        if (folder && folder !== settings.folder) {
+          const probe = path.join(folder, `.teste-${process.pid}`)
+          try {
+            fs.mkdirSync(folder, { recursive: true })
+            fs.writeFileSync(probe, '')
+            fs.rmSync(probe)
+          } catch {
+            return { status: 400, body: { error: 'folder_unusable' } }
+          }
+        }
+        writeBackupSettings(c.dirs.data, { enabled: typeof b.enabled === 'boolean' ? b.enabled : settings.enabled, folder,
+          keep: Number.isInteger(b.keep) && (b.keep as number) >= 1 && (b.keep as number) <= 60 ? (b.keep as number) : settings.keep })
+      } else if (b.action === 'restore' && typeof b.name === 'string') stageRestore(c.dirs.data, root, b.name)
+      else if (b.action === 'cancel') cancelRestore(c.dirs.data)
+      else return { status: 400, body: { error: 'bad_action' } }
+    } catch (e) {
+      return { status: 400, body: { error: codeOf(e) } }
+    }
+    problem = null
+    return { status: 200, body: view(c.dirs) }
+  } },
+]

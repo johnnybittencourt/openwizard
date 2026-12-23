@@ -1,0 +1,57 @@
+{
+  "name": "openwizard",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Workspace multiagente local-first: agentes de IA em conversas, rodando nas assinaturas e CLIs que você já usa.",
+  "main": "desktop/main.cjs",
+  "bin": {
+    "openwizard": "dist/engine/cli.js"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n engine,ui -c blue,magenta \"npm:dev:engine\" \"npm:dev:ui\"",
+    "dev:engine": "tsx watch engine/main.ts",
+    "dev:ui": "vite",
+    "build": "tsc -p tsconfig.json && vite build",
+    "start": "node dist/engine/main.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test --test-concurrency=4 --test-timeout=60000 --test-force-exit \"dist/**/*.test.js\"",
+    "desktop": "node desktop/launch.cjs",
+    "test:ui": "npm run build && node tests/ui/smoke.cjs && node tests/ui/smoke-e2.cjs && node tests/ui/smoke-e3.cjs",
+    "record": "node scripts/record-cli.mjs",
+    "icon": "electron scripts/icon.cjs",
+    "dist": "npm run build && electron-builder --config electron-builder.config.cjs --publish never",
+    "dist:dir": "npm run build && electron-builder --config electron-builder.config.cjs --dir --publish never",
+    "site:build": "npm --prefix site run build"
+  },
+  "dependencies": {
+    "@betteroffice/docx": "0.5.1",
+    "@betteroffice/fonts": "0.4.0",
+    "@betteroffice/fonts-cjk": "0.4.0",
+    "@betteroffice/pptx": "0.5.1",
+    "@betteroffice/xlsx": "0.5.1",
+    "electron-updater": "^6.8.11",
+    "jszip": "3.10.1",
+    "katex": "^0.16.47",
+    "monaco-editor": "^0.52.2",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "saxes": "6.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "concurrently": "^9.2.5",
+    "electron": "^41.10.7",
+    "electron-builder": "^26.18.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.3.0"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  }
+}

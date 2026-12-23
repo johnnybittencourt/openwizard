@@ -1,0 +1,37 @@
+/* Office preview (ported from production): the handful of layout utilities its components name, scoped to .ox so
+   nothing leaks into the app. Loaded only with the lazy office chunk. */
+.ox { display: flex; flex-direction: column; flex: 1; min-height: 0; color: var(--text); --ox-muted: var(--text-3); }
+.ox-subheader { display: flex; height: 32px; min-height: 32px; flex-shrink: 0; align-items: center; gap: 8px; padding: 0 12px;
+  border-bottom: 1px solid var(--border); background: var(--surface); }
+.ox-notice { flex-shrink: 0; padding: 6px 12px; font-size: var(--fs-11); color: var(--warning-text); border-bottom: 1px solid var(--border); }
+.ox .absolute { position: absolute } .ox .relative { position: relative } .ox .sticky { position: sticky }
+.ox .block { display: block } .ox .flex { display: flex } .ox .flex-col { flex-direction: column } .ox .flex-1 { flex: 1 1 0% }
+.ox .shrink-0 { flex-shrink: 0 } .ox .items-center { align-items: center } .ox .justify-center { justify-content: center }
+.ox .gap-1 { gap: 4px } .ox .gap-3 { gap: 12px } .ox .gap-4 { gap: 16px } .ox .space-y-1 > * + * { margin-top: 4px }
+.ox .min-h-0 { min-height: 0 } .ox .min-w-0 { min-width: 0 } .ox .h-0 { height: 0 } .ox .w-0 { width: 0 }
+.ox .h-5 { height: 20px } .ox .h-7 { height: 28px } .ox .h-9 { height: 36px } .ox .w-11 { width: 44px } .ox .max-w-sm { max-width: 24rem }
+.ox .size-full { width: 100%; height: 100% } .ox .size-3\.5 { width: 14px; height: 14px }
+.ox .inset-0 { inset: 0 } .ox .inset-x-3 { left: 12px; right: 12px } .ox .bottom-3 { bottom: 12px }
+.ox .left-0 { left: 0 } .ox .left-11 { left: 44px } .ox .top-0 { top: 0 } .ox .top-5 { top: 20px }
+.ox .p-2 { padding: 8px } .ox .p-4 { padding: 16px } .ox .px-2 { padding-left: 8px; padding-right: 8px }
+.ox .px-2\.5 { padding-left: 10px; padding-right: 10px } .ox .px-6 { padding-left: 24px; padding-right: 24px } .ox .py-6 { padding-top: 24px; padding-bottom: 24px }
+.ox .overflow-auto { overflow: auto } .ox .overflow-hidden { overflow: hidden } .ox .overflow-x-auto { overflow-x: auto }
+.ox .border-t { border-top: 1px solid var(--border) } .ox .rounded-md { border-radius: var(--radius-6) }
+.ox .shadow-md { box-shadow: var(--shadow-pop) } .ox .outline-none { outline: none }
+.ox .focus-visible\:ring-2:focus-visible { box-shadow: inset 0 0 0 2px var(--accent) }
+.ox .bg-white { background: #fff } .ox .bg-white\/50 { background: rgb(255 255 255 / .5) }
+.ox .bg-background { background: var(--surface) } .ox .bg-background\/80 { background: color-mix(in srgb, var(--surface) 80%, transparent) }
+.ox .bg-muted\/60 { background: var(--bg-app) }
+.ox .text-foreground { color: var(--text) } .ox .text-muted-foreground { color: var(--ox-muted) } .ox .text-transparent { color: transparent }
+.ox .text-xs { font-size: var(--fs-12) } .ox .text-sm { font-size: var(--fs-13) } .ox .font-medium { font-weight: 500 }
+.ox .text-center { text-align: center } .ox .leading-relaxed { line-height: 1.625 } .ox .tabular-nums { font-variant-numeric: tabular-nums }
+.ox .whitespace-pre { white-space: pre } .ox .whitespace-pre-wrap { white-space: pre-wrap } .ox .break-words { overflow-wrap: break-word }
+.ox .select-none { user-select: none } .ox .select-text { user-select: text } .ox .pointer-events-none { pointer-events: none }
+.ox .touch-none { touch-action: none } .ox .origin-top-left { transform-origin: top left }
+.ox .selection\:bg-primary\/30 ::selection, .ox .selection\:bg-primary\/30::selection { background: color-mix(in srgb, var(--accent) 30%, transparent); color: transparent }
+.ox .hover\:bg-accent:hover, .ox .aria-selected\:bg-accent[aria-selected='true'] { background: var(--hover) }
+.ox .aria-selected\:text-foreground[aria-selected='true'] { color: var(--text) }
+.ox .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0 }
+.ox button[role='tab'] { border: 0; background: transparent; cursor: pointer; font: inherit }
+/* Fit-to-width pages: a scrollbar appearing must not change the width they fit (a ResizeObserver loop otherwise). */
+.ox [data-office-pages] { scrollbar-gutter: stable }

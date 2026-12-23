@@ -1,0 +1,9 @@
+node_modules
+dist
+release
+.git
+.claude
+.autopilot
+.openwizard-dev
+REF
+*.log

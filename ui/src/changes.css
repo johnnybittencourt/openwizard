@@ -1,0 +1,648 @@
+/* Mudanças tab and file preview. Diff colours: --diff-add/--diff-del/--diff-fold (theme.css); bars --success/--danger. */
+
+.dv {
+  container-type: inline-size;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  font-size: var(--fs-13);
+}
+.dv-bar {
+  height: var(--top-h);
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: 0 var(--space-8);
+  border-bottom: 1px solid var(--border);
+}
+/* Single-row 40px toolbar at all widths; secondary tools fold into the "..." menu below 720px / 520px. */
+.dv-what {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+.dv-what > *,
+.dv-tools {
+  flex: none;
+}
+.dv-what > .dv-scope,
+.dv-what > .dv-chip {
+  flex: 0 1 auto; /* long labels take the ellipsis, never a new row */
+}
+@container (max-width: 440px) {
+  .dv-totals {
+    display: none;
+  }
+}
+.dv-scope {
+  min-width: 0;
+  height: var(--ctl-28);
+  max-width: 220px;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: 0 var(--space-8);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-8);
+  background: none;
+  font-size: var(--fs-13);
+  font-weight: 500;
+}
+.dv-scope > span,
+.dv-ell,
+.dv-chip {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dv-scope:hover {
+  background: var(--hover);
+}
+.dv-chip {
+  max-width: 240px;
+  padding: var(--space-2) var(--space-8);
+  border-radius: var(--radius-6);
+  background: var(--hover);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+.dv-gap {
+  flex: 1;
+}
+.dv-mono {
+  font: var(--fs-12) / 1 var(--font-mono);
+  white-space: nowrap;
+}
+.dv-rev {
+  padding: 2px var(--space-8);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--hover);
+  font-size: var(--fs-12);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.dv-rev[data-done] {
+  border-color: color-mix(in srgb, var(--success) 28%, transparent);
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: var(--success-text);
+}
+.dv-progress {
+  flex: none;
+  height: 2px;
+  width: 100%;
+  background: var(--border);
+  overflow: hidden;
+}
+.dv-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width var(--dur-med) var(--ease-out);
+}
+.dv-progress[data-done] .dv-progress-fill {
+  background: var(--success);
+}
+.dv-tools,
+.dv-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.dv-seg {
+  padding: var(--space-2);
+  border-radius: var(--radius-8);
+  background: var(--field);
+}
+.dv-sep {
+  margin: var(--space-4) 0;
+  border: 0;
+  border-top: 1px solid var(--border-strong);
+}
+.dv-menu-list {
+  max-height: 340px;
+  overflow-y: auto;
+}
+.dv-menu-h {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-8) var(--space-8) var(--space-2);
+  font-size: var(--fs-12);
+  color: var(--text-3);
+}
+
+.dv-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.dv-tree {
+  width: 200px;
+  flex: none;
+  overflow-y: auto;
+  padding: var(--space-4);
+  border-right: 1px solid var(--border);
+}
+.dv-node {
+  width: 100%;
+  height: var(--ctl-28);
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  padding-right: var(--space-8);
+  border: 0;
+  border-radius: var(--radius-6);
+  background: none;
+  font-size: var(--fs-13);
+  text-align: left;
+}
+button.dv-node:hover {
+  background: var(--hover);
+}
+.dv-node .dv-ell {
+  flex: 1;
+}
+.dv-node[data-reviewed] {
+  opacity: 0.55;
+}
+.dv-dir {
+  font-size: var(--fs-12);
+  color: var(--text-3);
+}
+.dv-files {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: var(--space-8);
+}
+.dv-state {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-12);
+  padding: var(--space-24) var(--space-16);
+  color: var(--text-3);
+}
+.dv-skel {
+  width: 100%;
+  display: grid;
+  gap: var(--space-8);
+}
+.dv-skel i {
+  height: 12px;
+  border-radius: var(--radius-4);
+  background: var(--hover);
+  opacity: 0.75;
+}
+.dv-skel i:nth-child(1) { width: 92%; }
+.dv-skel i:nth-child(2) { width: 68%; }
+.dv-skel i:nth-child(3) { width: 80%; }
+.dv-skel i:nth-child(4) { width: 46%; }
+
+/* File block */
+.fb {
+  margin-bottom: var(--space-10);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-12);
+  background: var(--bg-app);
+  overflow: hidden;
+}
+.fb[data-reviewed] {
+  opacity: 0.62;
+}
+.fb:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.fb-head {
+  position: sticky;
+  top: calc(-1 * var(--space-8));
+  z-index: 1;
+  height: var(--ctl-36);
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  padding: 0 var(--space-10) 0 var(--space-6);
+  background: var(--surface-raised);
+}
+.fb-head:has(+ .fb-body) {
+  border-bottom: 1px solid var(--border);
+}
+.fb-toggle {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  text-align: left;
+}
+.fb-toggle > svg {
+  flex: none;
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+.fb-toggle[aria-expanded="true"] > svg {
+  transform: rotate(90deg);
+}
+.fb-head .git-st {
+  width: 18px;
+  height: 18px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: var(--radius-4);
+  background: var(--hover);
+  font-size: var(--fs-11);
+  font-weight: 600;
+}
+.fb-head .git-st-A { background: color-mix(in srgb, var(--success) 14%, transparent); }
+.fb-head .git-st-M { background: color-mix(in srgb, var(--warning) 14%, transparent); }
+.fb-head .git-st-D { background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.fb-head .git-st-R { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.fb-path {
+  min-width: 0;
+  display: flex;
+  font: var(--fs-12) / 1.4 var(--font-mono);
+}
+/* middle ellipsis: the folder gives way first, the name stays */
+.fb-dir,
+.fb-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fb-dir {
+  flex: 0 1000 auto;
+  min-width: 1ch;
+  color: var(--text-3);
+}
+.fb-name {
+  flex: 0 1 auto;
+  color: var(--text);
+}
+.fb-copy {
+  width: var(--ctl-24);
+  height: var(--ctl-24);
+  opacity: 0;
+}
+.fb-head:hover .fb-copy,
+.fb-copy:focus-visible {
+  opacity: 1;
+}
+.fb-view {
+  display: inline-flex;
+  align-items: center;
+  font-size: var(--fs-12);
+  color: var(--text-3);
+  white-space: nowrap;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+.fb-view:hover {
+  color: var(--text);
+}
+.fb-view svg {
+  display: none;
+}
+.fb-rev {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  font-size: var(--fs-12);
+  color: var(--text-2);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.fb-body {
+  overflow-x: auto;
+  container-type: inline-size;
+  border-radius: 0 0 var(--radius-8) var(--radius-8);
+}
+.fb-note {
+  padding: var(--space-12);
+  color: var(--text-3);
+}
+
+/* Lines (diff and preview) */
+.dl-lines {
+  width: max-content;
+  min-width: 100%;
+  padding: var(--space-4) 0;
+  font: var(--fs-12) / 20px var(--font-mono);
+}
+.dl-lines[data-split],
+[data-wrap] .dl-lines {
+  width: auto;
+}
+.dl,
+.dl-side {
+  position: relative;
+  display: flex;
+  min-height: 20px;
+}
+.dl-side {
+  flex: 1 1 50%;
+  min-width: 0;
+}
+.dl-side + .dl-side {
+  border-left: 1px solid var(--border);
+}
+.dl[data-k="+"],
+.dl-side[data-k="+"] {
+  background: var(--diff-add);
+  box-shadow: inset 2px 0 var(--success);
+}
+.dl[data-k="-"],
+.dl-side[data-k="-"] {
+  background: var(--diff-del);
+  box-shadow: inset 2px 0 var(--danger);
+}
+.dl[data-sel],
+.dl[data-sel] .dl-side {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.dl:focus-visible,
+.dl-fold:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.dl-no {
+  width: 44px;
+  flex: none;
+  padding: 0 var(--space-8) 0 0;
+  border: 0;
+  background: none;
+  color: var(--text-4);
+  font: inherit;
+  text-align: right;
+  user-select: none;
+}
+button.dl-no:hover {
+  color: var(--text);
+}
+.dl-add {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-4);
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 600 var(--fs-12) / 1 var(--font-ui);
+  opacity: 0;
+}
+.dl:hover > .dl-add,
+.dl:focus .dl-add,
+.dl-side:hover > .dl-add {
+  opacity: 1;
+}
+.dl-sign {
+  width: 14px;
+  flex: none;
+  text-align: center;
+  user-select: none;
+  font-weight: 600;
+  color: var(--text-4);
+}
+.dl[data-k="+"] > .dl-sign,
+.dl-side[data-k="+"] > .dl-sign {
+  color: var(--success-text);
+}
+.dl[data-k="-"] > .dl-sign,
+.dl-side[data-k="-"] > .dl-sign {
+  color: var(--danger-text);
+}
+:root[data-diff-scheme="blue-orange"] .dl[data-k="+"] > .dl-sign,
+:root[data-diff-scheme="blue-orange"] .dl-side[data-k="+"] > .dl-sign {
+  color: var(--link);
+}
+:root[data-diff-scheme="blue-orange"] .dl[data-k="-"] > .dl-sign,
+:root[data-diff-scheme="blue-orange"] .dl-side[data-k="-"] > .dl-sign {
+  color: var(--warning);
+}
+.dl-text {
+  flex: 1;
+  min-width: 0;
+  padding: 0 var(--space-12) 0 var(--space-4);
+  white-space: pre;
+}
+.dl-lines[data-split] .dl-text,
+[data-wrap] .dl-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dl-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.dl-fold {
+  width: 100%;
+  height: 24px;
+  display: block;
+  margin: var(--space-2) 0;
+  padding: 0 0 0 52px;
+  border: 0;
+  background: var(--diff-fold, var(--hover));
+  color: var(--text-3);
+  font: var(--fs-12) / 24px var(--font-ui);
+  text-align: left;
+}
+.dl-fold:hover {
+  color: var(--text);
+}
+.dl-card,
+.dl-box,
+.dl-full {
+  position: sticky;
+  left: 0;
+  width: min(520px, calc(100cqi - 60px));
+  margin: var(--space-4) 0 var(--space-8) 48px;
+  font: var(--fs-13) / 1.45 var(--font-ui);
+  white-space: normal;
+}
+.dl-card,
+.dl-box {
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-8);
+  background: var(--surface-raised);
+}
+.dl-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-4) var(--space-8);
+}
+.dl-card-at {
+  font: var(--fs-12) / 1 var(--font-mono);
+  color: var(--text-3);
+}
+.dl-card-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dl-card-state {
+  margin-left: auto;
+  font-size: var(--fs-12);
+  color: var(--text-3);
+}
+.dl-full {
+  color: var(--warning-text);
+  font-size: var(--fs-12);
+}
+.dl-box {
+  display: grid;
+  gap: var(--space-8);
+}
+.dl-box-at {
+  display: grid;
+  gap: var(--space-6);
+  font-size: var(--fs-12);
+  color: var(--text-2);
+}
+.dl-box textarea {
+  width: 100%;
+  resize: vertical;
+  padding: var(--space-6) var(--space-8);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-6);
+  background: var(--field);
+  color: var(--text);
+  font: var(--fs-13) / 1.45 var(--font-ui);
+}
+.dl-box textarea:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+}
+.dl-box-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-8);
+}
+.dl-box-actions .btn {
+  height: var(--ctl-28);
+}
+
+/* Not tracked */
+.dv-nt {
+  margin-top: var(--space-16);
+  padding: 0 var(--space-4);
+}
+.dv-nt ul {
+  margin: 0;
+  padding: 0;
+}
+.dv-nt h3 {
+  margin-bottom: var(--space-4);
+  font-size: var(--fs-12);
+  font-weight: 600;
+  color: var(--text-3);
+}
+.dv-nt li {
+  list-style: none;
+  padding: var(--space-2) 0;
+  font-size: var(--fs-12);
+  overflow-wrap: anywhere;
+}
+
+/* File preview */
+.fp {
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.fp-head {
+  min-height: 40px;
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-8);
+  border-bottom: 1px solid var(--border);
+}
+.fp-path {
+  min-width: 0;
+  font: var(--fs-12) / 1.4 var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fp > .fb-body {
+  flex: 1;
+  overflow: auto;
+  border-radius: 0;
+}
+.fp-code {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.fp-md {
+  flex: 1;
+  overflow: auto;
+  padding: var(--space-16);
+}
+
+/* narrow (560/400): "Ver arquivo" becomes its eye icon and "Revisado" its checkbox; both keep their names */
+@container (max-width: 520px) {
+  .fb-view svg {
+    display: block;
+  }
+  .fb-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+[data-motion="reduce"] .dv-skel i {
+  animation: none;
+}
+[data-motion="reduce"] .fb-toggle > svg,
+[data-motion="reduce"] .dv-progress-fill {
+  transition: none;
+}
+.fp-toggle { height: var(--ctl-28); padding: 0 var(--space-8); border: 1px solid var(--border-strong); border-radius: var(--radius-8); background: none;
+  color: var(--text-3); font: inherit; font-size: var(--fs-12); cursor: pointer; }
+.fp-toggle[aria-pressed='true'] { border-color: var(--accent); color: var(--text); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+/* The editor: a dot after the name while there is unsaved text; Salvar is the surface's one primary action. */
+.fp-dirty { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--text-2); }
+.fp-save { height: var(--ctl-28); padding: 0 var(--space-12); font-size: var(--fs-12); }
+.fp-conflict { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-6); margin: 0;
+  padding: var(--space-6) var(--space-12); border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--warning) 12%, transparent); color: var(--text); font-size: var(--fs-12); }
+.fp-outside { flex: none; margin: 0; padding: var(--space-6) var(--space-12); border-bottom: 1px solid var(--border);
+  background: var(--surface); color: var(--text-2); font-size: var(--fs-12); }
+.fp-deleted { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-8);
+  padding: var(--space-6) var(--space-12); border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface)); color: var(--text-2); font-size: var(--fs-12); }
+.fp-restore { height: var(--ctl-24); padding: 0 var(--space-10); font-size: var(--fs-12); flex: none; }
+.fp-media { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: center; justify-content: center;
+  padding: var(--space-16); background: var(--bg-app); }
+.fp-media img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: var(--radius-8);
+  border: 1px solid var(--border); background: var(--surface); transform-origin: 0 0; }
+.fp-media.fp-zoomed { overflow: hidden; cursor: grab; }
+.fp-media.fp-zoomed:active { cursor: grabbing; }
+.fp-pdf { padding: 0; }
+.fp-pdf iframe { width: 100%; height: 100%; border: 0; background: var(--bg-app); }

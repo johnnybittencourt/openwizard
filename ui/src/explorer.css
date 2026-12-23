@@ -1,0 +1,173 @@
+/* Explorer tree and quick open. Static; tokens only. */
+.tree {
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-4) 0;
+  font-size: var(--fs-13);
+}
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  width: 100%;
+  height: 26px;
+  padding-right: var(--space-8);
+  border: 0;
+  border-radius: var(--radius-8);
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tree-row:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.tree-row[data-touched] .tree-name {
+  color: var(--warning);
+}
+.tree-chev {
+  flex: none;
+  display: inline-flex;
+  width: 12px;
+  color: var(--text-3);
+}
+.tree-row[aria-expanded='true'] .tree-chev svg {
+  transform: rotate(90deg);
+}
+.tree-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tree-ext {
+  flex: none;
+  width: 22px;
+  font: 600 9px / 1 var(--font-mono);
+  text-transform: uppercase;
+  text-align: center;
+  color: var(--c, var(--text-3));
+}
+.tree-note {
+  margin: 0;
+  font-size: var(--fs-12);
+}
+.files-views {
+  margin-bottom: var(--space-8);
+}
+.qo-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 12vh var(--space-16) var(--space-16);
+  background: var(--scrim);
+}
+.qo {
+  width: min(620px, 100%);
+  max-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+.qo-input {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-12) var(--space-16);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-3);
+}
+.qo-input input {
+  flex: 1;
+  border: 0;
+  background: none;
+  outline: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-14);
+}
+.qo-list {
+  margin: 0;
+  padding: var(--space-6);
+  list-style: none;
+  overflow-y: auto;
+}
+.qo-list li {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-8);
+  padding: var(--space-6) var(--space-8);
+  border-radius: var(--radius-8);
+  font-size: var(--fs-13);
+  cursor: pointer;
+}
+.qo-list li[aria-selected='true'] {
+  background: var(--hover);
+}
+.qo-name {
+  color: var(--text);
+}
+.qo-dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+.qo-none {
+  cursor: default;
+}
+.tree-find {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  margin-bottom: var(--space-6);
+}
+.tree-search {
+  width: 100%;
+  padding: 0 var(--space-10);
+}
+.tree-modes {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+.tree-mode {
+  height: var(--ctl-24);
+  padding: 0 var(--space-8);
+  border: 1px solid transparent;
+  border-radius: var(--radius-6);
+  background: none;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.tree-mode:hover {
+  background: var(--hover);
+  color: var(--text-2);
+}
+.tree-mode[aria-pressed='true'] {
+  background: var(--active);
+  border-color: var(--border-strong);
+  color: var(--text);
+  font-weight: 500;
+}
+.tree-dir { min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: var(--fs-11); }
+.tree-count { margin-left: auto; font: var(--fs-11) / 1 var(--font-mono); color: var(--text-3); }
+.tree-hit { display: flex; gap: var(--space-8); width: 100%; padding: 2px var(--space-8) 2px 36px; border: 0; background: none; color: var(--text-2);
+  font: var(--fs-12) / 1.5 var(--font-mono); text-align: left; cursor: pointer; border-radius: var(--radius-8); }
+.tree-hit:hover { background: var(--hover); }
+.tree-line { flex: none; color: var(--text-3); }
+.tree-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Open file highlighted in the tree; file icons tinted by kind (the main area shows the file as a tab). */
+.tree-row[data-active] { background: var(--active); color: var(--text); }
+.tree-file { flex: none; display: inline-flex; color: var(--c, var(--text-3)); }
+.tree-row { font-size: var(--fs-13); }
