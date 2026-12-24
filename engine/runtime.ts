@@ -225,8 +225,10 @@ export function createRuntime(d: RuntimeDeps): Runtime {
     l.text.cancel()
     l.state = 'closing'
     if (live.get(l.sid) === l) live.delete(l.sid)
-    const p = l.session?.close().catch(noop)
-    if (p) {
+    const shut = l.session?.close().catch(noop)
+    if (shut) {
+      // Something the CLI started may hold its pipes for hours: past the grace the next session opens anyway.
+      const p = Promise.race([shut, sleep(MS.closeGrace + 1_000)])
       closing.set(l.sid, p)
       void p.finally(() => { if (closing.get(l.sid) === p) closing.delete(l.sid) })
     }

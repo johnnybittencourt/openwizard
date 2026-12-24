@@ -922,6 +922,7 @@ export const ptBase = {
   'compact.after': 'O contexto deste chat foi resumido, mas todas as mensagens continuam guardadas. Se precisar de um detalhe antigo que não está aqui, procure com search_chats ou leia com read_chat usando chat "this", antes de responder que não sabe.',
   'compact.afterNote': 'As anotações estão na nota "{note}" (read_note).',
   'worker.done': 'Sub-chat "{title}" terminou',
+  'worker.refused': 'Sub-chat "{title}" parou sem responder depois de uma permissão recusada; confira o que falta fazer',
   'worker.failed': 'Sub-chat "{title}" falhou',
   'worker.copyTask': 'Você trabalha na sua própria cópia do projeto, no ramo {branch}. Mexa só nos arquivos desta pasta e faça commit do seu trabalho aqui quando terminar.',
   'worker.copySub': 'O projeto em si fica na pasta {folder} desta cópia.',

@@ -251,7 +251,7 @@ export function acp(spec: AcpSpec): ProviderAdapter {
       let sessionId = ''
       let active: { turnId: string; cancelled?: boolean; next?: string /* the person's words ACP's answer had no room for: the turn's next prompt */
         failed?: string /* its own failure notice */; ctx?: { used: number; size?: number }
-        sep?: boolean; wrote?: boolean; refused?: boolean; followUpSent?: boolean } | null = null
+        sep?: boolean; wrote?: boolean } | null = null
       let configOptions: unknown[] = []
       let sessionModels: AcpSessionSetup['models']
       const thinkingLevels = new Map<string, AcpConfigOption | null>()

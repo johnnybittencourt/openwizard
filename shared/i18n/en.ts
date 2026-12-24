@@ -921,6 +921,7 @@ const base: Record<keyof typeof ptBase, string> = {
   'compact.after': 'The context of this chat was summarized, but every message is still stored. If you need an older detail that is not here, find it with search_chats or read it with read_chat using chat "this" before you answer that you do not know.',
   'compact.afterNote': 'The notes are in the note "{note}" (read_note).',
   'worker.done': 'Sub-chat "{title}" finished',
+  'worker.refused': 'Sub-chat "{title}" stopped without an answer after a permission was refused; check what is left to do',
   'worker.failed': 'Sub-chat "{title}" failed',
   'worker.copyTask': 'You work in your own copy of the project, on the branch {branch}. Change files only in this folder and commit your work here when you finish.',
   'worker.copySub': 'The project itself is in the folder {folder} of this copy.',

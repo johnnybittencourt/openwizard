@@ -58,9 +58,9 @@ export const EMBEDDED_RELEASE_NOTES: Readonly<Record<string, EmbeddedReleaseEntr
       '- A bot a guest lends keeps its own instructions, and no longer mentions tools it does not have.',
       '- A message you approve still goes to the bot the guest called with @.',
       '- Pressing Stop on a coordinator also stops the tasks it delegated.',
-      '- Claude, Codex, OpenCode, Antigravity and ACP reliability: new Claude limit messages and full non-streaming replies are handled cleanly; Codex keeps unread follow-up messages on Stop and avoids duplicate text on reconnect; OpenCode keeps working through compaction and shows failed commands accurately; Antigravity and ACP separate paragraphs across thoughts, report errors/usage/plans and warn when a model or step limit is hit.',
+      '- Claude, Codex, OpenCode, Antigravity and ACP reliability: new Claude limit messages and full non-streaming replies are handled cleanly; Codex keeps unread follow-up messages on Stop and avoids duplicate text on reconnect; OpenCode keeps working through compaction and shows failed commands accurately; Antigravity and ACP separate paragraphs across thoughts, report errors and usage, and warn when the step limit is hit or the chosen model is refused.',
       '- Connectors: local npx connectors resolve reliably inside chats, OAuth sign-in adapts to server grant types and scopes, and token refreshes retry after a brief network drop.',
-      '- Security: sharing and terminal execution were reviewed before this release. Guests stay inside what you allowed, planted programs in a project folder cannot shadow system tools, and nobody on the network can close the app.',
+      '- Security: sharing was reviewed before this release. Guests stay inside what you allowed, a command an AI runs with the app\'s terminal on Windows no longer picks up a program planted in the project folder, and nobody on the network can close the app.',
     ].join('\n'),
     'pt-BR': [
       '### Novidades',
@@ -81,9 +81,9 @@ export const EMBEDDED_RELEASE_NOTES: Readonly<Record<string, EmbeddedReleaseEntr
       '- O bot que um convidado empresta mantém as próprias instruções e não cita mais ferramentas que não tem.',
       '- A mensagem que você aprova continua indo para o bot que o convidado chamou com @.',
       '- Apertar Parar no coordenador também para as tarefas que ele delegou.',
-      '- Confiabilidade de Claude, Codex, OpenCode, Antigravity e ACP: novos avisos de limite do Claude e respostas fora de streaming funcionam corretamente; o Codex preserva mensagens pendentes ao apertar Parar e evita texto duplicado na reconexão; o OpenCode segue trabalhando durante a compactação e marca comandos que falharam; Antigravity e ACP separam parágrafos entre pensamentos, mostram falhas/uso/planos e avisam limite de passos ou modelo recusado.',
+      '- Confiabilidade de Claude, Codex, OpenCode, Antigravity e ACP: novos avisos de limite do Claude e respostas fora de streaming funcionam corretamente; o Codex preserva mensagens pendentes ao apertar Parar e evita texto duplicado na reconexão; o OpenCode segue trabalhando durante a compactação e marca comandos que falharam; Antigravity e ACP separam parágrafos entre pensamentos, mostram falhas e uso, e avisam quando o limite de etapas é atingido ou o modelo escolhido é recusado.',
       '- Conectores: conectores locais via npx resolvem o binário corretamente no chat, o login OAuth respeita escopos e tipos suportados pelo serviço e a renovação de token tenta de novo após queda de rede.',
-      '- Segurança: o compartilhamento e a execução no terminal passaram por revisão antes desta versão. O convidado fica dentro do que você permitiu, programas plantados na pasta do projeto não substituem comandos do sistema e ninguém na rede consegue fechar o app.',
+      '- Segurança: o compartilhamento passou por revisão antes desta versão. O convidado fica dentro do que você permitiu, um comando que a IA roda no terminal do app no Windows não usa mais um programa plantado na pasta do projeto e ninguém na rede consegue fechar o app.',
     ].join('\n'),
   },
   '1.1.1': {

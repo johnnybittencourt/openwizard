@@ -480,6 +480,7 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
       const l = links.get(id)
       if (!l) return
       l.tries = 0
+      l.refused = false
       void connect(l)
     },
     close() {

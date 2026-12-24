@@ -314,17 +314,23 @@ function stopTasks(w: W, conversationId: string, self = false): void {
   for (const { id } of many<{ id: string }>(w.db, `WITH RECURSIVE x (id) AS (SELECT ? UNION SELECT c.id FROM conversations c JOIN x
     ON CASE WHEN json_valid(c.channel) THEN json_extract(c.channel, '$.worker_of') END = x.id) SELECT id FROM x`, conversationId)) {
     if (id === conversationId && !self) continue
-    dropAsked(w, id)
+    // A turn the person started in a task's chat is theirs, and so is what they queued behind it.
+    const theirs = id !== conversationId && !!one(w.db, `SELECT 1 FROM turns t JOIN deliveries d ON d.id = t.delivery_id JOIN messages m ON m.id = d.message_id
+      WHERE t.conversation_id = ? AND t.state IN ${ACTIVE} AND d.sender_kind = 'person' AND substr(m.text, 1, 10) <> '[Do chat "'`, id)
+    if (!theirs) dropAsked(w, id)
     for (const d of many<Delivery & { own: number }>(w.db, `SELECT d.*, d.sender_kind = 'person' AND substr(m.text, 1, 10) <> '[Do chat "' own
       FROM deliveries d LEFT JOIN messages m ON m.id = d.message_id
       WHERE d.conversation_id = ? AND (d.state = 'queued' OR d.state = 'starting' AND d.turn_id IS NULL)`, id))
-      setDelivery(w, d.id, d.own ? { state: 'queued', hold_reason: 'stopped', hold_until: null } : { state: 'cancelled', hold_reason: null, hold_until: null })
-    for (const t of many<Turn>(w.db, `SELECT * FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE}`, id)) {
+      if (!theirs || !d.own) setDelivery(w, d.id, d.own ? { state: 'queued', hold_reason: 'stopped', hold_until: null } : { state: 'cancelled', hold_reason: null, hold_until: null })
+    if (!theirs) for (const t of many<Turn>(w.db, `SELECT * FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE}`, id)) {
       if (!t.stop_requested_at) interruptTurn(w, t, false)
       setTurn(w, t.id, { end_reason: 'quiet' }) // deliverWorkerResult reads it at the turn's end
     }
   }
 }
+/** The person said no to something in this turn. */
+const wasRefused = (db: Db, turnId: string): boolean => !!one(db, `SELECT 1 FROM tool_calls WHERE turn_id = ? AND state = 'denied'
+  UNION ALL SELECT 1 FROM attention WHERE turn_id = ? AND decision = 'deny' AND state = 'answered'`, turnId, turnId)
 const askedOf = (a: Attention): Pick<AttentionView, 'summary' | 'detail'> => ({ summary: a.summary, detail: JSON.parse(a.detail) })
 function revoke(w: W, a: Attention): void {
   patch(w.db, 'attention', a.id, { granted: null })
@@ -2423,7 +2429,8 @@ function deliverWorkerResult(w: W, t: Turn, outcome: 'completed' | 'failed' | 's
     const answer = reply?.text.trim() ?? ''
     const given = handed && !!answer && answer.length <= ANSWER_MAX_CHARS // the tool call already brought it back
     if (given && !clash.length) return
-    body = answer && !given ? `${format(lang, 'worker.done', { title })}:\n\n${answer}` : `${format(lang, 'worker.done', { title })}.`
+    body = answer && !given ? `${format(lang, 'worker.done', { title })}:\n\n${answer}`
+      : `${format(lang, !answer && wasRefused(w.db, t.id) ? 'worker.refused' : 'worker.done', { title })}.`
   } else if (outcome === 'failed') {
     body = `${format(lang, 'worker.failed', { title })}: ${reason || format(lang, 'worker.error')}`
   } else {
@@ -2463,8 +2470,7 @@ function endTurn(w: W, t: Turn, e: Parameters<Facts['ended']>[1]): void {
   const silent = !!text && !text.replace(SILENT, '').trim() && !!main[0]?.message_id && !main[0].message_id.startsWith('worker:')
     && getConv(w.db, t.conversation_id)?.agent_id === t.agent_id && !one(w.db, 'SELECT 1 FROM tool_calls WHERE turn_id = ?', t.id)
     && !!one(w.db, `SELECT 1 FROM messages WHERE id = ? AND substr(text, 1, 10) = '[Do chat "'`, main[0].message_id)
-  const hadDenied = !!one(w.db, `SELECT 1 FROM tool_calls WHERE turn_id = ? AND state = 'denied'`, t.id)
-    || !!one(w.db, `SELECT 1 FROM attention WHERE turn_id = ? AND decision = 'deny' AND state = 'answered'`, t.id)
+  const hadDenied = wasRefused(w.db, t.id)
   if (bot && e.outcome === 'completed' && !t.stop_requested_at && !hadDenied && (!text || silent)) {
     if (silent) patch(w.db, 'turns', t.id, { acted: 0 }) // the word dropped below was all it did: it may run again
     e = { ...e, outcome: 'failed', failure: { class: 'empty_answer', message: '', source: 'protocol' } }

@@ -2003,6 +2003,24 @@ test('Stop on a chat stops the tasks it handed out, theirs too, and none of them
   s.ok('turn.stop', { turnId: alone })
   s.f.ended(alone, { outcome: 'interrupted' })
   assert.deepEqual([back('c1'), turn(again).state], [2, 'running'])
+
+  // What the person started in a task's chat is theirs: stopping the coordinator leaves it running.
+  send('alone', 'mine', 'agora eu')
+  const mine = s.start('alone').turnId
+  s.ok('turn.stop', { turnId: again })
+  assert.equal(turn(mine).state, 'running')
+})
+
+test('a bot whose permission was refused and said nothing: the coordinator is told so, never that it is done', (t) => {
+  const s = setup(t)
+  s.base()
+  s.ok('agent.create', { agentId: 'bot', name: 'Gil', provider: 'claude', model: 'haiku', persona: JSON.stringify({ template: 'dev', avatar: { shape: 1, color: 2 }, role: 'Dev' }) })
+  s.ok('conversation.create', { conversationId: 'sub', agentId: 'bot', channel: '{"worker_of":"c1","task":"README"}' })
+  s.ok('message.send', { conversationId: 'sub', messageId: 'm-sub', text: 'faça' })
+  const { turnId } = s.start('sub')
+  s.f.tool(turnId, { t: 'tool', phase: 'end', id: 'x', name: 'Bash', kind: 'command', ok: false, denied: true })
+  s.f.ended(turnId, { outcome: 'completed' })
+  assert.match(s.row<{ text: string }>(`SELECT text FROM messages WHERE id = ?`, `worker:${turnId}`).text, /refused|recusada/)
 })
 
 test('messages held by Stop wait for the person: a task\'s result and another AI\'s message run without them', (t) => {

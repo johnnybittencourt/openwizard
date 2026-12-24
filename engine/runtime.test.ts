@@ -240,6 +240,22 @@ test('a level change respawns the process and waits for the old close() before o
   assert.equal(b.spawned.level, 'full')
 })
 
+test('a process that never finishes closing does not hold the next message', async (t) => {
+  const h = harness()
+  const a = await h.send()
+  a.s.close = () => new Promise<void>(() => {}) // something it started still holds its pipes
+  a.s.emit({ t: 'ack' })
+  a.s.emit({ t: 'end', outcome: 'completed' })
+  h.db.exec(`UPDATE agents SET level = 'full'`)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await h.send()
+  assert.equal(h.opens.length, 1)
+  t.mock.timers.tick(MS.closeGrace + 1_000)
+  await settle()
+  assert.equal(h.opens.length, 2)
+  t.mock.timers.reset()
+})
+
 test('exact future limitInfo resetsAt beats rounded reset time from limit failure text', async () => {
   const h = harness()
   const a = await h.send('hi')
