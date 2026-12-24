@@ -2289,7 +2289,7 @@ app.whenReady().then(async () => {
 
     await step('limite-troca', async () => {
       await cmd('account.create', { accountId: 'acc-trabalho', provider: 'claude', label: 'Trabalho' }) // refused if the last step made it: fine
-      for (const end = Date.now() + 30_000; Date.now() < end && !['ok', 'unknown'].includes((await state()).accounts.find((x) => x.id === 'acc-trabalho')?.login); await sleep(200)); // its sign-in is checked first
+      for (const end = Date.now() + 30_000; Date.now() < end && !(await state()).accounts.some((x) => x.label === 'Trabalho' && ['ok', 'unknown'].includes(x.login)); await sleep(200)); // its sign-in is checked first
       const c = await newConv('No limite')
       // The engine reads rests from the db; a settings change makes the page refetch the state (no reload: a hidden window
       // keeps its old frame after one).

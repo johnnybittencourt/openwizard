@@ -133,6 +133,11 @@ test('races: an event replayed after an older snapshot applies; a stale reload o
   const c3 = { ...conv, id: 'c3' }
   const u = run({ t: 'state', state: state() }, ev(11, 'conversation.changed', { conversation: c3 }, 'engine'), { t: 'state', state: state(10) })
   assert.ok(u.state!.conversations.some((c) => c.id === 'c3'), 'a stale /api/state does not drop a new conversation')
+  const w = run({ t: 'state', state: state() }, ev(11, 'conversation.changed', { conversation: { ...conv, accountId: 'work' } }, 'engine'), { t: 'state', state: state(10) })
+  assert.equal(w.state!.conversations[0]!.accountId, 'work', 'nor undo a change to a known one')
+  const busy = { ...state(), conversations: [entry('c1', { activeTurn: T as never })] }
+  const x = run({ t: 'state', state: busy }, done, { t: 'state', state: busy })
+  assert.equal(x.state!.conversations[0]!.activeTurn, undefined, 'nor bring a finished turn back')
 })
 
 test('sidebar preview follows the streamed reply, without Markdown marks', () => {
