@@ -119,6 +119,7 @@ export async function startDevRelay(o: DevRelayOpts = {}): Promise<DevRelay> {
   type Room = { host: Conn | null; guests: Map<number, Conn>; next: number; win: { at: number; bytes: number } }
   const rooms = new Map<string, Room>()
   const lookups = new Map<string, number[]>()
+  const owners = new Map<string, string>() // room -> the whole hash of the token that first opened it
   const conns = new Map<Conn, Duplex>()
   const roomFor = (id: string): Room => {
     let r = rooms.get(id)
@@ -143,11 +144,14 @@ export async function startDevRelay(o: DevRelayOpts = {}): Promise<DevRelay> {
         v = text ? JSON.parse(d.toString('utf8')) : null
       } catch { /* refused below */ }
       // The room is the host token's: only who holds it may be the host (the first 8 base32 characters of its sha256).
-      if (!isObj(v) || v.t !== 'host' || typeof v.token !== 'string' || v.token.length > 200
-        || base32(createHash('sha256').update(v.token, 'utf8').digest(), ROOM_LEN) !== id) return c.close(RELAY_CLOSE.bad, 'not this room')
+      const token = isObj(v) && v.t === 'host' && typeof v.token === 'string' && v.token.length <= 200 ? v.token : null
+      const hash = token === null ? null : createHash('sha256').update(token, 'utf8').digest()
+      if (!hash || base32(hash, ROOM_LEN) !== id || (owners.get(id) ?? hash.toString('hex')) !== hash.toString('hex')) return c.close(RELAY_CLOSE.bad, 'not this room')
+      owners.set(id, hash.toString('hex'))
       clearTimeout(wait)
       const r = roomFor(id)
       r.host?.close(RELAY_CLOSE.replaced, 'replaced')
+      rooms.set(id, r) // closing the old one may have dropped the room
       r.host = c
       c.onClose = () => {
         if (r.host !== c) return

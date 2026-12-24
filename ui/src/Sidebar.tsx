@@ -23,7 +23,7 @@ import { Resizer } from './side.js'
 import { moveFocus } from './SelectMenu.js'
 import { once } from '../../shared/once.js'
 import { command } from './engine.js'
-import { PROVIDER_NAMES, startNewThread, toast, archiveConversation, copyText, copyThreadMarkdown, deleteConversation, markUnread, moveConversationProject, deleteBot, moveChatToBot, newThreadOnBranch, pinConversation, regenerateTitle, setAutoSettle, settleConversation, snoozeConversation, unsnoozeConversation, renameConversation, refreshPrs, setScope, startBotsAction, useEngineState } from './store.js'
+import { PROVIDER_NAMES, startNewThread, toast, archiveConversation, copyText, copyThreadMarkdown, deleteConversation, markUnread, moveConversationProject, deleteBot, moveChatToBot, newThreadOnBranch, pinConversation, regenerateTitle, setAutoSettle, shown, settleConversation, snoozeConversation, unsnoozeConversation, renameConversation, refreshPrs, setScope, startBotsAction, useEngineState } from './store.js'
 import { hasClientSetting, setExtra, setSetting, useExtra, useSetting } from './settingsStore.js'
 import { formatClock } from './timeFormat.js'
 import { useNow } from './ToolRows.js'
@@ -193,8 +193,8 @@ export function Sidebar({
     return resolveTeam(proj?.team ?? null, s?.personalTeam ?? null).team
   }
   const saveTeam = (projectId: string | null, team: TeamConfig) => {
-    if (projectId !== null) void command('project.team', { projectId, team })
-    else void command('team.update', { team: team.members.length > 0 ? team : null })
+    if (projectId !== null) void command('project.team', { projectId, team }).then(shown)
+    else void command('team.update', { team: team.members.length > 0 ? team : null }).then(shown)
   }
   const requestBotLeader = (agent: AgentView, projectId: string | null) => {
     const cur = teamForProject(projectId)

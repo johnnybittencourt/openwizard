@@ -6,10 +6,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -19,10 +22,11 @@ jobs:
     env:
       OPENWIZARD_UI_OUT: ${{ github.workspace }}/ui-shots
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v5
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -36,26 +40,20 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test
-      - run: npx vite build
-      # UI smoke once per OS, on the dist/ built above. Install scripts were skipped, so fetch the Electron binary here.
-      - if: matrix.node == 24
+      - run: npx --no -- vite build
+      # UI tours on the systems the app ships for, on the dist/ built above. Install scripts were skipped, so fetch the Electron binary here.
+      - if: matrix.node == 24 && runner.os != 'Linux'
         run: node node_modules/electron/install.js
+      - if: matrix.node == 24 && runner.os != 'Linux'
+        run: npx --no -- electron tests/ui/look-redirect.cjs desktop/look.cjs
       - if: matrix.node == 24 && runner.os != 'Linux'
         run: node tests/ui/smoke.cjs
       - if: matrix.node == 24 && runner.os != 'Linux'
         run: node tests/ui/smoke-e2.cjs
       - if: matrix.node == 24 && runner.os != 'Linux'
         run: node tests/ui/smoke-e3.cjs
-      # Ubuntu 24.04 blocks the unprivileged user namespaces Chromium's sandbox needs.
-      - if: matrix.node == 24 && runner.os == 'Linux'
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          command -v xvfb-run || (sudo apt-get update && sudo apt-get install -y xvfb)
-          xvfb-run -a node tests/ui/smoke.cjs
-          xvfb-run -a node tests/ui/smoke-e2.cjs
-          xvfb-run -a node tests/ui/smoke-e3.cjs
       - if: always() && matrix.node == 24
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ui-${{ matrix.os }}
           path: ui-shots/

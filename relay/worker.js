@@ -1,6 +1,6 @@
 // The OpenWizard relay: a Worker in front of one Durable Object per room (a host and the guests talking to it), never a global
 // one. It pipes WebSocket frames between a host and its guests and reads none of them: what goes through is end-to-end
-// encrypted by the two engines (engine/relay.ts). It stores nothing. WebSocket Hibernation keeps idle connections free.
+// encrypted by the two engines (engine/relay.ts). It keeps one thing per room: the hash of the host token that first opened it. WebSocket Hibernation keeps idle connections free.
 // The same protocol, close codes and limits run locally in relay/dev.ts (tests, tours); the limits are shared/relay.ts's.
 import { DurableObject } from 'cloudflare:workers'
 
@@ -52,9 +52,9 @@ export default {
     if (!m || !ROOM_RE.test(m[2])) return new Response(url.pathname === '/' ? 'OpenWizard relay\n' : 'not found\n', { status: url.pathname === '/' ? 200 : 404 })
     if (req.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return new Response('expected a WebSocket\n', { status: 426 })
     const ip = req.headers.get('CF-Connecting-IP') ?? ''
-    // Code lookups: a guest connection names a room; rate-limited per address before any room wakes.
-    if (m[1] === 'join' && env.LOOKUPS) {
-      const { success } = await env.LOOKUPS.limit({ key: ip })
+    // Rate-limited per address before any room wakes: guests naming a room, and hosts (counted apart).
+    if (env.LOOKUPS) {
+      const { success } = await env.LOOKUPS.limit({ key: m[1] === 'join' ? ip : `host ${ip}` })
       if (!success) return refuse(CLOSE.limit, 'too many lookups')
     }
     return env.ROOMS.get(env.ROOMS.idFromName(m[2])).fetch(req)
@@ -126,8 +126,17 @@ export class Room extends DurableObject {
       if (!v || v.t !== 'host' || typeof v.token !== 'string' || v.token.length > 200) return ws.close(CLOSE.bad, 'not a host hello')
       const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v.token)))
       if (base32(digest, 8) !== a.room) return ws.close(CLOSE.bad, 'not this room')
+      // The name is only 40 bits of the hash: another token with the same name must not take the room over.
+      const full = base32(digest, 52)
+      const mine = await this.ctx.blockConcurrencyWhile(async () => {
+        const owner = await this.ctx.storage.get('owner')
+        if (!owner) await this.ctx.storage.put('owner', full)
+        return !owner || owner === full
+      })
+      if (!mine) return ws.close(CLOSE.bad, 'not this room')
       const old = this.host()
-      if (old) {
+      if (old && old !== ws) {
+        this.touch(old, { kind: 'replaced' }) // it may linger while it closes
         old.close(CLOSE.replaced, 'replaced')
         for (const g of this.ctx.getWebSockets('guest')) g.close(CLOSE.hostOffline, 'host offline')
       }
@@ -135,7 +144,7 @@ export class Room extends DurableObject {
       ws.send(JSON.stringify({ t: 'ready' }))
       return
     }
-    if (!this.count(size)) return ws.close(CLOSE.limit, 'too much')
+    if ((a.kind === 'host' || a.greeted) && !this.count(size)) return ws.close(CLOSE.limit, 'too much')
     if (a.kind === 'host') {
       this.touch(ws, { pinged: false })
       if (typeof msg === 'string') {

@@ -389,6 +389,7 @@ test('browser site-allow skips repeat approvals while sensitive actions still as
   assert.ok(pending, 'expected approval for first action on site')
   s.ok('attention.answer', { attentionId: pending!.id, decision: 'allow', note: 'allow_site' }, 'cmd-allow-site')
   const navRes = JSON.parse((await navPromise).body) as BrowserActionResult
+  assert.equal(s.db.prepare(`SELECT 1 FROM events WHERE type = 'settings.changed'`).all().length, 1, 'the site is saved once')
   assert.equal(navRes.ok, true)
 
   // Subsequent non-sensitive actions (fill, select, key) on the same site run without asking!
@@ -412,6 +413,44 @@ test('browser site-allow skips repeat approvals while sensitive actions still as
   s.ok('attention.answer', { attentionId: delPending!.id, decision: 'deny' }, 'cmd-deny-sensitive')
   const delRes = JSON.parse((await delPromise).body) as BrowserActionResult
   assert.deepEqual(delRes, { ok: false, error: 'denied' })
+})
+
+test('what is typed is never stored, whatever the field looks like', async (t) => {
+  const s = await setup(t)
+  const ui = connectFakeUi(s, (a) => ({ ok: true, data: { tabId: 'browser:1', url: 'https://a.example/', ...(a.op === 'read' ? { elements: [{ ref: 'e1', tag: 'input', type: 'text', label: 'Code' }] } : {}) } }))
+  t.after(() => ui.close())
+  await ui.ready()
+  const at = '/api/conversations/c-ask/browser'
+  await s.req('POST', at, { op: 'read' })
+  for (const [i, body] of [{ op: 'type', ref: 'e1', text: 'S3GREDO' }, { op: 'type', ref: 'unseen', text: 'S3GREDO' }, { op: 'fill', fields: [{ ref: 'e1', value: 'S3GREDO' }] }].entries()) {
+    const call = s.req('POST', at, body)
+    await answerNext(s, i ? 'deny' : 'allow', `typed-${i}`)
+    await call
+  }
+  assert.equal((ui.seen.find((r) => r.op === 'type') as { text?: string }).text, 'S3GREDO', 'the page still gets it')
+  for (const table of ['attention', 'events', 'tool_calls', 'receipts'])
+    assert.ok(!JSON.stringify(s.db.prepare(`SELECT * FROM ${table}`).all()).includes('S3GREDO'), table)
+})
+
+test('a look that leaves the approved site asks for the next one before opening it', async (t) => {
+  const s = await setup(t)
+  const send = process.send
+  const looks: string[] = []
+  process.send = ((m: { id: number; url: string; site: string }) => {
+    looks.push(`${m.url} as ${m.site}`)
+    setImmediate(() => process.emit('message', { t: 'look', id: m.id, ...(m.url.startsWith('https://a.') ? { redirect: 'https://b.example/x' } : { url: m.url, title: 'B', text: 'SECRET-B', screenshot: 's.png', errors: [] }) } as never, undefined as never))
+    return true
+  }) as never
+  t.after(() => void (process.send = send))
+  for (const decision of ['deny', 'allow'] as const) {
+    looks.length = 0
+    const call = s.req('POST', '/api/look', { url: 'https://a.example/', conversationId: 'c-ask' })
+    assert.equal((await answerNext(s, 'allow', `look-a-${decision}`)).site, 'https://a.example')
+    assert.equal((await answerNext(s, decision, `look-b-${decision}`)).site, 'https://b.example')
+    const res = await call
+    assert.equal(res.body.includes('SECRET-B'), decision === 'allow')
+    assert.deepEqual(looks, ['https://a.example/ as https://a.example', ...(decision === 'allow' ? ['https://b.example/x as https://b.example'] : [])])
+  }
 })
 
 /** Answers the next approval of the ask-level chat and returns what the person saw. */

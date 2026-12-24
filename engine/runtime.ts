@@ -10,7 +10,7 @@ import { ACTIVE_TURN, Crash, crashed, failpoint, MAX, MS, OUTWARD, type Attentio
 import { addEffect, attentionView, conv, emit, sessionView, turnView, type W } from './rows.js'
 import { failure, MAYBE_WRITTEN } from './failure.js'
 import { forLog, knownSecrets, redact } from './redact.js'
-import { OPEN_TOOLS, ownToolAsked } from '../shared/agentTools.js'
+import { hideFieldValues, hideTyped, hideTypedRequest, OPEN_TOOLS, ownToolAsked, readsFields, typedName, typesText } from '../shared/agentTools.js'
 
 /** Coalesces text deltas: one flush per `ms` window or as soon as `max` bytes pile up. A timed flush keeps the
  *  trailing word back for one more window, so a secret (never containing whitespace) is never split between two
@@ -60,7 +60,7 @@ export class Coalescer {
 }
 
 // In-memory state of the turn a live session is running (all times by Clock; shifted on a sleep jump).
-type Cur = { id: string; lastFrame: number; tools: Set<string>; sendAt?: number; writtenAt?: number; ackedAt?: number; firstOut?: boolean
+type Cur = { id: string; lastFrame: number; tools: Set<string>; typing?: Set<string> /* calls that type into a page */; reading?: Set<string> /* and that read its fields */; sendAt?: number; writtenAt?: number; ackedAt?: number; firstOut?: boolean
   slowSent?: boolean; stopAt?: number; stallAt?: number; retry?: { n: number; since: number; failure: Failure }
   resetsAt?: number; waitAck?: (acked: boolean) => void; done?: boolean; quietSent?: boolean /* turn.quiet told, until a frame */
   parked?: number /* interrupt effect waiting on the ack */; start?: number /* startTurn effect waiting on open() or the write */
@@ -68,6 +68,18 @@ type Cur = { id: string; lastFrame: number; tools: Set<string>; sendAt?: number;
   gone: Promise<undefined>; release(): void /* finish() resolves gone: an open or a write nobody waits for anymore */ }
 type Live = LiveSession & { sid: string; detached: boolean; exited?: string; gotLine: boolean; lastActivity: number
   real: number /* performance.now() of the last activity, for idle() */; text: Coalescer; cur?: Cur }
+
+/** What the agent types into a page never reaches the store, the events or the screen: not the input, nor a result that echoes the fields. */
+function withoutTyped<E extends ProviderEvent>(c: Cur, e: E): E {
+  if (e.t === 'request') return hideTypedRequest(e) as E
+  if (e.t !== 'tool') return e
+  if (typesText(e.name, e.input)) (c.typing ??= new Set()).add(e.id)
+  else if (readsFields(e.name, e.input)) (c.reading ??= new Set()).add(e.id)
+  if (c.reading?.has(e.id) && e.output !== undefined) return { ...e, output: hideFieldValues(e.output) }
+  if (!c.typing?.has(e.id)) return e
+  const { summary: _, output, ...rest } = e
+  return { ...rest, name: typedName(e.name), ...(e.input !== undefined && { input: hideTyped(e.input) }), ...(output !== undefined && e.ok === false && { output }) } as E
+}
 
 /** An AI opened while the person still types. It belongs to no turn yet: its events wait for the one that takes it. */
 export type WarmOpts = { lane: string; agentId: string; provider: ProviderId; open: OpenOpts; unused?(): void /* closed without a turn */ }
@@ -246,7 +258,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
       return l.text.push(raw.delta)
     }
     if (raw.t === 'signal' || raw.t === 'interruptAck') return // proof of life only; an interrupt ack is not an end
-    const e = redact(raw)
+    const e = withoutTyped(c, redact(raw))
     l.text.flush() // text before any other event
     switch (e.t) {
       case 'ack':

@@ -104,6 +104,39 @@ export function ownToolAsked(detail: unknown): string | null {
   return t?.server === BRAND.id ? t.tool : null
 }
 
+export const TYPED = '••••'
+// The whole name, with its server in front or its arguments behind (Gemini's title is `browser_type(ref: e1, text: ...)`):
+// a shell command that only mentions one is not a call. preview_*: the previous app's tools, in imported chats.
+const TYPES = /^[\w.:/-]*?(?<![a-z])((?:browser_(?:type|fill)|preview_type))(?=\s*\(|$)/i
+const READS = /^[\w.:/-]*?(?<![a-z])browser_read(?=\s*\(|$)/i
+const objOf = (x: unknown): Record<string, unknown> | null => (x && typeof x === 'object' && !Array.isArray(x) ? (x as Record<string, unknown>) : null)
+const names = (tool: unknown, input: unknown): string[] => [tool, objOf(input)?.ToolName].filter((x): x is string => typeof x === 'string')
+/** A call that types into a page, however the CLI names it (Antigravity: a generic tool with ToolName in its input). */
+export const typesText = (tool: unknown, input?: unknown): boolean => names(tool, input).some((n) => TYPES.test(n)
+  || (/(?:^|[^a-z])preview_act$/i.test(n) && objOf(input)?.action === 'type'))
+/** A read of the page: its output lists what the fields hold. */
+export const readsFields = (tool: unknown, input?: unknown): boolean => names(tool, input).some((n) => READS.test(n))
+export const hideFieldValues = (output: string): string => output.replace(/value=(\\*)"[\s\S]*?(?<!\\)\1"/g, `value=$1"${TYPED}$1"`)
+/** The tool's name alone, when a CLI's title for it carries the arguments. */
+export const typedName = (tool: string): string => (/^[\w.:/-]+$/.test(tool) ? tool : TYPES.exec(tool)?.[1] ?? tool)
+/** The input of such a call without what was typed: it may be a password, a token or a code, and the history keeps every call. */
+export function hideTyped(input: unknown): unknown {
+  const o = objOf(input)
+  if (!o) return input == null ? input : TYPED
+  return Object.fromEntries(Object.entries(o).map(([k, v]) => [k, k === 'text' || k === 'value' ? TYPED
+    : k === 'Arguments' || k === 'arguments' ? hideTyped(v)
+    : k === 'fields' ? (Array.isArray(v) ? v.map(hideTyped) : TYPED) : v]))
+}
+/** The same for an approval; the very same object when it is about something else. */
+export function hideTypedRequest<R extends { summary: string; detail?: unknown }>(r: R): R {
+  const d = objOf(r.detail) ?? {}
+  const tool = [d.tool, objOf(d.toolCall)?.title, r.summary].find((x) => typesText(x, d.input))
+  if (!tool) return r
+  const { toolCall: _, ...rest } = d // the CLI's own copies of the call
+  const meta = objOf(d._meta), name = typedName(String(d.tool ?? tool))
+  return { ...r, summary: name, detail: { ...rest, tool: name, ...('input' in d && { input: hideTyped(d.input) }), ...(meta && { _meta: { tool_params: hideTyped(meta.tool_params) } }) } }
+}
+
 /** Clamps a terminal_send timeout to [500 ms, 60 s]. */
 export function clampTerminalTimeout(raw: unknown): number {
   const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.floor(raw) : TERMINAL_SEND_DEFAULT_TIMEOUT_MS
@@ -318,7 +351,7 @@ export const PROJECT_CHAT_EAGER_TOOLS = ['read_chat', 'search_chats', 'log_entry
 /** A bot's up-front tools: talk within its project, report progress; nothing that opens chats (one leading its own chat also delegates). */
 export const BOT_EAGER_TOOLS = ['list_chats', 'read_chat', 'search_chats', 'send_to_chat', 'ask_chat', 'task_status', 'post_progress'] as const
 /** Not offered to a bot called into a chat it does not own: it answers there instead. */
-export const BOT_HIDDEN_TOOLS = ['open_chat', 'delegate_task'] as const
+export const BOT_HIDDEN_TOOLS = ['open_chat', 'delegate_task', 'start_worker'] as const
 /** How long delegate_task keeps its caller waiting for the answer. */
 export const DELEGATE_WAIT_MS = 5 * 60_000
 /** The longest answer handed over as a tool result; a longer delegated one also arrives whole, as a message. */

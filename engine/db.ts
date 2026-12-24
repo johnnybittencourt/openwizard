@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import type { Clock } from './clock.js'
 import { type AnyEvent, Crash, crashed, EVENT_TYPES, type EventData, type EventType } from './model.js'
+import { hideFieldValues, hideTyped, hideTypedRequest, readsFields, typedName, typesText } from '../shared/agentTools.js'
 import { estimate, inputWithoutCache } from './usage.js'
 
 export type Db = DatabaseSync
@@ -610,6 +611,57 @@ const MIGRATIONS: (string | ((db: Db) => void))[] = [
 
 export const SCHEMA_VERSION = MIGRATIONS.length
 
+/** Once: what agents typed into pages before 1.1.1 (a password among it) leaves the calls, the approvals and their events.
+ *  No schema step: 1.1.0 still opens this file. secure_delete: the old text is overwritten, not only unlinked. */
+function forgetTyped(db: Db): void {
+  if (!db.prepare(`SELECT 1 FROM sqlite_master WHERE name = 'attention'`).get() || db.prepare(`SELECT 1 FROM kv WHERE key = 'typed.hidden'`).get()) return
+  const parse = (s: string): unknown => {
+    try {
+      return JSON.parse(s)
+    } catch {
+      return null // cut at its cap: nothing of it is kept
+    }
+  }
+  const like = (col: string, more = '') => `(${['browser\\_type', 'browser\\_fill', 'preview\\_type', 'preview\\_act', ...(more ? [more] : [])].map((n) => `${col} LIKE '%${n}%' ESCAPE '\\'`).join(' OR ')})`
+  db.exec('PRAGMA secure_delete = ON')
+  tx(db, () => {
+    const call = db.prepare('UPDATE tool_calls SET name = ?, input = ?, output = ? WHERE rowid = ?')
+    for (const r of db.prepare(`SELECT rowid AS id, name, input, output, state FROM tool_calls WHERE ${like('name', 'browser\\_read')}
+      OR (input LIKE '%ToolName%' AND ${like('input', 'browser\\_read')})`).all() as { id: number; name: string; input: string | null; output: string | null; state: string }[]) {
+      const input = r.input && parse(r.input)
+      // An input cut at its cap no longer parses: a call named for typing loses it whole.
+      if (typesText(r.name, input) || (!input && /preview_act$/i.test(r.name)))
+        call.run(typedName(r.name), input ? JSON.stringify(hideTyped(input), null, 2) : null, r.state === 'failed' ? r.output : null, r.id)
+      else if (readsFields(r.name, input) && r.output) call.run(r.name, r.input, hideFieldValues(r.output), r.id)
+    }
+    const ask = db.prepare('UPDATE attention SET detail = ?, summary = ? WHERE rowid = ?')
+    for (const r of db.prepare(`SELECT rowid AS id, detail, summary FROM attention WHERE ${like('detail')} OR ${like('summary')}`).all() as { id: number; detail: string; summary: string }[]) {
+      const old = { summary: r.summary, detail: parse(r.detail) }, now = hideTypedRequest(old)
+      if (now !== old) ask.run(JSON.stringify(now.detail), now.summary, r.id)
+    }
+    db.exec(`UPDATE turns SET open_tools = '[]' WHERE open_tools LIKE '%browser\\_type%(%' ESCAPE '\\' OR open_tools LIKE '%browser\\_fill%(%' ESCAPE '\\'`)
+    // Events are append only for everyone else; this is the one rewrite, inside the same commit.
+    const seen = db.prepare(`SELECT seq, data FROM events WHERE type IN ('attention.changed', 'tool.changed') AND ${like('data')}`).all() as { seq: number; data: string }[]
+    if (seen.length) {
+      const guard = (db.prepare(`SELECT sql FROM sqlite_master WHERE name = 'events_no_update'`).get() as { sql: string }).sql
+      db.exec('DROP TRIGGER events_no_update')
+      const event = db.prepare('UPDATE events SET data = ? WHERE seq = ?')
+      for (const r of seen) {
+        const data = parse(r.data) as { attention?: { summary: string; detail?: unknown }; tool?: { name: string; summary?: string }; view?: { name: string } } | null
+        const attention = data?.attention && hideTypedRequest(data.attention)
+        if (attention && attention !== data.attention) event.run(JSON.stringify({ ...data, attention }), r.seq)
+        else if (data?.tool && typesText(data.tool.name)) {
+          const name = typedName(data.tool.name), { summary: _, ...tool } = data.tool
+          event.run(JSON.stringify({ ...data, tool: { ...tool, name }, ...(data.view && { view: { ...data.view, name } }) }), r.seq)
+        }
+      }
+      db.exec(guard)
+    }
+    db.exec(`INSERT OR IGNORE INTO kv (key, value) VALUES ('typed.hidden', '1')`)
+  })
+  db.exec('PRAGMA secure_delete = OFF; PRAGMA wal_checkpoint(TRUNCATE)')
+}
+
 /** Opens (creating if needed) and migrates the engine db. `file` may be ":memory:". The folder must exist.
  *  Safe when two processes open the same file at once (desktop app and `npm start` sharing a data dir). */
 export function openDb(file: string): Db {
@@ -633,11 +685,8 @@ export function openDb(file: string): Db {
       }
       // Idempotent repair (no schema step): the limit banner's "use <AI>" once rewrote a built-in agent's provider (Codex became Claude).
       if (db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agents'`).get()) db.exec(`UPDATE agents SET provider = id, model = NULL WHERE id IN ('claude','codex','gemini','antigravity','opencode') AND persona IS NULL AND provider <> id`)
-      // Same era: switching AI in a bot chat moved the whole chat to a plain agent. A chat the bot answered first is the bot's again.
-      const firstBot = `(SELECT m.agent_id FROM messages m JOIN agents b ON b.id = m.agent_id WHERE m.conversation_id = conversations.id AND m.author = 'agent' AND b.persona IS NOT NULL AND m.n = (SELECT min(n) FROM messages WHERE conversation_id = conversations.id AND author = 'agent'))`
-      if (db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'`).get())
-        db.exec(`UPDATE conversations SET agent_id = ${firstBot}, model = NULL, provider = NULL WHERE agent_id IN (SELECT id FROM agents WHERE persona IS NULL) AND ${firstBot} IS NOT NULL`)
     })
+    forgetTyped(db)
     return db
   } catch (e) {
     db.close()

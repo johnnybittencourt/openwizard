@@ -29,6 +29,7 @@ import { relTo } from './checkpoint.js'
 import { systemClock } from './clock.js'
 import { onCommit, tx } from './db.js'
 import { DEFAULT_SETTINGS, MS, KV, type Attention, type Level, type Settings } from './model.js'
+import { redact } from './redact.js'
 import { attentionView, callerTurn, conv, emit, getAgent, getConv, insert, isObj, kvGet, one, settingsView, within } from './rows.js'
 
 export type BrowserBridge = {
@@ -191,7 +192,7 @@ export async function requestBrowserApproval(
     ? {
         ...(input.ref !== undefined ? { ref: input.ref } : {}),
         ...(input.target !== undefined ? { target: input.target } : {}),
-        text: typeof input.text === 'string' ? input.text.slice(0, 200) : '',
+        text: '••••', // never stored: a token or a code looks like any other text
         ...(input.submit === true ? { submit: true } : {}),
       }
     : input
@@ -203,14 +204,14 @@ export async function requestBrowserApproval(
       conversation_id: conversationId,
       kind: 'approval',
       provider_request_id: `browser:${id}`,
-      summary: summarizeAction(op, detailInput),
+      summary: redact(summarizeAction(op, detailInput)),
       options: '[]',
-      detail: JSON.stringify({
+      detail: JSON.stringify(redact({
         tool: `browser_${op}`,
         input: detailInput,
         ...(meta.site ? { site: meta.site } : {}),
         ...(meta.sensitive ? { sensitive: meta.sensitive } : {}),
-      }),
+      })),
       level,
       state: 'pending',
       expires_at: expiresAt,
@@ -242,6 +243,7 @@ export async function requestBrowserApproval(
       if (!row) return finish({ ok: false, error: 'cancelled' })
       if (row.state === 'answered') {
         if (row.decision === 'allow') {
+          finish({ ok: true }) // before saving: the save is a commit, which would run this check again
           if (row.note === 'allow_site' && meta.site) {
             try {
               persistAllowedSite(c, meta.site)
@@ -249,7 +251,6 @@ export async function requestBrowserApproval(
               // ignore persistence errors; still allow this action
             }
           }
-          finish({ ok: true })
         } else {
           finish({ ok: false, error: 'denied' })
         }
@@ -341,7 +342,7 @@ export const browserRoutes: Route[] = [
         const el = (ref ? cached?.elements.get(ref) : undefined) ?? (target ? { text: target } : null)
         sensitive = detectSensitiveBrowserAction({ op: 'type', url: targetUrl, element: el, text })
         req = { id, conversationId, ...(tabId ? { tabId } : {}), ...(agent ? { agent } : {}), op: 'type', ...(ref ? { ref } : {}), ...(target ? { target } : {}), text, ...(submit ? { submit: true } : {}) }
-        approvalInput = { ...(ref ? { ref } : {}), ...(target ? { target } : {}), text: sensitive === 'password' ? '••••' : text, ...(submit ? { submit: true } : {}) }
+        approvalInput = { ...(ref ? { ref } : {}), ...(target ? { target } : {}), ...(submit ? { submit: true } : {}) }
       } else if (op === 'fill') {
         const rawFields = Array.isArray(body.fields) ? body.fields : null
         if (!rawFields || !rawFields.length || rawFields.length > 30) return { status: 400, body: { error: 'bad_request' } }

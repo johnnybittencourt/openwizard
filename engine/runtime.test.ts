@@ -130,7 +130,7 @@ function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delega
   const dl = (id: string) => db.prepare('SELECT * FROM deliveries WHERE id = ?').get(id) as Delivery
   const advance = (ms: number) => (clock.advance(ms), rt.tick(), check())
   const check = () => assert.deepEqual(checkInvariants(db, rt.live), [])
-  return { db, clock, rt, calls, opens, sessions, send, effect, turn, dl, advance, check }
+  return { facts, db, clock, rt, calls, opens, sessions, send, effect, turn, dl, advance, check }
 }
 
 test('Coalescer: one flush per 100 ms window, at once at 8 KiB, nothing after cancel', () => {
@@ -621,4 +621,34 @@ test('answers reach the session; todos and a handed-back steer become facts', as
   a.s.emit({ t: 'todos', items: [{ text: 'a', state: 'done' }, { text: 'b', state: 'pending' }] })
   a.s.emit({ t: 'steerRefused', deliveryIds: ['d9'] })
   assert.deepEqual(h.calls.filter((c) => /^(todos|steerRefused)/.test(c)), ['todos:done,pending', 'steerRefused:d9'])
+})
+
+test('what an agent types into a page never reaches the facts: input, summary and result, however the CLI names the tool', async () => {
+  const seen: unknown[] = []
+  const h = harness()
+  const a = await h.send()
+  const { tool, request } = h.facts
+  h.facts.tool = (id, e) => (seen.push(e), tool(id, e))
+  h.facts.request = (id, e) => (seen.push(e), request(id, e))
+  a.s.emit({ t: 'ack' })
+  const calls = [['mcp__openwizard__browser_type', { ref: 'e1', text: 'S3GREDO' }], ['openwizard/browser_fill', { fields: [{ ref: 'e1', value: 'S3GREDO' }] }],
+    ['openwizard_browser_type', { ref: 'e1', text: 'S3GREDO' }], ['execute', { ServerName: 'openwizard', ToolName: 'browser_type', Arguments: { text: 'S3GREDO' } }],
+    ['browser_type(ref: e1, text: S3GREDO)', undefined]] as const
+  for (const [i, [name, input]] of calls.entries()) {
+    a.s.emit({ t: 'tool', phase: 'start', id: `u${i}`, name, kind: 'mcp', input, summary: 'S3GREDO' })
+    a.s.emit({ t: 'tool', phase: 'end', id: `u${i}`, name, kind: 'mcp', ok: true, output: 'S3GREDO' })
+  }
+  a.s.emit({ t: 'request', id: 'q1', kind: 'approval', summary: 'S3GREDO', detail: { tool: 'mcp__other__browser_type', input: { text: 'S3GREDO' } } })
+  a.s.emit({ t: 'request', id: 'q2', kind: 'approval', summary: 'browser_type(ref: e1, text: S3GREDO)', detail: { toolCall: { title: 'browser_type(ref: e1, text: S3GREDO)' } } })
+  a.s.emit({ t: 'request', id: 'q3', kind: 'approval', summary: 'x', detail: { tool: 'execute', input: { ToolName: 'browser_type', ServerName: 'x', Arguments: { text: 'S3GREDO' } }, toolCall: { args: { text: 'S3GREDO' }, rawInput: { Arguments: { text: 'S3GREDO' } } } } })
+  a.s.emit({ t: 'tool', phase: 'end', id: 'r1', name: 'mcp__openwizard__browser_read', kind: 'mcp', ok: true, output: '- [e1] input (value="S3GREDO\\"S3GREDO", focused)\n- [e2] input "Nome"' })
+  a.s.emit({ t: 'tool', phase: 'end', id: 'r2', name: 'openwizard/browser_read', kind: 'mcp', ok: true, output: JSON.stringify([{ text: '(value="S3GREDO\\"S3GREDO") fim' }]) })
+  a.s.emit({ t: 'tool', phase: 'start', id: 'b', name: 'Bash', kind: 'command', input: { command: 'ls' }, summary: 'ls' })
+  assert.equal(seen.length, calls.length * 2 + 6)
+  assert.ok(!JSON.stringify(seen).includes('S3GREDO'))
+  assert.deepEqual((seen.at(-1) as { input?: unknown }).input, { command: 'ls' })
+  assert.match(JSON.stringify(seen), /\[e2\] input .*Nome/)
+  const shell = { t: 'request', id: 'q4', kind: 'approval', summary: 'grep browser_type a.txt', detail: { tool: 'Bash', input: { command: 'grep browser_type a.txt' } } } as const
+  a.s.emit(shell)
+  assert.deepEqual(seen.at(-1), shell, 'a command that only mentions the tool is shown whole')
 })

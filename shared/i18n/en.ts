@@ -683,6 +683,7 @@ const base: Record<keyof typeof ptBase, string> = {
   'rt.inChatDesc': 'Each run shows up in the routine chat, with approvals and history.',
   'rt.agentFixed': 'The agent and project stay with the routine chat.',
   'rt.runNow': 'Run now',
+  'rt.busy': 'The routine or its chat is still busy. Try again when it finishes.',
   'rt.deleteAsk': 'Delete the routine "{name}"? Its chat stays archived.',
   'rt.desc.hourly': 'every hour, at minute {mm}',
   'rt.desc.daily': 'every day at {at}',

@@ -248,7 +248,7 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
   // Git: the one tests inject, else the system's. gh: with injected bins (tests) only an injected one, never the real CLI.
   const dirs = { data: o.dataDir, chats: chatsDir, worktrees: worktreesDir(ctx) }
   clearImportCopy(dirs.data)
-  const git = createGit({ bin: o.bins?.git ?? findCli('git'), dataDir: dirs.data, chatsDir: dirs.chats, worktreesDir: dirs.worktrees,
+  const git = createGit({ bin: o.bins?.git ?? findCli('git'), findGit: () => findCli('git'), dataDir: dirs.data, chatsDir: dirs.chats, worktreesDir: dirs.worktrees,
     home: os.homedir() })
   const oauth = createOAuthManager({
     dataDir: dirs.data,

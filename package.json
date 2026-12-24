@@ -1,6 +1,6 @@
 {
   "name": "openwizard",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "description": "Workspace multiagente local-first: agentes de IA em conversas, rodando nas assinaturas e CLIs que você já usa.",
@@ -15,7 +15,7 @@
     "build": "tsc -p tsconfig.json && vite build",
     "start": "node dist/engine/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test --test-concurrency=4 --test-timeout=60000 --test-force-exit \"dist/**/*.test.js\"",
+    "test": "tsc -p tsconfig.json && node --test --test-concurrency=4 --test-timeout=180000 --test-force-exit \"dist/**/*.test.js\"",
     "desktop": "node desktop/launch.cjs",
     "test:ui": "npm run build && node tests/ui/smoke.cjs && node tests/ui/smoke-e2.cjs && node tests/ui/smoke-e3.cjs",
     "record": "node scripts/record-cli.mjs",

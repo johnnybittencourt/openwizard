@@ -16,6 +16,7 @@ const os = require('node:os')
 const { spawn, spawnSync } = require('node:child_process')
 const { randomUUID, createHash } = require('node:crypto')
 
+process.env.OW_ONLY_FAKE_CLIS = '1' // never run, install or sign in to a real AI on the machine that runs the tour
 const root = path.join(__dirname, '..', '..')
 const OUT = path.resolve(process.env.OPENWIZARD_UI_OUT || path.join(os.tmpdir(), 'openwizard-ui-e3'))
 
@@ -145,6 +146,9 @@ process.exit(0)
     fs.writeFileSync(path.join(BIN, `${name}.cmd`), `@"%~dp0\\${js}" %*\r\n`)
     fs.writeFileSync(path.join(BIN, name), `#!/bin/sh\nexec "${node}" "${path.join(BIN, js)}" "$@"\n`, { mode: 0o755 })
   }
+  // Project actions run the real npm. Only tools under the temp folder are found here, so it gets a door that never installs globally.
+  if (process.platform !== 'win32' && path.isAbsolute(node))
+    fs.writeFileSync(path.join(BIN, 'npm'), `#!/bin/sh\ncase " $* " in *" -g "*|*" --global "*) exit 1;; esac\nexec "${path.join(path.dirname(node), 'npm')}" "$@"\n`, { mode: 0o755 })
   scenario('claude-turn')
 }
 /** The recordings the next spawns replay, in order (the last one repeats). */
@@ -356,6 +360,7 @@ app.whenReady().then(async () => {
   // --- page helpers (the same idioms as the E2 walkthrough) ---
   const js = (code) => wc.executeJavaScript(code)
   const until = async (code, what, ms = 10_000) => {
+    if (process.env.CI) ms *= 3 // shared runners are slow; a passing check still returns at once
     let err = ''
     for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) {
       const v = await js(code).catch((e) => ((err = String(e?.message ?? e)), false))

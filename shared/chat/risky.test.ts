@@ -8,6 +8,8 @@ const cmd = (command: string, tool = 'Bash') => ({ summary: command, detail: { t
 test('riskLevel: read-only commands and read tools are low', () => {
   assert.equal(riskLevel(cmd('echo oi'), cwd), 'low')
   assert.equal(riskLevel(cmd('ls -la src'), cwd), 'low')
+  assert.equal(riskLevel(cmd('find src -name a.ts'), cwd), 'low')
+  for (const c of ['find . -name x -exec node x.js +', 'find . -delete', "awk 'BEGIN{system(\"x\")}'", 'env node x.js']) assert.notEqual(riskLevel(cmd(c), cwd), 'low', c)
   assert.equal(riskLevel(cmd('git status && git diff --stat'), cwd), 'low')
   assert.equal(riskLevel(cmd('cat README.md | head -n 5'), cwd), 'low')
   assert.equal(riskLevel({ summary: 'README.md', detail: { tool: 'Read', input: { file_path: '/repo/app/README.md' } } }, cwd), 'low')

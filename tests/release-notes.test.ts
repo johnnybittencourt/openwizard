@@ -19,8 +19,7 @@ test('HTML list items and entities, and text with no list', () => {
 })
 
 test('the release page and the updater note shapes', () => {
-  assert.equal(releaseUrl({ owner: 'o', repo: 'r' }, 'v1.2.3'), 'https://github.com/o/r/releases/tag/v1.2.3')
-  assert.equal(releaseUrl({ owner: 'o', repo: 'r' }, '1.2.3'), 'https://github.com/o/r/releases/tag/v1.2.3')
+  assert.equal(releaseUrl({ owner: 'o', repo: 'r' }), 'https://github.com/o/r/releases')
   assert.equal(notesText('abc'), 'abc')
   assert.equal(notesText([{ version: '1', note: 'a' }, { version: '2', note: null }, { version: '3', note: 'b' }]), 'a\nb')
   assert.equal(notesText({}), '')

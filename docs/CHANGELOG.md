@@ -4,6 +4,26 @@ Formato inspirado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)
 
 ## [Não lançado]
 
+## [1.1.1] - 2026-12-23
+
+- Segurança: o que a IA digita em uma página (senha, token, código) não é mais gravado no histórico, nas aprovações nem nos eventos; o que versões anteriores gravaram é apagado do banco ao abrir. Cópias de segurança antigas ficam como estão.
+- Segurança: a leitura oculta de uma página não sai do site aprovado; um redirecionamento para outro site pede nova aprovação antes de abrir.
+- Segurança: a chave que cada IA recebe só vale para o próprio chat, os chats do mesmo projeto e as ferramentas do app. Antes, ela alcançava o terminal, o e-mail e as notas de outros chats e podia mudar agentes e rotinas de outros projetos.
+- Segurança: um comando que só lê volta a pedir aprovação quando um atalho leva para fora da pasta ou quando a configuração Git do projeto roda um programa.
+- Segurança: com o navegador desligado para as IAs, elas também não o abrem pelo painel. A pergunta de confiança da pasta mostra os comandos de `statusLine` e `fileSuggestion`.
+- Segurança: atrás de um proxy, o limite de tentativas conta o endereço que o proxy viu. A sala de compartilhamento pertence à primeira chave que a abriu.
+- O chat mantém a própria IA e o modelo ao reabrir o app, mesmo quando um bot respondeu primeiro.
+- Permitir um site no navegador não trava mais o app.
+- Sair de uma rotina logo depois de editar não perde a última mudança, e Rodar agora usa sempre o que você acabou de escrever.
+- Rodar agora avisa quando a rotina ainda está ocupada, em vez de não fazer nada.
+- Uma equipe que ainda tem uma IA removida volta a aceitar mudanças.
+- Projetos Electron iniciados pela IA abrem normalmente.
+- Os pontos de restauração funcionam assim que o Git é instalado ou a pasta ganha o próprio repositório, sem reiniciar o app.
+- Em um Mac sem as ferramentas de desenvolvimento da Apple, o app não chama mais o instalador delas.
+- Mac: a atualização entrega a versão certa para Apple Silicon a quem vem da 1.0.
+
+## [1.1.0] - 2026-12-23
+
 - A 1.1.0 sai para Windows e macOS. Saíram da entrega o pacote para Linux, o terceiro feed de atualização, o instalador de servidor (`install.sh`) e o comando dele em **Outros computadores**; o guia de `docs/user/servidor-remoto.md` (em inglês, `remote-server.md`) mostra como ligar o servidor a partir do código, e o app abre o do idioma escolhido.
 - Site novo, em inglês e português: início com o filme e as telas do app, baixar, ajuda, privacidade, termos e segurança.
 

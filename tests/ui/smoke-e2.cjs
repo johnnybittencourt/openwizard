@@ -12,6 +12,7 @@ const os = require('node:os')
 const { spawn } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
 
+process.env.OW_ONLY_FAKE_CLIS = '1' // never run, install or sign in to a real AI on the machine that runs the tour
 const root = path.join(__dirname, '..', '..')
 const OUT = path.resolve(process.env.OPENWIZARD_UI_OUT || path.join(os.tmpdir(), 'openwizard-ui-e2'))
 
@@ -463,6 +464,7 @@ app.whenReady().then(async () => {
   const on = (w) => (wc = w.webContents)
   const js = (code) => wc.executeJavaScript(code)
   const until = async (code, what, ms = 10_000) => {
+    if (process.env.CI) ms *= 3 // shared runners are slow; a passing check still returns at once
     let err = '' // a script that throws is not a pass
     for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) {
       const v = await js(code).catch((e) => ((err = String(e?.message ?? e)), false))
@@ -1081,7 +1083,7 @@ app.whenReady().then(async () => {
     })
 
     const toastUndo = async (what) => {
-      await until(`${all('toast')}.length > 0`, `aviso de ${what}`)
+      await until(`!!${tid('toast-undo')}`, `aviso de ${what}`) // an earlier step's toast may still be up
       ok(await js(`!!${tid('toast')}?.querySelector('[data-testid=toast-bar]')`), 'aviso sem barra de tempo')
     }
     const personTexts = (c) => snap(c).then((s) => s.messages.filter((m) => m.author === 'person').map((m) => m.text))
@@ -1601,8 +1603,8 @@ app.whenReady().then(async () => {
         await until(`document.querySelector('[data-testid=browser-page]')?.src?.includes('localhost:4321')`, 'URL abriu no navegador do painel', 15_000)
 
         // 6. Right-click context menu on URL offers "Abrir no navegador do sistema" and "Copiar link"
-        await js(`document.querySelector('.md a[href^="http://localhost:4321"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 300, clientY: 300 }))`)
-        await until(`!!${tid('chat-target-menu')} && !!${tid('ctx-open-external')} && !!${tid('ctx-copy')}`, 'menu de contexto do link com abrir externo e copiar')
+        // The page still loading beside it can take the focus, which closes any open menu: right-click again until it stays.
+        await until(`(${tid('chat-target-menu')} || document.querySelector('.md a[href^="http://localhost:4321"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 300, clientY: 300 })), !!${tid('chat-target-menu')} && !!${tid('ctx-open-external')} && !!${tid('ctx-copy')})`, 'menu de contexto do link com abrir externo e copiar')
         key('Escape')
         await until(`!${tid('chat-target-menu')}`, 'menu de contexto fechou')
 

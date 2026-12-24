@@ -2,13 +2,13 @@
 // through the local dev relay (relay/dev.ts, the same protocol as the hosted one). JSON answers are read untyped, as in
 // shares.test.ts.
 import assert from 'node:assert/strict'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { startDevRelay } from '../relay/dev.js'
-import { formatCode, RELAY_CLOSE, RELAY_LIMITS } from '../shared/relay.js'
+import { base32, formatCode, RELAY_CLOSE, RELAY_LIMITS, ROOM_LEN } from '../shared/relay.js'
 import { parseInvite } from '../shared/share.js'
 import { type ApiEngine, makeApi } from './api.js'
 import { fixedClock } from './clock.js'
@@ -182,6 +182,24 @@ test('through the relay: unknown, expired and revoked codes are refused; host aw
   assert.deepEqual(await down.join(late.code, 'Maria', false), { ok: false, error: 'relay_unavailable' })
   const none = createJoined({ db: s.herDb, clock: s.clock, peers: () => undefined })
   assert.deepEqual(await none.join(late.code, 'Maria', false), { ok: false, error: 'relay_unavailable' }, 'no relay set')
+})
+
+test('a room belongs to the first token that opened it, not to another one whose hash starts the same', async (t) => {
+  const [mine, other] = ['t210179', 't1692729'] // found by search: the same first 40 bits of sha256
+  const room = (token: string) => base32(createHash('sha256').update(token).digest(), ROOM_LEN)
+  assert.equal(room(mine), room(other))
+  const hub = await startDevRelay()
+  t.after(() => hub.close())
+  const host = (token: string) => new Promise<string>((resolve) => {
+    const ws = new WebSocket(`${hub.url}/host/${room(mine)}`)
+    ws.onopen = () => ws.send(JSON.stringify({ t: 'host', token }))
+    ws.onmessage = (m) => { resolve(String(m.data)); ws.close() }
+    ws.onclose = (e) => resolve(String(e.code))
+  })
+  const ready = JSON.stringify({ t: 'ready' })
+  assert.equal(await host(mine), ready)
+  assert.equal(await host(other), String(RELAY_CLOSE.bad), 'also while the owner is away')
+  assert.equal(await host(mine), ready)
 })
 
 test('the hosted relay holds the same limits and close codes as the dev relay', () => {

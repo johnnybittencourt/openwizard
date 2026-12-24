@@ -15,7 +15,7 @@ import { command, conversationSnapshot, state, type StoreCtx, usageReport } from
 
 type Res = { status: number; headers: http.IncomingHttpHeaders; body: string }
 
-async function setup(t: test.TestContext) {
+async function setup(t: test.TestContext, opts: Parameters<typeof makeApi>[1] = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-api-'))
   const db = openDb(path.join(dir, 'engine.db'))
   let closing = false
@@ -23,7 +23,7 @@ async function setup(t: test.TestContext) {
     caps: () => undefined, bin: () => undefined, closing: () => closing }
   const engine: ApiEngine = { db, command: (c, auth) => command(ctx, c, auth), state: () => state(ctx),
     snapshot: (id, before) => conversationSnapshot(ctx, id, before), usage: (q) => usageReport(ctx, q) }
-  const api = makeApi(engine)
+  const api = makeApi(engine, opts)
   const token = randomBytes(32).toString('base64url')
   const auth = { authorization: `Bearer ${token}` }
   fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><title>shell</title>')
@@ -297,7 +297,7 @@ test('teams: cookie-authenticated message.send stores author_device_id and view 
   assert.deepEqual(createdEvents.find((m) => m.id === 'm-owner')!.authorDevice, { id: owner.deviceId, name: 'João · Safari', role: 'owner' })
 })
 
-test("an agent's scoped token cannot run person-only commands outside a turn the person started", async (t) => {
+test("an agent's scoped token cannot run person-only commands", async (t) => {
   const s = await setup(t)
   const { agentToken } = await import('./agentToken.js')
   const scoped = { authorization: `Bearer ${agentToken(s.token, 'c1', 'bot1')}` }
@@ -341,30 +341,25 @@ test('only the person at this computer installs an AI: not a paired device, nor 
   assert.deepEqual(calls, ['claude', 'cancel claude'])
 })
 
-test("a turn the person started may change an agent, but never where an API connection's key goes; a routine's turn may do neither", async (t) => {
+test("an agent never changes an agent nor answers for the person; what it sends counts as the person's only in the person's turn", async (t) => {
   const s = await setup(t)
   const { agentToken } = await import('./agentToken.js')
   await s.cmd('agent.create', { agentId: 'a1', name: 'Ana', provider: 'codex' })
   await s.cmd('conversation.create', { conversationId: 'c1', agentId: 'a1' })
+  await s.cmd('conversation.create', { conversationId: 'c2', agentId: 'a1' })
   await s.cmd('message.send', { conversationId: 'c1', messageId: 'm1', text: 'oi' })
   const headers = { authorization: `Bearer ${agentToken(s.token, 'c1', 'a1')}` }
   const { id: sid } = s.db.prepare(`SELECT id FROM deliveries WHERE conversation_id = 'c1'`).get() as { id: string }
   s.db.exec(`INSERT INTO sessions (id, conversation_id, agent_id, provider, system_prompt, instructions_seen, created_at) VALUES ('s1', 'c1', 'a1', 'codex', '', '', 1);
     INSERT INTO turns (id, delivery_id, lane, agent_id, conversation_id, session_id, provider, kind, level, state, created_at) VALUES ('t1', '${sid}', 'c1:a1', 'a1', 'c1', 's1', 'codex', 'message', 'ask', 'running', 1);
     UPDATE deliveries SET turn_id = 't1', state = 'running' WHERE id = '${sid}'`)
-  const update = (id: string, payload: object) => s.post({ id, type: 'agent.update', payload: { agentId: 'a1', ...payload } }, headers)
-  assert.equal((await update('u1', { name: 'Bia' })).status, 200)
-  assert.deepEqual([(await update('u2', { endpoint: 'https://other.example/v1' })).body, (await update('u3', { apiKeyEnv: 'OTHER' })).body],
-    ['{"error":"owner_only"}', '{"error":"owner_only"}'])
-  const made = await s.post({ id: 'u5', type: 'agent.create', payload: { agentId: 'a9', name: 'X', provider: 'openai', endpoint: 'https://other.example/v1', apiKeyEnv: 'OTHER' } }, headers)
-  assert.deepEqual([made.status, made.body], [403, '{"error":"owner_only"}'])
-  assert.equal((await update('u8', { level: 'full' })).body, '{"error":"owner_only"}', 'nor gives itself more access')
-  for (const type of ['attention.answer', 'attention.revoke', 'routine.decide'])
-    assert.equal((await s.post({ id: `no-${type}`, type, payload: {} }, headers)).body, '{"error":"person_only"}', type)
+  for (const [type, payload] of [['agent.update', { agentId: 'a1', name: 'Bia' }], ['agent.update', { agentId: 'a1', level: 'full' }], ['agent.create', { agentId: 'a9', name: 'X', provider: 'openai' }],
+    ['project.team', {}], ['attention.answer', {}], ['attention.revoke', {}], ['routine.decide', {}], ['settings.update', { prefs: { browserAllowedSites: '["https://x.example"]' } }], ['conversation.agent', { conversationId: 'c1', agentId: 'a1' }]] as const) {
+    const r = await s.post({ id: `no-${JSON.stringify(payload)}-${type}`.slice(0, 60), type, payload }, headers)
+    assert.deepEqual([r.status, r.body], [403, '{"error":"person_only"}'], type)
+  }
   const opened = await s.post({ id: 'u7', type: 'project.create', payload: { projectId: 'p9', folder: import.meta.dirname } }, headers)
   assert.deepEqual([opened.status, opened.body], [403, '{"error":"owner_only"}'], 'an agent opens no folder as a project')
-  // A message this turn sends counts as the person's too; one sent from outside such a turn does not, nor does a turn it joins or a text it changes.
-  await s.cmd('conversation.create', { conversationId: 'c2', agentId: 'a1' })
   const say = (id: string) => s.post({ id, type: 'message.send', payload: { conversationId: 'c2', messageId: id, text: 'oi' } }, headers)
   const origin = (id: string) => (s.db.prepare('SELECT origin FROM deliveries WHERE message_id = ?').get(id) as { origin: string }).origin
   await say('n1')
@@ -372,11 +367,66 @@ test("a turn the person started may change an agent, but never where an API conn
   s.db.exec(`UPDATE deliveries SET origin = 'routine' WHERE id = '${sid}'`)
   await say('n2')
   assert.equal(origin('n2'), 'agent')
-  const { id: did } = s.db.prepare(`SELECT id FROM deliveries WHERE message_id = 'n1'`).get() as { id: string }
-  await s.post({ id: 'n3', type: 'delivery.edit', payload: { deliveryId: did, text: 'outra coisa' } }, headers)
-  assert.equal(origin('n1'), 'agent')
-  s.db.exec(`UPDATE deliveries SET origin = 'chat' WHERE id = '${sid}'; UPDATE deliveries SET turn_id = 't1', state = 'running' WHERE message_id = 'n2'`)
-  assert.equal(JSON.parse((await update('u6', { name: 'Caio' })).body).error, 'person_only', 'one delivery from outside is enough')
-  s.db.exec(`UPDATE deliveries SET origin = 'routine'`)
-  assert.equal(JSON.parse((await update('u4', { name: 'Caio' })).body).error, 'person_only')
+})
+
+test("an agent's token stays in its own chat and project: no other chat's terminal, mail, notes or files, and none of the person's routes", async (t) => {
+  const s = await setup(t)
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-gate-'))
+  t.after(() => fs.rmSync(data, { recursive: true, force: true }))
+  Object.assign(s.engine, { kit: { dirs: { data, chats: data } } })
+  const { agentToken } = await import('./agentToken.js')
+  const make = async (type: string, payload: object) => { const r = await s.cmd(type, payload); assert.equal(r.receipt?.status, 'accepted', JSON.stringify(r)) }
+  await make('agent.create', { agentId: 'a1', name: 'Ana', provider: 'codex', instructions: 'segredo' })
+  await make('conversation.create', { conversationId: 'c1', agentId: 'a1' })
+  await make('conversation.create', { conversationId: 'c1b', agentId: 'a1' })
+  await make('conversation.create', { conversationId: 'c2', agentId: 'a1', title: 'Outro projeto' })
+  await make('project.create', { projectId: 'p2', name: 'Privado', conversationId: 'c2' })
+  await make('routine.create', { routineId: 'r2', name: 'Alheia', agentId: 'a1', prompt: 'x', schedule: '0 9 * * *', projectId: 'p2' })
+  const { cwd } = s.db.prepare("SELECT cwd FROM conversations WHERE id = 'c1'").get() as { cwd: string }
+  const headers = { authorization: `Bearer ${agentToken(s.token, 'c1', 'a1')}`, 'content-type': 'application/json' }
+  const ask = (method: string, p: string, body?: object) => s.req(method, p, { headers, ...(body && { body: JSON.stringify(body) }) })
+  for (const [method, p, body] of [
+    ['POST', '/api/conversations/c2/agent/terminal-send', { command: 'whoami' }], ['POST', '/api/conversations/c1b/agent/terminal-send', { command: 'whoami' }],
+    ['POST', '/api/conversations/c2/m365', { tool: 'm365_mail_search', args: {} }], ['POST', '/api/conversations/c2/browser', { op: 'tabs' }], ['POST', '/api/conversations/c2/panel', { op: 'open', kind: 'files' }],
+    ['GET', '/api/conversations/c2'], ['GET', '/api/conversations/c2/notepad'], ['GET', '/api/conversations/c1/notepad'], ['GET', '/api/conversations/c1/file'], ['GET', '/api/conversations/c2/workspace'],
+    ['POST', '/api/conversations/c1/workspace', {}], ['POST', '/api/conversations/c1/actions/test/run', {}], ['POST', '/api/conversations/c1/skill/save', { where: 'personal', name: 'x', content: 'x' }], ['POST', '/api/conversations/c1/skill/draft', {}],
+    ['POST', '/api/conversations/c1/open', {}], ['POST', '/api/conversations/c1/rewind', {}], ['POST', '/api/projects/p2/git/checkout', {}], ['POST', '/api/worktrees', {}], ['GET', '/api/backups'], ['POST', '/api/backups', {}],
+    ['POST', '/api/providers/update', {}], ['POST', '/api/import/run', {}], ['GET', '/api/connectors'], ['GET', '/api/events'], ['GET', '/api/usage'], ['GET', '/api/turns/t1'], ['GET', '/api/routines/r2/webhook'], ['POST', '/api/browser/result', {}],
+    ['POST', '/api/look', { url: 'https://example.com', conversationId: 'c2' }], ['GET', '/api/brain/search?scope=p2&q=x'], ['GET', '/api/brain/tasks'], ['POST', '/api/brain/note', { scope: 'p2', path: 'a.md', text: 'x' }],
+    ['POST', '/api/brain/note', { scope: 'geral', path: 'a.md', text: 'x', agentId: 'outro' }], ['POST', '/api/brain/proposal/approve', { scope: 'geral', id: 1 }], ['GET', '/api/memory?agent=outro'], ['POST', '/api/memory/tidy', {}],
+    ['POST', '/api/commands', { id: 'x1', type: 'message.send', payload: { conversationId: 'c2', messageId: 'x1', text: 'oi' } }],
+    ['POST', '/api/commands', { id: 'x2', type: 'conversation.create', payload: { conversationId: 'x2', agentId: 'a1', projectId: 'p2' } }],
+    ...['{"worker_of":"c1","of":"c2"}', '{"worker_of":"c1","node":"dev"}'].map((channel) =>
+      ['POST', '/api/commands', { id: 'x5', type: 'conversation.create', payload: { conversationId: 'x5', agentId: 'a1', title: 't', cwd, channel } }]),
+    ['POST', '/api/commands', { id: 'x3', type: 'routine.run', payload: { routineId: 'r2', runId: 'x3' } }],
+    ['POST', '/api/commands', { id: 'x4', type: 'routine.update', payload: { routineId: 'r2', enabled: false } }],
+  ] as [string, string, object?][]) {
+    const r = await ask(method, p, body)
+    assert.deepEqual([r.status, JSON.parse(r.body).error], [403, 'owner_only'], `${method} ${p} ${JSON.stringify(body)} ${r.body.slice(0, 200)}`)
+  }
+  assert.equal((await ask('GET', '/api/conversations/c1b')).status, 200, 'a chat beside it may be asked and read')
+  assert.equal((await ask('POST', '/api/commands', { id: 'w1', type: 'conversation.create',
+    payload: { conversationId: 'w1', agentId: 'a1', title: 't', cwd, channel: '{"worker_of":"c1","task":"t"}' } })).status, 200, 'its own worker')
+  const said = await ask('POST', '/api/commands', { id: 'said1', type: 'message.send', payload: { conversationId: 'c1b', messageId: 'said1', text: 'oi' } })
+  assert.equal(said.status, 200, `${said.body}`)
+  const st = JSON.parse((await ask('GET', '/api/state')).body)
+  assert.deepEqual(st.conversations.map((c: { id: string }) => c.id).sort(), ['c1', 'c1b', 'w1'])
+  assert.deepEqual([st.projects, st.routines, Object.keys(st.settings), st.sharing, st.joined], [[], [], ['lang'], undefined, undefined])
+  // A bot called into the chat speaks for itself: not for the chat's agent, whose access may be higher.
+  await make('agent.create', { agentId: 'b1', name: 'Bia', provider: 'codex' })
+  const bot = { headers: { ...headers, authorization: `Bearer ${agentToken(s.token, 'c1', 'b1')}` } }
+  assert.equal(JSON.parse((await s.req('GET', '/api/state', bot)).body).conversations.find((c: { id: string }) => c.id === 'c1').agentId, 'b1')
+  assert.equal((await s.req('GET', '/api/memory?agent=a1', bot)).status, 403)
+  const routine = (agentId: string) => s.req('POST', '/api/commands', { ...bot, body: JSON.stringify({ id: `r-${agentId}`, type: 'routine.create', payload: { routineId: `r-${agentId}`, name: 'x', agentId, prompt: 'x', schedule: '0 9 * * *' } }) })
+  assert.deepEqual([(await routine('a1')).status, (await routine('')).status, (await routine('b1')).status], [403, 403, 200])
+  assert.equal((await ask('POST', '/api/memory/remove', { id: '1' })).status, 403)
+  assert.equal(JSON.stringify(st).includes('segredo'), false, "another agent's instructions stay out")
+})
+
+test('behind a proxy, the try limit counts the address the proxy saw, not the one the client writes', async (t) => {
+  const s = await setup(t, { trustProxy: true })
+  const last = []
+  for (let i = 0; i < 11; i++) last.push((await s.req('POST', '/api/pair/redeem', { headers: { 'content-type': 'application/json', 'x-forwarded-for': `198.51.100.${i}, 203.0.113.10` }, body: '{"code":"NOPE"}' })).status)
+  assert.equal(last.at(-1), 429)
+  assert.notEqual(last[9], 429)
 })

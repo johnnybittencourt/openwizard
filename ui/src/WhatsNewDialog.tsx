@@ -119,7 +119,7 @@ export function WhatsNewDialog() {
       const candidate =
         pending && normVersion(pending.version) === cur
           ? pending
-          : embeddedReleaseNotes(cur, prefs.lang)
+          : embeddedReleaseNotes(cur, prefs.lang, seen === null)
       if (cancelled) return
       if (!candidate || normVersion(candidate.version) !== cur) {
         writeSeenVersion(cur)
@@ -169,7 +169,7 @@ export function WhatsNewDialog() {
   if (!entry) return null
 
   const vTag = `v${entry.version}`
-  const url = releaseUrl(BRAND.releases, entry.version)
+  const url = releaseUrl(BRAND.releases)
   const date =
     entry.releasedAt && !Number.isNaN(Date.parse(entry.releasedAt))
       ? new Date(entry.releasedAt).toLocaleDateString()

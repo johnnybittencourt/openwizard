@@ -112,6 +112,9 @@ export const workspaceRoutes: Route[] = [
         if (kind === 'browser' && target && !isAllowedBrowserUrl(target)) {
           return { status: 400, body: { error: 'bad_request' } }
         }
+        if (kind === 'browser' && c.caller?.kind === 'token' && c.caller.agent && c.engine.state().settings.prefs?.enableAgentBrowserAccess === false) {
+          return { status: 403, body: { error: 'agent_browser_off' } }
+        }
         if (kind === 'browser' && target) {
           const approval = await requestBrowserApproval(c, id, 'navigate', { url: target }, { site: normalizeBrowserSite(target) ?? undefined })
           if (!approval.ok) return { status: 403, body: { error: approval.error } }

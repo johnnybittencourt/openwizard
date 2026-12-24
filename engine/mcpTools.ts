@@ -62,7 +62,7 @@ const STEP = { type: 'object', properties: { kind: { enum: ['agent', 'approval',
 const ROUTINE = { type: 'string', description: 'The routine id or its exact name' }
 const CHAT = { type: 'string', description: 'The chat id or its exact title (list_chats shows them)' }
 
-function workerParent(channel: string | null | undefined): string | null {
+export function workerParent(channel: string | null | undefined): string | null {
   if (!channel) return null
   try {
     const raw: unknown = JSON.parse(channel)

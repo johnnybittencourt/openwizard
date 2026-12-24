@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { embeddedReleaseNotes, parseReleaseNotes, releaseUrl } from './releaseNotes.js'
+import { embeddedReleaseNotes, parseReleaseNotes } from './releaseNotes.js'
 
 test('embeddedReleaseNotes provides localized v1.1.0 notes and skips alpha builds', () => {
   const en = embeddedReleaseNotes('1.1.0', 'en')
@@ -22,9 +22,9 @@ test('embeddedReleaseNotes provides localized v1.1.0 notes and skips alpha build
   assert.equal(embeddedReleaseNotes('1.0.19', 'pt-BR'), null)
 })
 
-test('releaseUrl points to the GitHub tag for v1.1.0', () => {
-  assert.equal(
-    releaseUrl({ owner: 'johnnybittencourt', repo: 'openwizard' }, '1.1.0'),
-    'https://github.com/johnnybittencourt/openwizard/releases/tag/v1.1.0',
-  )
+test('embedded notes of a fix: its fixes, or the big news for someone coming from 1.0', () => {
+  assert.match(embeddedReleaseNotes('1.1.1', 'en')!.notes, /^### Fixed/)
+  const first = embeddedReleaseNotes('1.1.1', 'en', true)!
+  assert.equal(first.version, '1.1.1')
+  assert.equal(first.notes, embeddedReleaseNotes('1.1.0', 'en')!.notes)
 })

@@ -14,7 +14,7 @@ import { Switch } from './Settings.js'
 import { usePrefs } from './prefs.js'
 import { calendar, grid, type CalItem } from '../../shared/calendar.js'
 import { errorKey, useTime } from './status.js'
-import { PROVIDER_NAMES, useEngineState } from './store.js'
+import { PROVIDER_NAMES, runRoutine, useEngineState } from './store.js'
 import './routines.css'
 
 export type Kind = 'hourly' | 'daily' | 'weekdays' | 'weekly' | 'custom'
@@ -345,7 +345,7 @@ function RoutineCard({ r, s, onEdit }: { r: RoutineView; s: StateView | null; on
             data-testid="routine-run"
             aria-label={t('rt.runNow')}
             title={t('rt.runNow')}
-            onClick={() => void act('routine.run', { runId: crypto.randomUUID() })}
+            onClick={() => void runRoutine(r.id)}
           >
             <PlayIcon size={12} />
             <span>{t('rt.runNow')}</span>

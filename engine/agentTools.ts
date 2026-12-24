@@ -18,6 +18,7 @@ import {
   requiresNotesAppendApproval,
   requiresTerminalApproval,
   sliceLinesCapped,
+  stripAnsi,
   tailLinesCapped,
   TERMINAL_SEND_MAX_CMD_CHARS,
 } from '../shared/agentTools.js'
@@ -88,9 +89,9 @@ export async function requestMcpApproval(
       conversation_id: conversationId,
       kind: 'approval',
       provider_request_id: `mcp:${id}`,
-      summary: opts.summary,
+      summary: redact(opts.summary),
       options: '[]',
-      detail: JSON.stringify({ tool: opts.tool, input: opts.input }),
+      detail: JSON.stringify(redact({ tool: opts.tool, input: opts.input })),
       level: opts.level,
       state: 'pending',
       expires_at: expiresAt,
@@ -143,12 +144,15 @@ export async function requestMcpApproval(
         // db may already be closed
       }
       finish({ ok: false, error: 'expired' })
-    }, Math.max(100, ttlMs))
+    }, Math.max(100, expiresAt - now))
     timer.unref?.()
     check()
   })
 }
 
+/** Who runs the tool: the token says it; the body only for a caller that carries none. */
+const callerOf = (c: RouteCtx, body: unknown, own: string): string => (c.caller?.kind === 'token' && c.caller.agent?.agentId)
+  || (isObj(body) && typeof body.callerAgent === 'string' ? body.callerAgent : own)
 const optStr = (v: unknown, max: number): string | undefined => {
   if (typeof v !== 'string') return undefined
   const s = v.trim().slice(0, max)
@@ -391,14 +395,14 @@ export const agentToolRoutes: Route[] = [
       }
 
       if (live) {
-        const tailed = tailLinesCapped(redact(live.text), b.lines)
+        const tailed = tailLinesCapped(redact(stripAnsi(live.text)), b.lines)
         return {
           status: 200,
           body: {
             available: true,
             source: live.source,
             ...(live.action ? { action: live.action } : {}),
-            command: live.command,
+            command: redact(live.command),
             running: live.running,
             code: live.code,
             ...tailed,
@@ -407,7 +411,7 @@ export const agentToolRoutes: Route[] = [
       }
 
       if (activeTerm && activeTerm.lines.length > 0) {
-        const tailed = tailLinesCapped(redact(activeTerm.lines.join('\n')), b.lines)
+        const tailed = tailLinesCapped(redact(stripAnsi(activeTerm.lines.join('\n'))), b.lines)
         return {
           status: 200,
           body: {
@@ -436,6 +440,7 @@ export const agentToolRoutes: Route[] = [
       const conversation = getConv(c.db, id)
       if (!conversation) return { status: 404, body: { error: 'not_found' } }
       if (!c.actions) return { status: 503, body: { error: 'unavailable' } }
+      if (isReadOnlyAgent(c, callerOf(c, body, conversation.agent_id))) return { status: 403, body: { error: 'read_only' } }
       if (!isObj(body) || typeof body.command !== 'string') return { status: 400, body: { error: 'bad_request' } }
 
       const command = body.command.trim()
@@ -451,7 +456,7 @@ export const agentToolRoutes: Route[] = [
         return { status: 400, body: { error: 'cwd_unavailable' } }
       }
 
-      const level = conversationLevel(c, id, conversation.agent_id)
+      const level = conversationLevel(c, id, callerOf(c, body, conversation.agent_id))
       if (requiresTerminalApproval(level)) {
         const approval = await requestMcpApproval(c, id, {
           tool: 'terminal_send',
@@ -522,7 +527,7 @@ export const agentToolRoutes: Route[] = [
         return { status: 413, body: { error: 'too_large' } }
       }
 
-      const level = conversationLevel(c, id, conversation.agent_id)
+      const level = conversationLevel(c, id, callerOf(c, body, conversation.agent_id))
       if (requiresNotesAppendApproval(level)) {
         const approval = await requestMcpApproval(c, id, {
           tool: 'notes_append',
@@ -688,7 +693,7 @@ export const agentToolRoutes: Route[] = [
       const me = getConv(c.db, id)
       if (!me || me.archived_at || me.deleted_at) return { status: 404, body: { error: 'not_found' } }
       if (isReadOnlyAgent(c, me.agent_id)) return { status: 403, body: { error: 'read_only' } }
-      if (isObj(body) && typeof body.callerAgent === 'string' && body.callerAgent !== me.agent_id) {
+      if (callerOf(c, body, me.agent_id) !== me.agent_id) {
         return { status: 403, body: { error: BOT_CALL_REFUSAL } }
       }
       if (!isObj(body) || typeof body.agent !== 'string' || typeof body.message !== 'string') {
@@ -742,7 +747,7 @@ export const agentToolRoutes: Route[] = [
       const me = getConv(c.db, id)
       if (!me || me.archived_at || me.deleted_at) return { status: 404, body: { error: 'not_found' } }
       if (isReadOnlyAgent(c, me.agent_id)) return { status: 403, body: { error: 'read_only' } }
-      if (isObj(body) && typeof body.callerAgent === 'string' && body.callerAgent !== me.agent_id) {
+      if (callerOf(c, body, me.agent_id) !== me.agent_id) {
         return { status: 403, body: { error: BOT_CALL_REFUSAL } }
       }
       if (!isObj(body) || typeof body.agent !== 'string' || typeof body.task !== 'string') {

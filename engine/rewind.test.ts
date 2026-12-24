@@ -150,6 +150,15 @@ const twoTurns = async (o: Parameters<typeof tempRepo>[0], first: Buffer, file =
   assert.deepEqual(fs.readFileSync(path.join(dir, file)), first)
 }
 
+test('a `git init` in the middle of a chat keeps its earlier turns restorable', async () => {
+  const { dir, h, conv } = await setup({ init: false })
+  const first = await h.turn(conv, () => (write(dir, 'a.txt', 'one\n'), void git(dir, 'init', '-q')))
+  await h.turn(conv, () => write(dir, 'a.txt', 'two\n'))
+  assert.deepEqual(h.q('SELECT DISTINCT shadow, state FROM checkpoints').map((r) => ({ ...r })), [{ shadow: 1, state: 'ok' }], 'one store per chat')
+  const r = await h.rewind(conv, first.messageId)
+  assert.equal(h.rewindOf(r.batchId).state, 'done', h.rewindOf(r.batchId).error ?? '')
+  assert.equal(fs.existsSync(path.join(dir, 'a.txt')), false)
+})
 test('exact bytes: a CRLF file', () => twoTurns({ files: { 'README.md': 'ok\n' }, commit: true }, Buffer.from('x\r\ny\r\n')))
 test('exact bytes: an LF file under autocrlf=true (the raw record, never CRLF)', () =>
   twoTurns({ files: { 'README.md': 'ok\n' }, commit: true, config: { 'core.autocrlf': 'true' } }, Buffer.from('x\ny\n')))

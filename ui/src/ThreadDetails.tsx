@@ -16,7 +16,7 @@ import { openPullTab } from './panelStore.js'
 import { Switch } from './Settings.js'
 import { setExtra, useExtra, useSetting } from './settingsStore.js'
 import { left, PROVIDER_NAMES, useTime, windowLabel } from './status.js'
-import { bumpGit, toast, useEngineState, useConvMeta, useStore } from './store.js'
+import { bumpGit, runRoutine, toast, useEngineState, useConvMeta, useStore } from './store.js'
 import './details.css'
 
 const kTokens = (n: number) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
@@ -316,7 +316,7 @@ function RoutineRow({ r }: { r: RoutineView }) {
     <div className="td-row td-routine" data-testid="td-routine">
       <RoutinesIcon size={14} />
       <span className="td-text"><span>{r.name}</span><span className="git-muted">{next}</span></span>
-      <button type="button" className="btn" onClick={() => void command('routine.run', { routineId: r.id, runId: crypto.randomUUID() })}>{t('rt.runNow')}</button>
+      <button type="button" className="btn" onClick={() => void runRoutine(r.id)}>{t('rt.runNow')}</button>
       <Switch testid="td-routine-enabled" label={t('rt.enabled')} on={r.enabled} onChange={(v) => void command('routine.update', { routineId: r.id, enabled: v })} />
       <a className="icon-btn" href="#/rotinas" aria-label={t('td.openAutomations')} title={t('td.openAutomations')}><ChevronRightIcon size={14} /></a>
     </div>

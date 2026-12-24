@@ -11,6 +11,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const { spawn } = require('node:child_process')
 
+process.env.OW_ONLY_FAKE_CLIS = '1' // never run, install or sign in to a real AI on the machine that runs the tour
 const root = path.join(__dirname, '..', '..')
 const OUT = path.resolve(process.env.OPENWIZARD_UI_OUT || path.join(os.tmpdir(), 'openwizard-ui-e0'))
 
@@ -106,9 +107,9 @@ app.whenReady().then(async () => {
   }
   // A hung step must still end the run (and the engine), in CI too.
   const watchdog = setTimeout(() => {
-    console.error(`[ui] FALHA: passou de 3 min no passo ${current}`)
+    console.error(`[ui] FALHA: passou de 15 min no passo ${current}`)
     void finish(1)
-  }, 180_000)
+  }, 900_000)
   let BASE
   let TOKEN // the running engine's API token, handed to the page like the desktop shell does (ADR-039)
   const tokens = []
@@ -220,6 +221,7 @@ app.whenReady().then(async () => {
 
   const js = (code) => wc.executeJavaScript(code)
   const until = async (code, what, ms = 10_000) => {
+    if (process.env.CI) ms *= 3 // shared runners are slow; a passing check still returns at once
     for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await js(code).catch(() => false)) return
     throw new Error(`tempo esgotado (${ms} ms): ${what}`)
   }
