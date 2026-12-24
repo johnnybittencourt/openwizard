@@ -5,21 +5,16 @@
 <p align="center">Um app gratuito e de código aberto para o computador, onde as IAs que você já usa trabalham nos seus projetos, lado a lado e em equipe.</p>
 
 <p align="center">
-  <a href="https://downloads.openwizard.site/OpenWizard-1.1.0-x64.exe"><img src="docs/images/download-windows.pt-BR.svg" alt="Baixar para Windows" height="44"></a>
+  <a href="https://downloads.openwizard.site/OpenWizard-1.1.0-x64.exe?from=github"><img src="docs/images/download-windows.pt-BR.svg" alt="Baixar para Windows" height="44"></a>
   &nbsp;
-  <a href="https://downloads.openwizard.site/OpenWizard-1.1.0-arm64.dmg"><img src="docs/images/download-macos.pt-BR.svg" alt="Baixar para macOS (beta, Apple Silicon)" height="44"></a>
+  <a href="https://downloads.openwizard.site/OpenWizard-1.1.0-arm64.dmg?from=github"><img src="docs/images/download-macos.pt-BR.svg" alt="Baixar para macOS (beta, Apple Silicon)" height="44"></a>
 </p>
 
 <p align="center"><b><a href="https://openwizard.site">openwizard.site</a></b></p>
 
 <p align="center"><a href="README.md">English</a> · <b>Português (Brasil)</b> &nbsp;|&nbsp; <a href="#comece-em-três-passos">Começar</a> · <a href="#privacidade">Privacidade</a> · <a href="CONTRIBUTING.md">Contribuir</a></p>
 
-<!-- Para o vídeo tocar dentro da página, veja "The film on the front page" em docs/RELEASING.md. Esta imagem fica como reserva. -->
-<p align="center">
-  <a href="https://github.com/johnnybittencourt/openwizard/releases/download/v1.1.0/openwizard-short.mp4"><img src="docs/images/film-poster.jpg" alt="Assista ao vídeo do OpenWizard (23 segundos): o app com quatro chats de IA em um projeto e um botão de play" width="100%"></a>
-</p>
-
-<p align="center"><sub>Vídeo de 23 s, com som. O clique baixa o arquivo (9 MB).</sub></p>
+https://github.com/user-attachments/assets/843b5da1-7dae-48c0-89e0-6ce4aa9798f6
 
 ## Por que ele existe
 
@@ -91,7 +86,7 @@ Você precisa de uma conta em pelo menos uma delas. Também dá para conectar um
 
 ## Comece em três passos
 
-1. **Instale.** Baixe o app para [Windows](https://downloads.openwizard.site/OpenWizard-1.1.0-x64.exe) ou macOS ([Apple Silicon](https://downloads.openwizard.site/OpenWizard-1.1.0-arm64.dmg) ou [Intel](https://downloads.openwizard.site/OpenWizard-1.1.0-x64.dmg)) e abra.
+1. **Instale.** Baixe o app para [Windows](https://downloads.openwizard.site/OpenWizard-1.1.0-x64.exe?from=github) ou macOS ([Apple Silicon](https://downloads.openwizard.site/OpenWizard-1.1.0-arm64.dmg?from=github) ou [Intel](https://downloads.openwizard.site/OpenWizard-1.1.0-x64.dmg?from=github)) e abra.
 2. **Conecte uma IA.** Se você já usa uma delas neste computador, o app encontra. Se não, a primeira tela pode instalar o Claude ou o ChatGPT e entrar na sua conta.
 3. **Abra a pasta de um projeto e peça algo.** Você escolhe o que cada IA pode fazer sem perguntar antes.
 
