@@ -29,7 +29,8 @@ test('a command that only reads still asks when a link leads out of the folder',
   link('app/linked', 'app/hop/on')
   const bash = (p: string) => p.replace(/^([A-Z]):/i, (_, d: string) => `/${d.toLowerCase()}`).replace(/\\/g, '/')
   for (const c of ['cat a.txt src/*.txt', 'cd src && cat b.txt | head -5', 'cd src; cat b.txt', 'cat missing.txt', 'ls -la', 'cat near/b.txt', 'ls */*.txt', 'cat src\\b.txt',
-    'grep -n "linked/*/s" src/b.txt', 'grep -R x src', 'Get-ChildItem src | Get-Content', 'grep -rn x .', "grep -n 'foo std.string' src/b.txt", 'cd d1\\d2; Get-Content e.txt', "rg 'foo bar' src", 'grep "a|b" src/b.txt', 'Get-ChildItem src -Recurse -File | Select-String "linked"', `cat "${path.join(cwd, 'a.txt')}"`, `cat "${bash(path.join(cwd, 'a.txt'))}"`]) assert.equal(ok(c), true, c)
+    'grep -n "linked/*/s" src/b.txt', 'grep -R x src', 'Get-ChildItem src | Get-Content', 'grep -rn x .', "grep -n 'foo std.string' src/b.txt", "rg 'foo bar' src", 'grep "a|b" src/b.txt', 'Get-ChildItem src -Recurse -File | Select-String "linked"', `cat "${path.join(cwd, 'a.txt')}"`, `cat "${bash(path.join(cwd, 'a.txt'))}"`]) assert.equal(ok(c), true, c)
+  assert.equal(ok('cd d1\\d2; Get-Content e.txt'), process.platform === 'win32', 'a folder only where a backslash separates names')
   for (const c of ['cat linked/away/secret.txt', 'cat linked\\away\\secret.txt', 'cat lin\\ked/away/secret.txt', 'cd linked && cat away/secret.txt', 'cat linked/*/secret.txt', 'cat */away/secret.txt',
     'cat linked/[a]way/secret.txt', 'cd linked/away && cat secret.txt', 'cd nope ; cat linked/away/secret.txt', 'cd src | cat linked/away/secret.txt', 'cat a.txt || cd src ; cat linked/away/secret.txt',
     'cat d1/d2/up/../secret.txt', 'Get-Content a.txt,linked/away/secret.txt', 'grep "x" "linked/away/secret.txt"', 'grep -e x "linked/away/secret.txt"', 'cat "linked/*/secret.txt"', 'grep -R x linked',
