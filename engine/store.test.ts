@@ -1964,6 +1964,69 @@ test('a delegated answer the leader is waiting for comes back once; left running
   assert.equal(back(), 5)
 })
 
+test('Stop on a chat stops the tasks it handed out, theirs too, and none of them wakes it; a stopped task alone still reports', (t) => {
+  const s = setup(t)
+  s.base()
+  const send = (id: string, messageId: string, text = '[Do chat "x"]\nfaça') => s.ok('message.send', { conversationId: id, messageId, text })
+  const child = (id: string, of: string) => {
+    s.ok('conversation.create', { conversationId: id, agentId: 'a1', channel: JSON.stringify({ worker_of: of, task: id }) })
+    send(id, `m-${id}`)
+    return s.start(id).turnId
+  }
+  const turn = (id: string) => s.row<Turn>('SELECT * FROM turns WHERE id = ?', id)
+  const back = (id: string) => s.rows(`SELECT 1 FROM messages WHERE conversation_id = ? AND id LIKE 'worker:%'`, id).length
+  const queue = (id: string) => s.rows<Delivery>(`SELECT * FROM deliveries WHERE conversation_id = ? AND state = 'queued'`, id).map((d) => [d.message_id, d.hold_reason])
+  send('c1', 'm1', 'divida')
+  const leader = s.start('c1').turnId
+  const plain = child('plain', 'c1'), middle = child('middle', 'c1'), low = child('low', 'middle')
+  // Between two of its turns, with its own task still at work.
+  const idle = child('idle', 'c1'), under = child('under', 'idle')
+  s.f.ended(idle, { outcome: 'completed' })
+  assert.equal(back('c1'), 1)
+  send('plain', 'next')
+  send('plain', 'typed', 'e isto aqui')
+  s.ok('turn.stop', { turnId: leader })
+  assert.deepEqual([leader, plain, middle, low, under].map((id) => turn(id).state), Array(5).fill('stopping'))
+  assert.deepEqual(queue('plain'), [['typed', 'stopped']], 'what the person wrote there waits for them')
+  s.f.ended(plain, { outcome: 'interrupted' })
+  s.f.text(low, 'pronto')
+  s.f.ended(low, { outcome: 'completed' }) // ended by itself before the stop reached it
+  s.f.lost(middle, { stderrTail: '', reason: 'killed' })
+  s.f.ended(under, { outcome: 'interrupted' })
+  s.f.ended(leader, { outcome: 'interrupted' })
+  assert.deepEqual(['c1', 'middle', 'idle'].map(back), [1, 0, 0])
+  assert.equal(schedulePump(s.db, s.clock), 0, 'nothing starts again')
+
+  send('c1', 'm2', 'de novo')
+  const again = s.start('c1').turnId
+  const alone = child('alone', 'c1')
+  s.ok('turn.stop', { turnId: alone })
+  s.f.ended(alone, { outcome: 'interrupted' })
+  assert.deepEqual([back('c1'), turn(again).state], [2, 'running'])
+})
+
+test('messages held by Stop wait for the person: a task\'s result and another AI\'s message run without them', (t) => {
+  const s = setup(t)
+  s.base()
+  s.ok('message.send', { conversationId: 'c1', messageId: 'm1', text: 'oi' })
+  const first = s.start('c1').turnId
+  s.ok('message.send', { conversationId: 'c1', messageId: 'held', text: 'depois' })
+  s.ok('turn.stop', { turnId: first })
+  s.f.ended(first, { outcome: 'interrupted' })
+  const hold = () => s.obj(`SELECT state, hold_reason FROM deliveries WHERE message_id = 'held'`)
+  s.ok('conversation.create', { conversationId: 'sub', agentId: 'a1', channel: '{"worker_of":"c1","task":"sub"}' })
+  s.ok('message.send', { conversationId: 'sub', messageId: 'm-sub', text: 'faça' })
+  const sub = s.start('sub').turnId
+  s.f.text(sub, 'feito')
+  s.f.ended(sub, { outcome: 'completed' })
+  assert.deepEqual(hold(), { state: 'queued', hold_reason: 'stopped' })
+  const agent: AuthContext = { kind: 'token', agent: { conversationId: 'sub', agentId: 'a1' } } as AuthContext
+  accepted(command(s.ctx, { id: 'from-ai', type: 'message.send', payload: { conversationId: 'c1', messageId: 'ai', text: 'recado' } }, agent))
+  assert.deepEqual(hold(), { state: 'queued', hold_reason: 'stopped' })
+  s.ok('message.send', { conversationId: 'c1', messageId: 'm2', text: 'segue' })
+  assert.deepEqual(hold(), { state: 'queued', hold_reason: null })
+})
+
 test('a plain AI in a team: the person\'s own chats with it stay as they were, and a member\'s side chat or copy stays the member\'s', (t) => {
   const s = setup(t)
   s.ok('agent.create', { agentId: 'claude', name: 'Claude', provider: 'claude', model: 'haiku' })
@@ -2160,7 +2223,19 @@ test('two AIs in one folder: the second knows who is there and what they changed
   assert.deepEqual([...told('ca'), ...told('cb'), ...told('cc')], [])
   s.clock.advance(5)
   s.f.ended(a.turnId, { outcome: 'completed' }) // it finished while the other was at work: what that one read is old all the same
-  edit(b.turnId, path.join(dir, 'sub', 'a.ts'))
+  // A guest's AI works on their computer: whatever it says it changed is no clash here, and it is told nothing of our copies.
+  s.ok('agent.create', { agentId: 'gia', name: 'Gia', provider: 'claude' })
+  s.db.exec(`UPDATE agents SET peer_person_id = 'maria' WHERE id = 'gia'`)
+  s.ok('conversation.create', { conversationId: 'cg', agentId: 'gia', title: 'Da Maria', cwd: dir, projectId: 'p1', channel: JSON.stringify({ worker_of: 'lead', task: 'x', copy: { sub: 'web' } }) })
+  s.db.prepare(`UPDATE conversations SET worktree = '{"branch":"ow/guest"}' WHERE id = 'cg'`).run()
+  s.ok('message.send', { conversationId: 'cg', messageId: 'm-cg', text: 'faça' })
+  const g = s.start('cg')
+  assert.doesNotMatch(g.input.text, /ow\/guest/)
+  edit(g.turnId, path.join(dir, 'sub', 'a.ts'))
+  assert.deepEqual(told('cg'), [])
+  // The same file under two spellings in one patch is one file.
+  s.f.tool(b.turnId, { t: 'tool', phase: 'start', id: 'patch', name: 'apply_patch', kind: 'file_change' })
+  s.f.tool(b.turnId, { t: 'tool', phase: 'end', id: 'patch', name: 'apply_patch', kind: 'file_change', ok: true, input: { patchText: '*** Update File: a.ts\n*** Move to: ./a.ts' } })
   edit(b.turnId, path.join(dir, 'sub', 'a.ts'))
   assert.equal(told('cb').length, 1)
   assert.match(told('cb')[0]!, /Topo/)
@@ -2190,6 +2265,35 @@ test('two AIs in one folder: the second knows who is there and what they changed
   edit(boss, path.join(dir, 'y.ts'))
   assert.deepEqual([...told('ce'), ...told('lead')], [])
   assert.equal(s.row(`SELECT 1 FROM messages WHERE id = ?`, `worker:${e.turnId}`), undefined, 'its answer already came back in the call')
+  // The same through a task that gave it on to a third: it was waited for all the way up.
+  const mid = chat('cm', 'Meio', dir, JSON.stringify({ worker_of: 'lead', task: 'Meio', waited: boss, asked: 'm-cm' }))
+  const low = chat('cn', 'Fim', dir, JSON.stringify({ worker_of: 'cm', task: 'Fim', waited: mid.turnId, asked: 'm-cn' }))
+  edit(low.turnId, path.join(dir, 'q.ts'))
+  s.f.text(low.turnId, 'feito')
+  s.f.ended(low.turnId, { outcome: 'completed' })
+  s.clock.advance(5)
+  s.f.text(mid.turnId, 'feito')
+  s.f.ended(mid.turnId, { outcome: 'completed' })
+  s.clock.advance(5)
+  edit(boss, path.join(dir, 'q.ts'))
+  assert.deepEqual(told('lead'), [])
+  // It gave up on the one in the middle, still at work: what the third changed is news to it.
+  const mid2 = chat('cm2', 'Meio', dir, JSON.stringify({ worker_of: 'lead', task: 'Meio', waited: boss, asked: 'm-cm2' }))
+  const low2 = chat('cn2', 'Fim', dir, JSON.stringify({ worker_of: 'cm2', task: 'Fim', waited: mid2.turnId, asked: 'm-cn2' }))
+  edit(low2.turnId, path.join(dir, 'k.ts'))
+  s.f.text(low2.turnId, 'feito')
+  s.f.ended(low2.turnId, { outcome: 'completed' })
+  s.clock.advance(6 * 60_000)
+  edit(boss, path.join(dir, 'k.ts'))
+  assert.equal(told('lead').length, 1)
+  s.db.exec(`DELETE FROM messages WHERE conversation_id = 'lead' AND kind = 'notice'`)
+  // Stopped while it waited: nobody is left to hand the answer over, so it comes as a message.
+  const x = chat('cs', 'Parada', dir, JSON.stringify({ worker_of: 'lead', task: 'Parada', waited: boss, asked: 'm-cs' }))
+  s.db.exec(`UPDATE turns SET state = 'stopping' WHERE id = '${boss}'`)
+  s.f.text(x.turnId, 'feito')
+  s.f.ended(x.turnId, { outcome: 'completed' })
+  s.db.exec(`UPDATE turns SET state = 'running' WHERE id = '${boss}'`)
+  assert.ok(s.row(`SELECT 1 FROM messages WHERE id = ?`, `worker:${x.turnId}`))
   // A coordinator that does not wait, or no longer waits, works at the same time as its task.
   const free = chat('cw', 'Solta', dir, JSON.stringify({ worker_of: 'lead', task: 'Solta' }))
   edit(free.turnId, path.join(dir, 'w.ts'))

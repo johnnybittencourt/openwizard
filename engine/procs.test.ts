@@ -120,6 +120,18 @@ test('lines strips CR and flushes the last line; stderrTail keeps the last bytes
   s.end('a\r\nb\nc')
   await done
   assert.deepEqual(got, ['a', 'b', 'c'])
+  // U+2028 / U+2029 inside a JSON line must not split the message, and split multi-byte UTF-8 chunks reassemble cleanly.
+  const u = new PassThrough()
+  const ugot: string[] = []
+  const udone = lines(u, (l) => ugot.push(l))
+  const payload = JSON.stringify({ text: 'a\u2028b\u2029c', emoji: '🧙' })
+  const raw = Buffer.from(`${payload}\n`, 'utf8')
+  const mid = raw.indexOf(0xf0) + 2 // split inside the 4-byte UTF-8 sequence
+  u.write(raw.subarray(0, mid))
+  u.end(raw.subarray(mid))
+  await udone
+  assert.equal(ugot.length, 1)
+  assert.deepEqual(JSON.parse(ugot[0]!), { text: 'a\u2028b\u2029c', emoji: '🧙' })
   const e = new PassThrough()
   const tail = stderrTail(e)
   e.write('x'.repeat(5000))

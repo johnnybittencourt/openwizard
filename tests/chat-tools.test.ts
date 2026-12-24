@@ -14,6 +14,11 @@ test('toolTitle names MCP tools by server and tool, humanised', () => {
 test('a patch in one text names every file it touches', () => {
   const patchText = '*** Begin Patch\n*** Update File: src/a.ts\n*** Move to: src/b.ts\n@@\n-x\n+*** Add File: no.ts\n*** Add File: c.ts\n+y\n*** End Patch'
   assert.equal(toolTarget('apply_patch', { patchText }, '/repo'), 'src/a.ts, src/b.ts, c.ts')
+  // From a guest's own computer it can be anything: one line of the timeline all the same.
+  const many = (n: number) => Array.from({ length: n }, (_, i) => `*** Update File: ${'d/'.repeat(300)}${i % 1000}.ts`).join('\n')
+  assert.equal(toolTarget('apply_patch', { patchText: `${patchText}\n${patchText}` }, '/repo'), 'src/a.ts, src/b.ts, c.ts')
+  assert.ok(toolTarget('apply_patch', { patchText: many(50_000) }, '/repo')!.length < 20_000)
+  assert.ok(toolTarget('Edit', { file_path: 'x'.repeat(1e6) }, '/repo')!.length < 1000)
   assert.deepEqual(toolInput({ patchText }).files, [], 'what may run without asking never rests on this reading')
 })
 

@@ -2046,16 +2046,16 @@ app.whenReady().then(async () => {
       const c = await newConv('Ferramentas agrupadas')
       await openConv(c)
       // claude-read-tool with its Read renamed to a connector tool and done 6 times: one summary row, not 6 "Usou" cards.
-      const rec = derive('claude-mcp-many', 'claude-read-tool', (lines) => {
+      const many = (name, tool, times) => derive(name, 'claude-read-tool', (lines) => {
         const outs = lines.filter((l) => l.dir === 'out')
         const from = outs.findIndex((l) => /"message_start"/.test(l.line))
         const to = outs.findIndex((l) => /"tool_result"/.test(l.line))
-        const copy = (k) => outs.slice(from, to + 1).map((l) => ({ ...l, line: l.line.replace(/"name":"Read"/g, '"name":"mcp__claude_ai_Linear__list_issues"')
+        const copy = (k) => outs.slice(from, to + 1).map((l) => ({ ...l, line: l.line.replace(/"name":"Read"/g, `"name":"${tool}"`)
           .replace(/toolu_\w+/g, (x) => `${x}${k}`).replace(/msg_\w+/g, (x) => `${x}${k}`)
           .replace(/"uuid":"([^"]+)"/g, (_x, u) => `"uuid":"${u.slice(0, -2)}${String(k).padStart(2, '0')}"`) }))
-        return [lines[0], lines.find((l) => l.dir === 'in'), ...outs.slice(0, from), ...Array.from({ length: 6 }, (_x, k) => copy(k)).flat(), ...outs.slice(to + 1), lines.at(-1)]
+        return [lines[0], lines.find((l) => l.dir === 'in'), ...outs.slice(0, from), ...Array.from({ length: times }, (_x, k) => copy(k)).flat(), ...outs.slice(to + 1), lines.at(-1)]
       })
-      scenario(rec)
+      scenario(many('claude-mcp-many', 'mcp__claude_ai_Linear__list_issues', 6))
       await sendText('Liste as issues.')
       await turnDone(c)
       await settle()
@@ -2066,6 +2066,25 @@ app.whenReady().then(async () => {
       await click('tool-row', 0)
       await until(`${all('tool-row')}.length === 7 && ${all('tool-row')}.slice(1).every((e) => e.innerText.includes('Linear · list issues'))`, 'seis linhas com o nome da ferramenta')
       await shot('ferramentas-agrupadas-aberto')
+      // A big task: sixty commands are one row too, and none of them is drawn until someone opens it.
+      const big = await newConv('Tarefa grande')
+      await openConv(big)
+      scenario(many('claude-bash-many', 'Bash', 60))
+      await sendText('Faça tudo.')
+      await turnDone(big)
+      await settle()
+      if (await has('fold')) await click('fold')
+      await until(`${all('tool-row')}.length === 1 && /60/.test(${tid('tool-row')}.innerText)`, 'uma linha para 60 comandos', 15_000)
+      const drawn = () => js('document.querySelectorAll(".tl-tool, .tl-tool *").length')
+      const closed = await drawn()
+      await shot('tarefa-grande')
+      await click('tool-row', 0)
+      await until(`${all('tool-row')}.length === 61`, 'os 60 comandos ao abrir')
+      const opened = await drawn()
+      console.log(`[ui] tarefa grande: ${closed} elementos fechada, ${opened} aberta`)
+      ok(closed * 20 < opened, `fechada desenha ${closed} de ${opened}`)
+      ok(await js('(() => { const k = document.querySelector(".tl-kids"); return k.clientHeight <= 420 && k.scrollHeight > k.clientHeight })()'), 'o grupo aberto não rola na própria caixa')
+      await shot('tarefa-grande-aberta')
     })
 
     await step('laco-parar-guiar', async () => {

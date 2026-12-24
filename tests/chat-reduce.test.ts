@@ -156,6 +156,32 @@ test('sidebar preview follows the streamed reply, without Markdown marks', () =>
   assert.equal(far.state!.conversations.find((c) => c.id === 'c2')!.preview, 'discount and quantity checks')
 })
 
+test('unloaded preview keeps leading and trailing spaces across created, deltas, markdown marks and unload', () => {
+  const previewOfC2 = (s: AppState) => s.state!.conversations.find((c) => c.id === 'c2')!.preview
+  // First chunk ends in space (Coalescer splits right after whitespace): must not glue with the next chunk.
+  let s = run({ t: 'state', state: state() })
+  s = reduce(s, ev(11, 'message.created', { message: msg(1, { id: 'a1', text: 'Atualizei o ', status: 'streaming' }) }, 'conv:c2'))
+  assert.equal(previewOfC2(s), 'Atualizei o')
+  s = reduce(s, ev(12, 'message.delta', { id: 'a1', append: 'preço do ', rev: 2 }, 'conv:c2'))
+  s = reduce(s, ev(13, 'message.delta', { id: 'a1', append: 'cafe', rev: 3 }, 'conv:c2'))
+  assert.equal(previewOfC2(s), 'Atualizei o preço do cafe')
+  s = reduce(s, ev(14, 'message.done', { id: 'a1', status: 'done', rev: 3 }, 'conv:c2'))
+  assert.equal(s.convs.c2?.livePreview, null)
+
+  // Leading space on deltas and space followed by a Markdown mark split across chunks.
+  s = reduce(s, ev(15, 'message.created', { message: msg(2, { id: 'a2', text: 'Atualizei', status: 'streaming' }) }, 'conv:c2'))
+  s = reduce(s, ev(16, 'message.delta', { id: 'a2', append: ' o **', rev: 2 }, 'conv:c2'))
+  s = reduce(s, ev(17, 'message.delta', { id: 'a2', append: 'preço**', rev: 3 }, 'conv:c2'))
+  s = reduce(s, ev(18, 'message.delta', { id: 'a2', append: ' do `cafe`', rev: 4 }, 'conv:c2'))
+  assert.equal(previewOfC2(s), 'Atualizei o preço do cafe')
+
+  // Unloading mid-stream keeps the raw text so the next delta does not drop its trailing space.
+  let open = loaded(ev(11, 'message.created', { message: msg(3, { id: 'a3', text: 'Atualizei o ', status: 'streaming' }) }))
+  open = reduce(open, { t: 'unload', convId: 'c1' })
+  open = reduce(open, ev(12, 'message.delta', { id: 'a3', append: 'preço do cafe', rev: 2 }))
+  assert.equal(open.state!.conversations[0]!.preview, 'Atualizei o preço do cafe')
+})
+
 test('provider.changed is applied from its payload, with no refetch, and an older /api/state does not undo it', () => {
   const p = (o: object) => ({ id: 'codex', status: 'ok', rests: [], ...o }) as unknown as StateView['providers'][number]
   const e = (seq: number, provider: unknown) => ev(seq, 'provider.changed', { provider }, 'engine') as Extract<Action, { t: 'event' }>

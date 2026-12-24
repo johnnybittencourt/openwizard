@@ -43,7 +43,7 @@ import { isHiddenPath, MAX_NOTEPAD, readNotepad, resolveProjectRoot, writeNotepa
 import { ACTIVE_TURN, DEFAULT_SETTINGS, MS, KV, type Agent, type Attention, type Conversation, type Level, type Message, type Settings, type Turn } from './model.js'
 import { redact } from './redact.js'
 import { ACTIVE, attentionView, callerTurn, conv, emit, getAgent, getConv, getPersonalTeam, getProject, insert, isObj, kvGet, many, one, within } from './rows.js'
-import { answeredAhead } from './store.js'
+import { answeredAhead, guestOfAgent } from './store.js'
 import { say } from './say.js'
 import { gitOut } from './git.js'
 import { create as createWorktree, discard } from './worktree.js'
@@ -825,17 +825,19 @@ export const agentToolRoutes: Route[] = [
       const conversationId = randomUUID()
       const messageId = randomUUID()
       // The turn that gets the answer as its tool result: the sub-chat's end must not deliver it a second time.
-      const waiting = body.wait === true
-        ? one<{ id: string }>(c.db, `SELECT id FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE} ORDER BY created_at DESC LIMIT 1`, me.id) : undefined
-      const lang = c.engine.state().settings.lang
       const asked = callerTurn(c.db, c.caller, me.id)
+      const waiting = body.wait === true && asked && asked.state !== 'stopping' && ACTIVE_TURN.has(asked.state) ? asked : undefined
+      const lang = c.engine.state().settings.lang
+      // A copy writes to the owner's disk and runs their Git filters, with no question asked: never for a guest.
+      if (body.ownCopy === true && (targetAgent.peer_person_id || guestOfAgent(c.db, me.id, me.agent_id) !== null))
+        return { status: 409, body: { error: 'no_copy', message: format(lang, 'worker.copyGuest') } }
       const copy = body.ownCopy === true ? await ownCopy(c, me, conversationId, title) : undefined
       if (typeof copy === 'string') return { status: 409, body: { error: 'no_copy', message: copy === 'not_repo' || copy === 'no_commits' ? format(lang, 'worker.noCopy') : format(lang, 'worker.copyFailed', { reason: copy }) } }
       const drop = () => copy && discard(c, getProject(c.db, me.project_id!)!.folder, copy.cwd, copy.branch, copy.made)
       // Making the copy takes seconds. Whose request this is comes from the chat's last turn: if that is another one by now, or it was
       // stopped, going on would hand a guest's task to the owner's name and permissions.
       const now = callerTurn(c.db, c.caller, me.id)
-      if (copy && (asked?.id !== now?.id || asked?.state !== now?.state && !ACTIVE_TURN.has(now?.state ?? 'completed') || getConv(c.db, me.id)?.archived_at)) {
+      if (copy && (asked?.id !== now?.id || now && (now.state === 'stopping' || !ACTIVE_TURN.has(now.state)) || getConv(c.db, me.id)?.archived_at)) {
         await drop()
         return { status: 409, body: { error: 'turn_ended', message: format(lang, 'worker.copyLate') } }
       }

@@ -5,7 +5,6 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { createInterface } from 'node:readline'
 import type { Readable } from 'node:stream'
 import { BRAND } from '../shared/brand.js'
 import { detectInstall, NPM_PACKAGE } from '../shared/providerUpdates.js'
@@ -906,12 +905,39 @@ export function killPidTree(pid: number): void {
     }
 }
 
-/** Calls onLine per line (\r stripped); resolves when the stream closes, after the last line. */
+/** Calls onLine per LF-delimited line (trailing \r stripped; U+2028/U+2029 stay intact); resolves once the stream ends or closes. */
 export function lines(s: Readable, onLine: (line: string) => void): Promise<void> {
   return new Promise((ok) => {
-    const rl = createInterface({ input: s, crlfDelay: Infinity })
-    rl.on('line', onLine)
-    rl.on('close', ok)
+    let parts: string[] = []
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      if (parts.length) {
+        const last = parts.join('').replace(/\r$/, '')
+        parts = []
+        if (last) onLine(last)
+      }
+      ok()
+    }
+    s.setEncoding('utf8')
+    s.on('data', (chunk: string) => {
+      let at = 0
+      while (at < chunk.length) {
+        const nl = chunk.indexOf('\n', at)
+        if (nl === -1) {
+          parts.push(chunk.slice(at))
+          return
+        }
+        const piece = chunk.slice(at, nl)
+        const line = (parts.length ? (parts.push(piece), parts.join('')) : piece).replace(/\r$/, '')
+        parts = []
+        onLine(line)
+        at = nl + 1
+      }
+    })
+    s.once('end', finish)
+    s.once('close', finish)
   })
 }
 

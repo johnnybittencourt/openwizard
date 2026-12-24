@@ -25,6 +25,9 @@ test('then status, then text', () => {
   assert.equal(c(402, '').class, 'billing')
   assert.equal(c(429, 'You exceeded your current quota: insufficient_quota').class, 'billing')
   assert.equal(c(429, 'slow down').class, 'rate')
+  assert.equal(c(429, 'Individual quota reached.').class, 'limit')
+  assert.equal(c(undefined, 'You have exhausted your capacity on this model.').class, 'limit')
+  assert.equal(c(429, 'RESOURCE_EXHAUSTED').class, 'rate') // also sent for short per-minute limits
   assert.equal(c(529, 'Overloaded').class, 'rate')
   assert.equal(c(404, 'model "nao-existe" not found').class, 'model_missing')
   assert.equal(c(503, '').class, 'provider')
@@ -47,6 +50,20 @@ test('then status, then text', () => {
   assert.equal(c(undefined, 'An image in the conversation exceeds the dimension limit for many-image requests (2000px)').class, 'too_many_files')
   const lim = c(undefined, 'Claude AI usage limit reached|1793318400')
   assert.deepEqual([lim.class, lim.resetsAt, lim.source], ['limit', 1793318400_000, 'text'])
+  // Current Claude limit wording (session, weekly, model-specific) and clear 403 reasons; "hit your rate limit" stays rate.
+  const sessLim = c(429, "You've hit your session limit · resets 3pm (America/New_York)")
+  assert.equal(sessLim.class, 'limit')
+  assert.ok(sessLim.resetsAt)
+  const weekLim = c(429, "You've hit your weekly limit · resets Oct 17, 9:30am")
+  assert.equal(weekLim.class, 'limit')
+  assert.ok(weekLim.resetsAt)
+  assert.equal(c(undefined, "You've hit your Fable limit").class, 'limit')
+  assert.equal(c(429, "You've hit your rate limit").class, 'rate')
+  assert.equal(c(403, 'model gpt-x is not available for your organization').class, 'model_missing')
+  assert.equal(c(403, 'usage limit reached').class, 'limit')
+  assert.equal(c(403, 'Forbidden').class, 'auth')
+  assert.equal(c(403, 'OAuth token has been revoked').class, 'auth')
+  assert.equal(c(401, 'usage limit reached').class, 'auth')
 })
 
 test('failure messages are redacted and capped', () => {
@@ -81,6 +98,9 @@ test('restFor follows the rest table', () => {
   assert.equal(ladder[0]!.model, 'gpt')
   assert.deepEqual([r('network', { reason: 'rate', strikes: 1 })?.strikes, (r('network')!.until - now) / MIN], [2, 1])
   assert.equal((r('provider')!.until - now) / MIN, 10)
+  // Model-specific limit rests only that model; weekly/session limits rest the whole account.
+  assert.equal(restFor({ class: 'limit', message: "You've hit your Fable limit", source: 'text' }, { provider: 'claude', model: 'fable' }, now)?.model, 'fable')
+  assert.equal(restFor({ class: 'limit', message: "You've hit your weekly limit", source: 'text' }, { provider: 'claude', model: 'fable' }, now)?.model, '')
   for (const c of ['model_missing', 'context_overflow', 'too_many_files', 'session_lost', 'crashed', 'refused', 'protocol', 'other'] as const) assert.equal(r(c), null, c)
 })
 

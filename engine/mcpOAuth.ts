@@ -78,12 +78,14 @@ export interface OAuthDiscovery {
   registrationEndpoint?: string
   revocationEndpoint?: string
   scope?: string
+  refresh?: boolean
 }
 
 interface StoredClient {
   clientId: string
   redirectUri: string
   registeredAt: number
+  scope?: string
 }
 
 interface PendingFlow {
@@ -167,6 +169,7 @@ function readClients(dataDir: string): Record<string, StoredClient> {
           clientId: entry.clientId,
           redirectUri: entry.redirectUri,
           registeredAt: typeof entry.registeredAt === 'number' ? entry.registeredAt : 0,
+          ...(typeof entry.scope === 'string' && entry.scope.trim() ? { scope: entry.scope.trim() } : {}),
         }
       }
     }
@@ -463,6 +466,7 @@ export async function discoverOAuth(
       : undefined
 
   const scope = wwwAuth.scope ?? prmScopes ?? extractScopes(asMeta.scopes_supported)
+  const refresh = !(Array.isArray(asMeta.grant_types_supported) && !asMeta.grant_types_supported.includes('refresh_token'))
 
   return {
     authorizationServer: asUrl.toString().replace(/\/+$/, ''),
@@ -471,6 +475,7 @@ export async function discoverOAuth(
     ...(registrationEndpoint ? { registrationEndpoint } : {}),
     ...(revocationEndpoint ? { revocationEndpoint } : {}),
     ...(scope ? { scope } : {}),
+    refresh,
   }
 }
 
@@ -486,9 +491,13 @@ async function ensureClientId(
 ): Promise<string> {
   const clients = readClients(dataDir)
   const existing = clients[discovery.authorizationServer]
-  if (existing && existing.redirectUri === redirectUri) {
+  const needScopes = discovery.scope ? discovery.scope.split(/\s+/).filter(Boolean) : []
+  const haveScopes = existing?.scope ? existing.scope.split(/\s+/).filter(Boolean) : []
+  const scopeCovered = !needScopes.length || needScopes.every((w) => haveScopes.includes(w))
+  if (existing && existing.redirectUri === redirectUri && scopeCovered) {
     return existing.clientId
   }
+  const mergedScope = [...new Set([...haveScopes, ...needScopes])].join(' ') || undefined
   if (!discovery.registrationEndpoint) {
     throw new OAuthError('no_registration_endpoint', say('say.signin.noNewApps'))
   }
@@ -502,9 +511,10 @@ async function ensureClientId(
     body: JSON.stringify({
       client_name: BRAND.name,
       redirect_uris: [redirectUri],
-      grant_types: ['authorization_code', 'refresh_token'],
+      grant_types: ['authorization_code', ...(discovery.refresh !== false ? ['refresh_token'] : [])],
       response_types: ['code'],
       token_endpoint_auth_method: 'none',
+      ...(mergedScope ? { scope: mergedScope } : {}),
     }),
   })
   if (res.status < 200 || res.status >= 300) {
@@ -519,6 +529,7 @@ async function ensureClientId(
     clientId,
     redirectUri,
     registeredAt: now(),
+    ...(mergedScope ? { scope: mergedScope } : {}),
   }
   writeClients(dataDir, clients)
   return clientId
@@ -559,6 +570,7 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
   const stateToFlow = new Map<string, string>()
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
   const inflightRefresh = new Map<string, Promise<RefreshResult>>()
+  const failures = new Map<string, number>()
   let closed = false
 
   const pruneFlows = (): void => {
@@ -576,6 +588,7 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
   }
 
   const cancelTimer = (connectorId: string): void => {
+    failures.delete(connectorId)
     const existing = timers.get(connectorId)
     if (existing) {
       clearTimeout(existing)
@@ -601,6 +614,19 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
       }
       void refreshIfNeeded(connectorId).catch(() => {})
     }, delay)
+    handle.unref()
+    timers.set(connectorId, handle)
+  }
+
+  /** A refresh that failed for a passing reason (just woke up, no network yet) is tried again: after 1 min, doubling up to 15. */
+  const retryLater = (connectorId: string): void => {
+    if (closed || timers.has(connectorId) || !store.readTokens(connectorId)?.refresh) return
+    const n = failures.get(connectorId) ?? 0
+    failures.set(connectorId, n + 1)
+    const handle = setTimeout(() => {
+      timers.delete(connectorId)
+      if (!closed) void refreshIfNeeded(connectorId, { force: true }).catch(() => {})
+    }, Math.min(15 * 60_000, 60_000 * 2 ** n))
     handle.unref()
     timers.set(connectorId, handle)
   }
@@ -657,6 +683,11 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
       return { ok: false, refreshed: false, needsSignIn: false, error: msg }
     }
 
+    // Signed out, or signed in again, while the service answered: this answer belongs to a login that is gone.
+    if (store.readTokens(connectorId)?.refresh !== tokens.refresh) {
+      return { ok: false, refreshed: false, needsSignIn: false, error: 'superseded' }
+    }
+
     const data = parseJsonSafe(res.text)
     if (res.status >= 200 && res.status < 300) {
       if (!isObj(data) || typeof data.access_token !== 'string' || !data.access_token) {
@@ -702,9 +733,14 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
     }
     const existing = inflightRefresh.get(connectorId)
     if (existing) return existing
-    const pending = doRefresh(connectorId).finally(() => {
-      if (inflightRefresh.get(connectorId) === pending) inflightRefresh.delete(connectorId)
-    })
+    const pending = doRefresh(connectorId)
+      .then((r) => {
+        if (!r.ok && !r.needsSignIn && r.error !== 'superseded') retryLater(connectorId)
+        return r
+      })
+      .finally(() => {
+        if (inflightRefresh.get(connectorId) === pending) inflightRefresh.delete(connectorId)
+      })
     inflightRefresh.set(connectorId, pending)
     return pending
   }

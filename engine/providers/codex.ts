@@ -8,7 +8,7 @@ import type { AnswerView, Failure, LimitWindow, McpServer, Level, OpenOpts, Prov
 import { redact } from '../redact.js'
 import type * as P from './codex-protocol.js'
 import { failure, RpcError, startFailure, stdioPeer, type Id } from './jsonrpc.js'
-import { answerList, outTail, questionViews, refusedWith } from './claude.js'
+import { answerList, outTail, questionViews, refusedWith, todoViews } from './claude.js'
 
 /** Shared initialize params for `codex app-server` (reused by usageProbe). */
 export const CODEX_INIT_PARAMS: P.InitializeParams = {
@@ -199,7 +199,8 @@ export const codex: ProviderAdapter = {
     const out = (e: ProviderEvent) => emit(redact(e, o.secrets))
     let threadId = ''
     // sep: an agent message ended; the next one (a steer's answer) starts after a blank line, unless a tool row splits them
-    type Active = { turnId: string; level: Level; providerTurnId?: string; err?: Failure; retries: number; compact?: boolean; sep?: boolean }
+    type Active = { turnId: string; level: Level; providerTurnId?: string; err?: Failure; retries: number; compact?: boolean; sep?: boolean
+      echoes?: boolean; unread: Map<string, string[]>; draft: string; abandoned?: boolean }
     let active: Active | null = null
     let resetsAt: number | undefined // latest reset of an exhausted rate-limit window (ms)
     const waiting = new Map<string, (d: Decision) => void>()
@@ -218,14 +219,16 @@ export const codex: ProviderAdapter = {
       // says nothing, so the text decides (a safety block is codex 'other' with "safety_violation" in its message).
       const f = { ...classify({ code: status || code === 'other' ? undefined : code, status, message: e.message }), ...(code && { code: code.slice(0, 128) }) }
       if (f.class === 'other') f.class = 'provider' // a turn error the tables do not know is still the provider's
-      // resetsAt: the rate-limit window first, then the "try again at" text; without both the rest table applies its 1 h.
-      if (f.class === 'limit' && resetsAt) f.resetsAt = resetsAt
+      // resetsAt: the rate-limit window first (only if still in the future), then the "try again at" text; without both the rest table applies its 1 h.
+      if (f.class === 'limit' && resetsAt && resetsAt > Date.now()) f.resetsAt = resetsAt
       return f
     }
     const end = (outcome: 'completed' | 'interrupted' | 'failed', f?: Failure) => {
       if (!active) return
+      const a = active
       active = null
       helpers.clear() // a row still open is cut with the turn
+      if (a.echoes && a.unread.size) out({ t: 'steerRefused', deliveryIds: [...a.unread.values()].flat() })
       out({ t: 'end', outcome, ...(f ? { failure: f } : {}) })
     }
     const fromRpc = (e: unknown): Failure => (e instanceof RpcError ? failure('protocol', e.message, e.code !== undefined ? { code: String(e.code) } : {}) : (e as Failure))
@@ -250,8 +253,9 @@ export const codex: ProviderAdapter = {
     const notify = (method: string, p: any) => {
       if (method === 'account/rateLimits/updated') {
         const rl: P.RateLimitSnapshot = p.rateLimits ?? {}
-        const full = [rl.primary, rl.secondary].filter((w) => w && typeof w.usedPercent === 'number' && w.usedPercent >= 100 && typeof w.resetsAt === 'number')
-        if (full.length) resetsAt = Math.max(...full.map((w) => w!.resetsAt! * 1000))
+        const nowMs = Date.now()
+        const full = [rl.primary, rl.secondary].filter((w) => w && typeof w.usedPercent === 'number' && w.usedPercent >= 100 && typeof w.resetsAt === 'number' && w.resetsAt * 1000 > nowMs)
+        resetsAt = full.length ? Math.max(...full.map((w) => w!.resetsAt! * 1000)) : undefined
         const windows = codexRateLimitWindows(rl)
         if (active) out({ t: 'limitInfo', status: full.length || rl.rateLimitReachedType ? 'rejected' : 'ok', ...(full.length ? { resetsAt } : {}), ...(windows.length ? { windows } : {}) })
         return
@@ -280,20 +284,35 @@ export const codex: ProviderAdapter = {
         return out((method === 'turn/completed' ? helperDone(p.threadId, p.turn?.status === 'completed') : e) ?? { t: 'signal' })
       }
       switch (method) {
-        case 'item/agentMessage/delta':
+        case 'item/agentMessage/delta': {
+          const delta = String(p.delta ?? '')
+          if (active.abandoned && delta) {
+            if (active.draft) out({ t: 'retract', text: active.draft })
+            active.draft = ''
+            active.abandoned = false
+            active.sep = false
+          }
           if (active.sep) out({ t: 'text', delta: '\n\n' })
           active.sep = false
-          return out({ t: 'text', delta: String(p.delta ?? '') })
+          active.draft += delta
+          return out({ t: 'text', delta })
+        }
         case 'item/started':
         case 'item/completed': {
+          if (p.item?.type === 'userMessage' && typeof p.item.clientId === 'string') {
+            if (p.item.clientId === active.turnId) active.echoes = true
+            else active.unread.delete(p.item.clientId)
+          }
           if (active.compact && method === 'item/completed' && p.item?.type === 'contextCompaction') return end('completed')
           const e = toolEvent(p.item ?? {}, method === 'item/started' ? 'start' : 'end')
           if (p.item?.type === 'fileChange') method === 'item/started' ? changes.set(String(p.item.id), p.item.changes) : changes.delete(String(p.item.id))
           if (e?.t === 'tool' && e.phase === 'end' && cancelled.delete(e.id)) delete e.denied
-          if (e) active.sep = false
-          else if (method === 'item/completed' && p.item?.type === 'agentMessage') active.sep = true
+          if (e) (active.sep = false), (active.draft = ''), (active.abandoned = false)
+          else if (method === 'item/completed' && p.item?.type === 'agentMessage') (active.sep = true), (active.draft = ''), (active.abandoned = false)
           return out(e ?? { t: 'signal' })
         }
+        case 'turn/plan/updated':
+          return out({ t: 'todos', items: todoViews(p.plan) })
         case 'thread/tokenUsage/updated': {
           const u: P.ThreadTokenUsage = p.tokenUsage
           return u.last ? out({ t: 'usage', usage: usageOf(u.last, u.modelContextWindow) })
@@ -301,7 +320,10 @@ export const codex: ProviderAdapter = {
         }
         case 'error': {
           const f = toFailure(p.error ?? {})
-          if (p.willRetry) return out({ t: 'retrying', attempt: ++active.retries, failure: f })
+          if (p.willRetry) {
+            if (active.draft) active.abandoned = true
+            return out({ t: 'retrying', attempt: ++active.retries, failure: f })
+          }
           active.err = f // kept for turn/completed
           return
         }
@@ -393,7 +415,7 @@ export const codex: ProviderAdapter = {
       pid: peer.p.pid,
       spawned: { model: o.model, level: o.level, effort: o.effort },
       async send(i) {
-        const me: Active = (active = { turnId: i.turnId, level: i.level, retries: 0 })
+        const me: Active = (active = { turnId: i.turnId, level: i.level, retries: 0, unread: new Map(), draft: '' })
         rpc.request<P.TurnStartResponse>('turn/start', codexTurnParams(threadId, i)).then(
           (r) => active === me && ((me.providerTurnId = r.turn.id), out({ t: 'ack', providerTurnId: r.turn.id })),
           // An error answer ends the turn; no answer (timeout, exit) is left to the ack deadline and the exit event.
@@ -401,8 +423,13 @@ export const codex: ProviderAdapter = {
       },
       async steer(i) {
         if (!active?.providerTurnId) throw failure('protocol', 'no active turn to steer')
-        await rpc.request<P.TurnSteerResponse>('turn/steer', { threadId, expectedTurnId: active.providerTurnId, input: input(i.text),
-          clientUserMessageId: i.deliveryIds[0] } satisfies P.TurnSteerParams).catch((e) => {
+        const expectedTurnId = active.providerTurnId
+        const me = active
+        const cid = i.deliveryIds[0]
+        if (cid) me.unread.set(cid, i.deliveryIds)
+        await rpc.request<P.TurnSteerResponse>('turn/steer', { threadId, expectedTurnId, input: input(i.text),
+          ...(cid ? { clientUserMessageId: cid } : {}) } satisfies P.TurnSteerParams).catch((e) => {
+          if (e instanceof RpcError && e.code !== undefined && cid) me.unread.delete(cid)
           // No answer (timeout, process gone): the steer may have arrived, so never a refusal the engine would resend.
           throw e instanceof RpcError && e.code === undefined ? failure('network', e.message, { source: 'status' }) : fromRpc(e)
         })
@@ -419,7 +446,7 @@ export const codex: ProviderAdapter = {
         reply?.(d) // an unknown id is ignored
       },
       async compact() {
-        const me: Active = (active = { turnId: '', level: o.level, retries: 0, compact: true })
+        const me: Active = (active = { turnId: '', level: o.level, retries: 0, compact: true, unread: new Map(), draft: '' })
         await rpc.request('thread/compact/start', { threadId } satisfies P.ThreadCompactStartParams).catch((e) => {
           if (active === me) active = null
           throw fromRpc(e)

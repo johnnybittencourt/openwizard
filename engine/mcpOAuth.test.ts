@@ -12,7 +12,7 @@ import {
   connectorsForProject,
   type ConnectorView,
 } from './connectors.js'
-import { assertSafeOAuthUrl, discoverOAuth, OAuthError } from './mcpOAuth.js'
+import { assertSafeOAuthUrl, createOAuthManager, discoverOAuth, OAuthError, type OAuthTokens } from './mcpOAuth.js'
 import { startServer } from './server.js'
 import { openTestEngine } from './testkit.js'
 
@@ -449,6 +449,74 @@ test('MCP OAuth: discovery, dynamic registration, PKCE exchange, refresh, invali
     server.closeAllConnections()
     await te.close()
     await fake.close()
+  }
+})
+
+/** A manager over one connector's tokens kept in memory. */
+async function managerFor(t: test.TestContext) {
+  const fake = await startFakeOAuthServers()
+  const kept: { reads: number; tokens: OAuthTokens | null } = { reads: 0, tokens: { access: 'old', refresh: 'r-old', expiresAt: Date.now() + 1_000,
+    tokenEndpoint: `${fake.asOrigin}/token`, authorizationServer: fake.asOrigin, clientId: 'c', resource: fake.mcpUrl } }
+  const oauth = createOAuthManager({ dataDir: '', security: { allowInsecureLoopback: true }, store: {
+    getConnectorUrl: () => fake.mcpUrl,
+    readTokens: () => (kept.reads++, kept.tokens),
+    writeTokens: (_id, tokens) => void (kept.tokens = tokens),
+    clearTokens: () => { const prev = kept.tokens; kept.tokens = null; return prev },
+    listTokenEntries: () => (kept.tokens ? [{ id: 'x', tokens: kept.tokens }] : []),
+  } })
+  t.after(async () => {
+    oauth.close()
+    await fake.close()
+  })
+  return { fake, kept, oauth }
+}
+
+test('MCP OAuth: a refresh that failed for lack of network is tried again by itself, and stops after a sign-out', async (t) => {
+  const { fake, kept, oauth } = await managerFor(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  /** Time passes: did a refresh start by itself? The forced call only joins it, to wait for its end. */
+  const retried = async (ms: number) => {
+    const before = kept.reads
+    t.mock.timers.tick(ms)
+    const started = kept.reads > before
+    if (started) await oauth.refreshIfNeeded('x', { force: true })
+    return started
+  }
+  fake.state.refreshMode = 'network_error'
+  assert.equal((await oauth.refreshIfNeeded('x')).ok, false)
+  assert.equal(await retried(59_000), false)
+  assert.equal(await retried(1_000), true)
+  // The address check fails too without a network (no DNS).
+  const endpoint = kept.tokens!.tokenEndpoint
+  kept.tokens = { ...kept.tokens!, tokenEndpoint: 'no network' }
+  assert.equal(await retried(60_000), false, 'the wait grows')
+  assert.equal(await retried(60_000), true)
+  kept.tokens = { ...kept.tokens, tokenEndpoint: endpoint }
+  fake.state.refreshMode = 'ok'
+  assert.equal(await retried(240_000), true)
+  assert.equal(fake.state.tokenCalls.length, 3)
+  assert.equal(kept.tokens.access, 'oauth-access-refreshed-1')
+
+  fake.state.refreshMode = 'network_error'
+  await oauth.refreshIfNeeded('x', { force: true })
+  await oauth.revokeAndClear('x', true)
+  assert.equal(await retried(3_500_000), false)
+})
+
+test('MCP OAuth: a refresh answered after a sign-out or a new sign-in never touches what is stored', async (t) => {
+  const { fake, kept, oauth } = await managerFor(t)
+  const first = kept.tokens!
+  const late = oauth.refreshIfNeeded('x')
+  await oauth.revokeAndClear('x', true)
+  await late
+  assert.equal(kept.tokens, null, 'signed out stays signed out')
+  for (const mode of ['ok', 'invalid_grant'] as const) {
+    fake.state.refreshMode = mode
+    kept.tokens = first
+    const answer = oauth.refreshIfNeeded('x')
+    const fresh = kept.tokens = { ...first, access: 'new', refresh: 'r-new' }
+    await answer
+    assert.equal(kept.tokens, fresh, mode)
   }
 })
 

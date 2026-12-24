@@ -2,7 +2,7 @@
 // host mode: the host is an always-on server). The host sends jobs down the link; their app runs them with its own adapter, its
 // own login and tokens, and posts the provider events back. Nothing secret crosses: only the turn's text and its events.
 //   hub    (host side): links by person, the adapter for their AIs, offline = a clear failure ("máquina de João desligada").
-//   client (their side): links into other people's shares, runs the jobs, reconnects a few times, then waits for a retry.
+//   client (their side): links into other people's shares, runs the jobs, reconnects by itself (slower and slower) until refused.
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import type http from 'node:http'
@@ -23,7 +23,8 @@ import { peerPresence, personOfPeerToken, syncPeerAgents } from './shares.js'
 export const PEER_HEADER = 'x-openwizard-peer'
 const OPEN_MS = 90_000 // a CLI's first spawn can be slow
 const JOB_MS = 30_000
-const RECONNECT_TRIES = 5
+const RECONNECT_MAX_MS = 300_000
+const REPLY_EVENTS = 2_000 // in one upload; the host takes no more
 
 type Job = { id: string; kind: 'open' | 'send' | 'steer' | 'compact' | 'interrupt' | 'answer' | 'close'; sid: string
   agentId?: string; open?: PeerOpen; input?: TurnInput; requestId?: string; d?: Parameters<ProviderSession['answer']>[1] }
@@ -159,7 +160,7 @@ export function createPeerHub(o: { db: Db; clock: Clock; caps(p: ProviderId): Ca
         if (r.ok === true) j.ok()
         else j.fail(cleanFailure(r.failure))
       }
-      for (const x of Array.isArray(body.events) ? body.events.slice(0, 2_000) : []) {
+      for (const x of Array.isArray(body.events) ? body.events.slice(0, REPLY_EVENTS) : []) {
         if (!isObj(x) || typeof x.sid !== 'string') continue
         const e = cleanEvent(x.e)
         if (e) link.sessions.get(x.sid)?.(e)
@@ -212,6 +213,7 @@ export function cleanEvent(raw: unknown): ProviderEvent | null {
     case 'signal': return { t: 'signal' }
     case 'interruptAck': return { t: 'interruptAck' }
     case 'text': return typeof raw.delta === 'string' ? { t: 'text', delta: raw.delta.slice(0, MAX.textBytes) } : null
+    case 'retract': return typeof raw.text === 'string' ? { t: 'retract', text: raw.text.slice(0, MAX.textBytes) } : null
     case 'tool': {
       if ((raw.phase !== 'start' && raw.phase !== 'end') || typeof raw.id !== 'string' || typeof raw.name !== 'string') return null
       const kinds: readonly ToolKind[] = ['read', 'command', 'file_change', 'mcp', 'subagent', 'other']
@@ -277,7 +279,7 @@ export type PeerClient = {
 }
 
 type PeerLinkRow = { id: string; base: string; token: string; title: string; person_name: string; created_at: number }
-type ClientLink = { row: PeerLinkRow; state: PeerLinkView['state']; ac: AbortController | null; tries: number; retry?: NodeJS.Timeout
+type ClientLink = { row: PeerLinkRow; state: PeerLinkView['state']; ac: AbortController | null; tries: number; refused?: boolean; retry?: NodeJS.Timeout
   sessions: Map<string, { s: ProviderSession; questions: Set<string> }>; out: { jobs: JobReply[]; events: { sid: string; e: ProviderEvent }[] }; flushing: boolean }
 
 export type PeerClientOpts = { db: Db; clock: Clock; dataDir: string; adapters: Partial<Record<ProviderId, ProviderAdapter>>
@@ -293,12 +295,16 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
   const flush = async (l: ClientLink) => {
     if (l.flushing || (!l.out.jobs.length && !l.out.events.length)) return
     l.flushing = true
-    const body = l.out
-    l.out = { jobs: [], events: [] }
-    try {
-      await doFetch(`${l.row.base}/api/peer/reply`, { redirect: 'error', method: 'POST', headers: { 'content-type': 'application/json', [PEER_HEADER]: l.row.token },
-        body: JSON.stringify(body) })
-    } catch { /* the link drops too; the host fails what it waited for */ }
+    const ac = l.ac
+    const body = { jobs: l.out.jobs, events: l.out.events.slice(0, REPLY_EVENTS) }
+    l.out = { jobs: [], events: l.out.events.slice(REPLY_EVENTS) }
+    const ok = await doFetch(`${l.row.base}/api/peer/reply`, { redirect: 'error', method: 'POST', headers: { 'content-type': 'application/json', [PEER_HEADER]: l.row.token },
+      body: JSON.stringify(body) }).then((r) => r.ok, () => false)
+    // Lost, and never sent twice (it may have arrived): the link drops and comes back, so the host ends the turn now, not after a long silence.
+    if (!ok && ac && l.ac === ac) {
+      l.out = { jobs: [], events: [] }
+      ac.abort()
+    }
     l.flushing = false
     if (l.out.jobs.length || l.out.events.length) void flush(l)
   }
@@ -376,7 +382,7 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
     let opened = false
     try {
       const r = await doFetch(`${l.row.base}/api/peer/stream`, { redirect: 'error', headers: { [PEER_HEADER]: l.row.token }, signal: ac.signal })
-      if (r.status === 401 || r.status === 403) l.tries = RECONNECT_TRIES // revoked: no point retrying
+      l.refused = r.status === 401 || r.status === 403 // revoked: no point retrying
       if (r.ok && r.body) {
         opened = true
         l.state = 'online'
@@ -402,16 +408,16 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
       }
     } catch { /* host away or aborted */ }
     l.ac = null
+    l.out = { jobs: [], events: [] }
     closeSessions(l)
     l.state = 'offline'
     changed()
     if (closed || !links.has(l.row.id)) return
     if (!opened) l.tries++
-    // A few tries with a growing wait, then it stays offline until "Reconectar" or the next start: no endless polling.
-    if (l.tries < RECONNECT_TRIES) {
-      l.retry = setTimeout(() => void connect(l), Math.min(60_000, 2_000 * 2 ** l.tries))
-      l.retry.unref?.()
-    }
+    if (l.refused) return // until "Reconectar" or the next start
+    // The other computer may sleep for hours: the wait grows to one small request every 5 minutes.
+    l.retry = setTimeout(() => void connect(l), Math.min(RECONNECT_MAX_MS, 2_000 * 2 ** l.tries))
+    l.retry.unref?.()
   }
 
   const load = () => {

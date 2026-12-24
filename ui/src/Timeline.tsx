@@ -8,7 +8,7 @@ import { parse, plainText } from '../../shared/chat/markdown.js'
 import { applyToolVisibility, unfoldsFor, type ToolVisibility } from '../../shared/chat/visibility.js'
 import { useSetting } from './settingsStore.js'
 import { guestMessage } from '../../shared/guestMessage.js'
-import { clockStyle, dur, hhmm, noticeVars, rows, type Row, type TurnRow } from '../../shared/chat/rows.js'
+import { clockStyle, dur, friendlyStep, fromChatMessage, hhmm, noticeVars, rows, type Row, type TurnRow } from '../../shared/chat/rows.js'
 import { resolveTurnAuthor } from '../../shared/chat/turnAuthor.js'
 import { canRetry, keep as keepEqual, RETRY_MS, type Conv, type Pending } from '../../shared/chat/reduce.js'
 import type { Key } from '../../shared/i18n/index.js'
@@ -27,7 +27,7 @@ import { formatTokens } from '../../shared/executionTree.js'
 import { once } from '../../shared/once.js'
 import { api, command } from './engine.js'
 import { AlertIcon, ArrowDownIcon, BotIcon, BrainIcon, ChatIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CommentIcon, CopyIcon, EyeIcon, GitForkIcon, PencilIcon, RotateCcwIcon, SpeakerIcon, SpeakerOffIcon, SteerIcon, TerminalIcon, TrashIcon, XIcon, ProviderMark } from './icons.js'
-import { MdFiles, MdTargetCtx } from './Markdown.js'
+import { Markdown, MdFiles, MdTargetCtx } from './Markdown.js'
 import { openChatTarget, openChatTargetMenu } from './openChatTarget.js'
 import { usePrefs } from './prefs.js'
 import { errorKey, name, useTime } from './status.js'
@@ -160,7 +160,7 @@ function List({ convId }: { convId: string }) {
     if (!conv) return false
     const authors = new Set<string>()
     for (const m of conv.messages) {
-      if (m.author !== 'person' || /^\[Do chat "(.*)"\]\n/.test(m.text)) continue
+      if (m.author !== 'person' || fromChatMessage(m.text)) continue
       authors.add(m.authorDevice?.id ?? '__owner__')
       if (authors.size > 1) return true
     }
@@ -448,6 +448,7 @@ const subagentStatus = (w: ConversationEntry): SubagentStatus => w.pendingAttent
 /** A subagent in its parent's timeline: who answers (a team member) and the task, status, its latest line and how long it ran. Opens it as a normal chat. */
 function SubagentCard({ w }: { w: ConversationEntry }) {
   const t = useT()
+  const { lang } = usePrefs()
   const st = subagentStatus(w)
   const working = st === 'working' && w.turnStartedAt != null
   const now = useNow(1000, working) // ticks only while it runs
@@ -462,7 +463,7 @@ function SubagentCard({ w }: { w: ConversationEntry }) {
   const persona = parsePersona(member?.persona)
   const name = [member?.name, parseChannel(w.channel)?.task || w.title || t('subag.label')].filter(Boolean).join(' · ')
   const label = t(`subag.${st}`)
-  const detail = ((st === 'working' ? w.lastStep || w.preview : w.preview) ?? '').replace(/\s+/g, ' ').trim() || null
+  const detail = ((st === 'working' ? (w.lastStep ? friendlyStep(w.lastStep, lang) : w.preview) : w.preview) ?? '').replace(/\s+/g, ' ').trim() || null
   return (
     <a className="tl-subag" data-testid="subagent-card" data-status={st} data-conv-id={w.id} href={`#/c/${encodeURIComponent(w.id)}`}
       aria-label={t('subag.open', { name })} title={name}>
@@ -652,10 +653,11 @@ function Person({ m, p, cont, start, steered, x }: { m: MessageView | null; p: P
   const [all, setAll] = useState(false)
   const raw = m?.text ?? p!.text
   // Another chat's agent wrote this (our MCP send_to_chat/ask_chat): a "do chat X" label, the message without its header.
-  const from = /^\[Do chat "(.*)"\]\n/.exec(raw)
-  const sent = from ? raw.slice(from[0].length) : guestMessage(raw)?.text ?? raw
+  const from = m ? fromChatMessage(raw) : null
+  const isFrom = !!from
+  const sent = from ? from.text : guestMessage(raw)?.text ?? raw
   // Line comments go to the agent as plain text before the message; here they read as comments (file, lines, note).
-  const { text, comments } = useMemo(() => fromSent(sent), [sent])
+  const { text, comments } = useMemo(() => (isFrom ? { text: sent, comments: [] as ReturnType<typeof fromSent>['comments'] } : fromSent(sent)), [isFrom, sent])
   const files = m?.attachments ?? p!.attachments
   const long = text.length > 600 || text.split('\n').length > 8
   const shut = long && !all && !(m && folds.has(`r:n:${m.n}`))
@@ -663,7 +665,7 @@ function Person({ m, p, cont, start, steered, x }: { m: MessageView | null; p: P
     <>
     <div className="tl-row tl-person" data-cont={cont || undefined} data-testid="msg-person">
       {from ? (
-        <p className="tl-from" data-testid="msg-from">{t('tl.fromChat', { chat: from[1]! })}</p>
+        <p className="tl-from" data-testid="msg-from">{t('tl.fromChat', { chat: from.chat })}</p>
       ) : x.people ? (
         (!cont || !m) && <SharedAuthor m={m} people={x.people} />
       ) : x.multiAuthor ? (
@@ -682,7 +684,7 @@ function Person({ m, p, cont, start, steered, x }: { m: MessageView | null; p: P
       ))}
       {(text.trim() || !comments.length) && (
         <div className="tl-bubble" data-shut={shut || undefined} data-find={m ? `n:${m.n}` : undefined} aria-busy={p?.state === 'sending' || undefined}>
-          <MentionText text={text} bots={x.channelAgents} convId={x.convId} cwd={x.cwd} />
+          {from ? <Markdown text={text} /> : <MentionText text={text} bots={x.channelAgents} convId={x.convId} cwd={x.cwd} />}
         </div>
       )}
       {long && <button type="button" className="tl-more" onClick={() => setAll(!all)}>{t(shut ? 'tl.showAll' : 'common.showLess')}</button>}

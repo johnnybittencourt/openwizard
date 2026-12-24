@@ -23,6 +23,7 @@ export type HoldReason = 'lane_busy' | 'rest' | 'steer_failed' | 'stopped'
 export type DeliveryReason = 'stopped' | 'steered' | 'uncertain' | 'cut' | 'continue_limit' | 'acted' | 'retry_spent'
   | 'closed' | 'exhausted' | 'superseded' | 'empty_answer'
 export type TurnEndReason = 'stopped' | 'steered' | 'killed' | 'cut' | 'never_sent' | 'uncertain' | 'stalled' | 'lost'
+  | 'quiet' /* only while stopping: this task's end is not told to the chat that asked */
 export type SessionRetiredReason = 'session_lost' | 'context_overflow' | 'compact_handoff' | 'stateless_repeat' | 'archived'
   | 'drain_timeout' | 'cleared'
 export type CallKind = 'agent' | 'continue' | 'retry' | 'fallback' | 'compact' | 'platform' // usage.call_kind
@@ -38,7 +39,7 @@ export type Failure = { class: FailureClass; message: string /* redacted, <= MAX
   resetsAt?: number; source: 'protocol' | 'status' | 'text' }
 
 export type NoticeCode = 'fallback' | 'back' | 'rest' | 'exhausted' | 'uncertain' | 'cut_attention'
-  | 'cut_off' | 'continue_limit' | 'acted' | 'retry_spent' | 'limit' | 'max_tokens' | 'version_untested' | 'recovered'
+  | 'cut_off' | 'continue_limit' | 'acted' | 'retry_spent' | 'limit' | 'max_tokens' | 'max_steps' | 'model_refused' | 'version_untested' | 'recovered'
   | 'rewound' /* {files 0|1, batchId} */ | 'forked' /* {from, title, n} */ | 'worktree' /* {branch, base, path, deps 0|1} */
   | 'same_file' /* {file, name, chat}: another AI changed the same file while this one worked */
   | 'botAdded' | 'botRemoved' /* {agentId, name} */

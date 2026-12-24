@@ -410,7 +410,8 @@ export function openTools(o: ToolSession): ToolServer {
     if (to) return { me, to }
     const bot = bots.find((b) => b.id === key || b.name.toLowerCase() === name)
     throw new Error(bot ? `${bot.name} is a bot, not a chat: start a line of your final message with "@${bot.name} <request>" and its answer comes back to you here`
-      : `no chat "${key}" in this project (list_chats shows them)`)
+      : (key === me.id || name === 'this' || name === me.title.toLowerCase() ? `"${key}" is this same chat` : `no chat "${key}" in this project (list_chats shows them)`)
+        + (bots.length ? `. To ask a bot, start a line of your final message with "@Name <request>": ${bots.map((b) => b.name).join(', ')}` : ''))
   }
   /** Sends into another chat, marked with where it came from; returns the message id. */
   async function deliver(me: ConversationEntry, to: Pick<ConversationEntry, 'id'>, text: string): Promise<string> {

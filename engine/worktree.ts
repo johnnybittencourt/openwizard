@@ -6,7 +6,7 @@ import path from 'node:path'
 import type { Route, RouteCtx, RouteOut } from './api.js'
 import { gitOut, repoAt, rootKey, say, tail } from './git.js'
 import { DEFAULT_SETTINGS, KV, type Project, type Settings } from './model.js'
-import { folderKey, getConv, kvGet, one, slug, worktreeDir } from './rows.js'
+import { folderKey, getConv, kvGet, one, slug, within, worktreeDir } from './rows.js'
 import { isSet, pick } from '../shared/settings.js'
 import { branchPrompt, cleanBranch } from './textgen.js'
 
@@ -104,9 +104,14 @@ export async function create(c: RouteCtx, body: unknown): Promise<RouteOut> {
 /** Takes back a copy made a moment ago that no chat came to use. Its branch goes only if it was made with it (`made`: at which
  *  commit) and is still there: one that already existed is the person's. */
 export async function discard(c: RouteCtx, folder: string, dir: string, branch: string, made?: string): Promise<void> {
+  if (!within(dir, c.dirs.worktrees) || folderKey(dir) === folderKey(c.dirs.worktrees)) return // it deletes a folder: only ever one of ours
   const repo = await repoAt(c, folder)
   if (repo && !repo.shadow) await c.git.locked(rootKey(repo.root), async () => {
-    await gitOut(c, repo.root, ['worktree', 'remove', '--force', dir])
+    const gone = async () => (await gitOut(c, repo.root, ['worktree', 'remove', '--force', '--force', dir])).code === 0
+    if (!await gone()) { // a file still held for a moment (Windows)
+      await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
+      if (fs.existsSync(dir) || !await gone()) return // its branch stays with it
+    }
     if (made) await gitOut(c, repo.root, ['update-ref', '-d', `refs/heads/${branch}`, made])
   })
 }

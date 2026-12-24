@@ -73,9 +73,10 @@ export function toolTarget(name: string, input: unknown, cwd: string): string | 
   if (!i) return null
   const { cmd, files: named } = toolInput(i), files = named.length || cmd ? named : patchFiles(i)
   if (cmd) return cmd.replace(/\s+/g, ' ').trim().slice(0, 500)
-  if (files.length && !str(i.pattern)) return files.map((f) => relative(f, cwd)).join(', ')
+  // Bounded: it can come from a guest's own AI, and everything downstream goes file by file.
+  if (files.length && !str(i.pattern)) return [...new Set(files.slice(0, 1000).map((f) => relative(f, cwd).slice(0, 300)))].slice(0, 50).join(', ')
   const other = str(i.pattern) ?? str(i.query) ?? str(i.url) ?? str(i.description) ?? str(i.prompt)
-  return other ? other.slice(0, 500) : files[0] ? relative(files[0], cwd) : null
+  return other ? other.slice(0, 500) : files[0] ? relative(files[0], cwd).slice(0, 300) : null
 }
 
 const lines = (s: unknown): number => (typeof s === 'string' && s ? s.replace(/\n$/, '').split('\n').length : 0)

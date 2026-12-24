@@ -1018,6 +1018,10 @@ app.whenReady().then(async () => {
 
     await step('recusa-diferente-de-falha', async () => {
       await openConv(CONV.falha)
+      // One line for the run of steps: it says how many failed and what was refused, and opens to show which.
+      const head = await until(`${all('tool-row')}.length === 1 && ${tid('tool-row')}.innerText`, 'uma linha para os passos')
+      ok(/1 falhou/.test(head) && /recus/.test(head), `o resumo não diz a falha e a recusa: ${head}`)
+      await click('tool-row', 0)
       const colors = await until(`(() => { const rows = ${all('tool-row')}; const f = rows.find((e) => e.innerText.includes(${JSON.stringify(T('tool.failed'))}));
         const d = rows.find((e) => e.innerText.includes(${JSON.stringify(T('tool.denied'))})); if (!f || !d) return null
         const c = (e) => getComputedStyle([...e.querySelectorAll('*')].find((x) => x.childElementCount === 0 && /falhou|Recusado/.test(x.textContent)) ?? e).color

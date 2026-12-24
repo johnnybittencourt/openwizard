@@ -159,6 +159,7 @@ function script(dir: string): string {
     note('item/started', item('commandExecution', { command: 'echo oi', status: 'inProgress' })),
     note('item/completed', item('commandExecution', { command: 'echo oi', status: 'completed' })),
     note('item/started', { ...item('commandExecution', {}), item: { type: 'commandExecution', id: 'c2', command: 'npm run dev', status: 'inProgress' } }), // outlives the turn
+    note('turn/plan/updated', { threadId: 'th1', turnId: 'tu1', explanation: null, plan: [{ step: 'a', status: 'completed' }, { step: 'b', status: 'inProgress' }, { step: 'c', status: 'pending' }] }),
     note('thread/tokenUsage/updated', { threadId: 'th1', turnId: 'tu1', tokenUsage: { last: usage, total: usage, modelContextWindow: 1000 } }),
     ev('in', { id: 5, method: 'turn/steer' }), ev('out', { id: 5, result: { turnId: 'tu1' } }),
     ev('in', { id: 6, method: 'turn/interrupt' }), ev('out', { id: 6, result: {} }),
@@ -185,7 +186,8 @@ test('tools, approval answer, usage, steer and interrupt (scripted)', async () =
     await s.interrupt()
     const end = (await c.until(ended)) as Extract<ProviderEvent, { t: 'end' }>
     assert.equal(end.outcome, 'interrupted')
-    assert.deepEqual(c.kinds(), ['session', 'ack', 'signal', 'text', 'request', 'tool', 'tool', 'tool', 'usage', 'interruptAck', 'end'])
+    assert.deepEqual(c.kinds(), ['session', 'ack', 'signal', 'text', 'request', 'tool', 'tool', 'tool', 'todos', 'usage', 'interruptAck', 'end'])
+    assert.deepEqual(c.events.find((e) => e.t === 'todos'), { t: 'todos', items: [{ text: 'a', state: 'done' }, { text: 'b', state: 'active' }, { text: 'c', state: 'pending' }] })
     assert.equal(s.busy!(), true)
     assert.deepEqual(c.events.filter((e) => e.t === 'tool').map((e) => [(e as any).phase, (e as any).kind, (e as any).ok]),
       [['start', 'command', undefined], ['end', 'command', true], ['start', 'command', undefined]])
@@ -531,4 +533,53 @@ test('codexElicitationTool extracts the real tool name from structured fields or
   assert.equal(codexElicitationTool({ serverName: 'openwizard', _meta: { tool_name: 'browser_open' }, message: 'Confirm?' }), 'browser_open')
   assert.equal(codexElicitationTool({ serverName: 'openwizard', message: 'Confirm?' }), 'openwizard')
   assert.equal(codexElicitationTool({}), 'mcp')
+})
+
+test('codex: unread steer on Stop emits steerRefused; retry mid-draft emits retract; past reset window is ignored', async () => {
+  const dir = tempDir('ow-codex-fixes-')
+  const pastSec = Math.floor((Date.now() - 3_600_000) / 1000)
+  const futureSec = Math.floor((Date.now() + 2 * 86_400_000) / 1000)
+  const file = path.join(dir, 'script.jsonl')
+  const rows = [
+    { kind: 'header', cli: 'codex', cliVersion: 'test', model: 'm', recordedAt: '2026-01-01', transport: 'stdio', args: ['app-server'], scenario: 'script', notes: 'synthetic' },
+    { dir: 'in', dt: 0, line: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) },
+    { dir: 'out', dt: 0, line: JSON.stringify({ id: 1, result: { userAgent: 'codex/0.166.0' } }) },
+    { dir: 'in', dt: 0, line: JSON.stringify({ method: 'initialized' }) },
+    { dir: 'in', dt: 0, line: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'model/list', params: {} }) },
+    { dir: 'out', dt: 0, line: JSON.stringify({ id: 2, result: { data: [] } }) },
+    { dir: 'in', dt: 0, line: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'thread/start', params: {} }) },
+    { dir: 'out', dt: 0, line: JSON.stringify({ id: 3, result: { thread: { id: 'th-1' } } }) },
+    { dir: 'in', dt: 0, line: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'turn/start', params: {} }) },
+    { dir: 'out', dt: 0, line: JSON.stringify({ id: 4, result: { turn: { id: 'pt-1' } } }) },
+    { dir: 'out', dt: 0, line: JSON.stringify({ method: 'item/started', params: { threadId: 'th-1', item: { type: 'userMessage', id: 'u1', clientId: 't1' } } }) },
+    { dir: 'out', dt: 0, line: JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'th-1', itemId: 'a1', delta: 'Hel' } }) },
+    { dir: 'out', dt: 0, line: JSON.stringify({ method: 'error', params: { threadId: 'th-1', willRetry: true, error: { message: 'stream dropped' } } }) },
+    { dir: 'out', dt: 0, line: JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: 'th-1', itemId: 'a2', delta: 'Hello' } }) },
+    { dir: 'in', dt: 0, line: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'turn/steer', params: {} }) },
+    { dir: 'out', dt: 0, line: JSON.stringify({ id: 5, result: {} }) },
+    { dir: 'out', dt: 0, line: JSON.stringify({ method: 'account/rateLimits/updated', params: { rateLimits: { primary: { usedPercent: 100, resetsAt: pastSec }, secondary: { usedPercent: 100, resetsAt: futureSec } } } }) },
+    { dir: 'out', dt: 0, line: JSON.stringify({ method: 'turn/completed', params: { threadId: 'th-1', turn: { id: 'pt-1', status: 'interrupted' } } }) },
+    { dir: 'in', dt: 0, eof: true },
+    { kind: 'exit', code: 0, signal: null },
+  ]
+  fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n')
+  const c = setup(file)
+  const s = await c.open()
+  try {
+    await s.send({ turnId: 't1', deliveryIds: ['d1'], text: 'hi', level: 'ask' })
+    await c.until((e) => e.t === 'text' && e.delta === 'Hello')
+    await s.steer!({ turnId: 't1', deliveryIds: ['d2'], text: 'extra', level: 'ask' })
+    await c.until(ended)
+    const retractIdx = c.events.findIndex((e) => e.t === 'retract' && e.text === 'Hel')
+    assert.ok(retractIdx >= 0, 'abandoned draft retracted before retried text')
+    const lim = c.events.find((e) => e.t === 'limitInfo') as Extract<ProviderEvent, { t: 'limitInfo' }>
+    assert.equal(lim.resetsAt, futureSec * 1000, 'past reset window ignored in favour of future secondary window')
+    const srIdx = c.events.findIndex((e) => e.t === 'steerRefused')
+    const endIdx = c.events.findIndex((e) => e.t === 'end')
+    assert.ok(srIdx >= 0 && srIdx < endIdx, 'unread steer emitted steerRefused before end')
+    assert.deepEqual((c.events[srIdx] as Extract<ProviderEvent, { t: 'steerRefused' }>).deliveryIds, ['d2'])
+  } finally {
+    await c.done(s)
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
 })

@@ -44,6 +44,7 @@ export type ProviderEvent =
   | { t: 'finished'; what: string; failed?: true } // a command that outlived its turn ended, and the provider does not go on by itself (Codex)
   | { t: 'signal' } // hooks, status, thinking: proof of life only, never "acted"
   | { t: 'text'; delta: string }
+  | { t: 'retract'; text: string } // provider retried mid-answer and dropped an abandoned streamed draft
   // undoOutward (end only): the tool was denied and never ran, and no other outward tool of the turn did: acted_outward back to 0
   // A repeated 'start' for the same id updates it (input known later). denied: the person or the level said no.
   // output: the adapter cuts it to the last MAX.toolOutput bytes.
@@ -290,6 +291,7 @@ export interface Facts { // each call = one transaction
   acked(turnId: string, providerTurnId?: string): void
   sessionId(sessionRowId: string, nativeId: string): void // also started = 1
   text(turnId: string, chunk: string): void // one coalesced flush; the first creates the agent message
+  retract?(turnId: string, text: string): void // removes an abandoned streamed draft suffix before a retried reply
   tool(turnId: string, e: Extract<ProviderEvent, { t: 'tool' }>): void
   request(turnId: string, e: Extract<ProviderEvent, { t: 'request' }>): string // attention id
   answeredAhead(turnId: string, asked: { summary: string; detail?: unknown }): boolean // an approval the person need not see (ADR-058)

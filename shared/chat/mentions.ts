@@ -189,9 +189,16 @@ const LEAD = /^\s*(?:(?:[-*]|\d+\.)\s+)?[*_]*/
 /** Where one may open: a line, or a sentence of it ("Round 1 is done. @Name, do round 2"). */
 const OPENINGS = /\r?\n|(?<=[.!?…:]["'”’»)*_]*)[ \t]+(?=[*_]*@)/u
 
-/** Bots a bot reply hands work to: addressed at the start of a line or sentence, ignoring code, quotes and @paths. */
+/** "Grão — @Name, do you like it?": spoken to after a dash. Without the comma or colon the name is only talked about. */
+const AFTER_DASH = /[ \t][—–-][ \t]+(?=([*_]*)@)/gu
+
+/** Bots a bot reply hands work to: addressed at the start of a line or sentence or after a dash, ignoring code, quotes and @paths. */
 export function handoffMentions<T extends NamedBot>(text: string, bots: readonly T[]): T[] {
   const clean = text.replace(UNADDRESSED, (m) => ' '.repeat(m.length))
+    .replace(AFTER_DASH, (dash: string, bold: string, at: number, all: string) => {
+      const hit = botAt(all, at + dash.length + bold.length, bots)
+      return hit && /^[*_]*[,:]/.test(all.slice(hit.end, hit.end + 8)) ? '\n' : dash
+    })
   const out: T[] = []
   for (const part of clean.split(OPENINGS)) for (const bot of openingCalls(part.replace(LEAD, ''), bots)) pushUnique(out, bot)
   return out

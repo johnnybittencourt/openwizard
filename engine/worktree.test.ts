@@ -8,7 +8,7 @@ import test from 'node:test'
 import { HttpError, readJson, type RouteCtx } from './api.js'
 import { createActions } from './actions.js'
 import { bareOrigin, commit, cpHarness, git, gitEnv, rmTemp, snapshotGitState, tempRepo } from './gitkit.js'
-import { listWorktrees, worktreeRoutes } from './worktree.js'
+import { discard, listWorktrees, worktreeRoutes } from './worktree.js'
 import { worktreeDir } from './rows.js'
 
 async function kit() {
@@ -169,6 +169,25 @@ test('the other cut-off states: HEAD 0000000 with a .git that points nowhere, a 
     fs.rmSync(path.join(git(mine.body.cwd, 'rev-parse', '--absolute-git-dir'), 'commondir'))
     assert.equal((await k.post({ projectId: p.id, conversationId: id, text: 'segundo' })).status, 409)
     assert.equal(fs.readFileSync(path.join(mine.body.cwd, 'work.txt'), 'utf8'), 'the agent work\n')
+  } finally {
+    await k.h.close()
+    rmTemp(repo)
+  }
+})
+
+test('a copy taken back goes whole, also when Git holds on to it; its branch goes only with it', async () => {
+  const k = await kit()
+  const repo = tempRepo({ files: { 'a.txt': 'a\n' }, commit: true })
+  try {
+    const p = k.project(repo, 'proj-discard1', 'Site')
+    const { cwd, branch, made } = (await k.post({ projectId: p.id, conversationId: 'conv-00000009', text: 'um' })).body
+    git(repo, 'worktree', 'lock', cwd)
+    await discard(k.ctx, repo, cwd, branch, made)
+    assert.equal(fs.existsSync(cwd), false)
+    assert.doesNotMatch(git(repo, 'worktree', 'list'), /um/)
+    assert.equal(git(repo, 'branch', '--list', branch), '')
+    await discard(k.ctx, repo, repo, 'x')
+    assert.ok(fs.existsSync(path.join(repo, 'a.txt')), 'only ever a copy of ours')
   } finally {
     await k.h.close()
     rmTemp(repo)

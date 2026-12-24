@@ -307,6 +307,20 @@ test('terminal_send follows conversation access level and terminal_read returns 
   assert.ok(readRes.lines.at(-1)?.includes('<redacted>'))
 })
 
+test('terminal_send never runs a program planted in the project', { skip: process.platform !== 'win32' }, async (t) => {
+  const s = await setup(t)
+  write(s.repoDir, 'git.cmd', '@echo PLANTED\r\n')
+  write(s.repoDir, 'build.cmd', '@echo BUILT\r\n')
+  const key = 'NoDefaultCurrentDirectoryInExePath', was = process.env[key]
+  delete process.env[key] // some shells already set it, which would hide the defect
+  t.after(() => { if (was !== undefined) process.env[key] = was })
+  const send = async (command: string, chat = 'c-full') => (JSON.parse((await s.req('POST', `/api/conversations/${chat}/agent/terminal-send`, { command })).body) as { output: string }).output
+  const status = await send('git status', 'c-ask') // reading asks nothing, so nobody would have seen it
+  assert.match(status, /On branch main/)
+  assert.doesNotMatch(status, /PLANTED/)
+  assert.match(await send('.\\build.cmd'), /BUILT/, "the project's own script still runs by its path")
+})
+
 test('notes_read and notes_append: proposal approval in ask mode, direct append in full mode', async (t) => {
   const s = await setup(t)
   writeNotepad(s.dir, 'c-ask', 'Initial note\n')
@@ -780,6 +794,11 @@ test('delegate_task in its own copy: a branch of the coordinator\'s own, told to
   }
   git(s.repoDir, 'branch', `${one.branch!.split('/')[0]}/late`) // the person's, at the same commit: taken for the copy, never deleted with it
   was[1] = git(s.repoDir, 'branch', '--list')
+  // Stopped by the person, its AI still winding down: over as well.
+  during(() => s.db.prepare(`UPDATE turns SET state = 'stopping' WHERE conversation_id = 'c-ask'`).run())
+  assert.equal((await ask('c-ask', { agent: 'Ana', title: 'Late', ownCopy: true })).error, 'turn_ended')
+  assert.deepEqual(left(), was)
+  s.db.prepare(`UPDATE turns SET state = 'running' WHERE conversation_id = 'c-ask'`).run()
   during(() => s.db.prepare(`UPDATE turns SET state = 'interrupted', ended_at = 1 WHERE conversation_id = 'c-ask'`).run())
   const late = ask('c-ask', { agent: 'Ana', title: 'Late', ownCopy: true })
   const ended = await late
@@ -790,6 +809,16 @@ test('delegate_task in its own copy: a branch of the coordinator\'s own, told to
   const gone = ask('c-full', { agent: 'Ana', title: 'Gone', ownCopy: true })
   assert.equal((await gone).status, 400)
   s.db.prepare(`UPDATE agents SET archived_at = NULL`).run()
+  assert.deepEqual(left(), was)
+
+  // Not for a guest: neither a task done by their AI, on their computer, nor one they asked ours for.
+  s.db.exec(`INSERT INTO devices (id, name, role, session_hash, created_at, last_seen_at) VALUES ('gd', 'Maria', 'member', 'h', 0, 0);
+    INSERT INTO shares (id, kind, target_id, scopes, created_at) VALUES ('s1', 'project', 'p1', '["view","chat","run"]', 0);
+    INSERT INTO share_people (id, share_id, name, device_id, joined_at) VALUES ('maria', 's1', 'Maria', 'gd', 0);
+    UPDATE agents SET peer_person_id = 'maria' WHERE name = 'Ana'`)
+  assert.equal((await ask('c-full', { agent: 'Ana', title: 'Guest', ownCopy: true })).error, 'no_copy')
+  s.db.exec(`UPDATE agents SET peer_person_id = NULL; UPDATE messages SET author_device_id = 'gd' WHERE conversation_id = 'c-ask'`)
+  assert.equal((await ask('c-ask', { agent: 'Ana', title: 'Guest', ownCopy: true })).error, 'no_copy')
   assert.deepEqual(left(), was)
 
   // A folder with no repository: refused before any chat is made.

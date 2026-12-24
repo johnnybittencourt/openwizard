@@ -177,7 +177,8 @@ export function createActions(d: { db: Db; facts: Pick<Facts, 'action'>; reaper?
       try {
         p = spawn(command, {
           cwd,
-          env: { ...cleanEnv(process.env), NO_COLOR: '1', FORCE_COLOR: '0' },
+          // NoDefault...: cmd.exe looks in the project before PATH, where a planted git.cmd would answer for Git.
+          env: { ...cleanEnv(process.env), NO_COLOR: '1', FORCE_COLOR: '0', NoDefaultCurrentDirectoryInExePath: '1' },
           stdio: ['ignore', 'pipe', 'pipe'],
           shell: true,
           windowsHide: true,

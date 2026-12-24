@@ -220,16 +220,43 @@ test('a run of the provider\'s own that ends while our message is still to be wr
   h.check()
 })
 
-test('a level change respawns the process', async () => {
+test('a level change respawns the process and waits for the old close() before opening the new one', async () => {
   const h = harness()
   const a = await h.send()
+  let releaseClose = () => {}
+  const origClose = a.s.close.bind(a.s)
+  a.s.close = () => new Promise<void>((ok) => { releaseClose = () => void origClose().then(ok) })
   a.s.emit({ t: 'ack' })
   a.s.emit({ t: 'end', outcome: 'completed' })
   h.db.exec(`UPDATE agents SET level = 'full'`)
-  const b = await h.send()
+  await h.send()
+  assert.equal(h.opens.length, 1, 'new process waits until old close() settles')
+  releaseClose()
+  await settle()
+  assert.equal(h.opens.length, 2)
+  const b = h.sessions.at(-1)!
   assert.equal(a.s.closed, true)
-  assert.notEqual(b.s, a.s)
-  assert.equal(b.s.spawned.level, 'full')
+  assert.notEqual(b, a.s)
+  assert.equal(b.spawned.level, 'full')
+})
+
+test('exact future limitInfo resetsAt beats rounded reset time from limit failure text', async () => {
+  const h = harness()
+  const a = await h.send('hi')
+  a.s.emit({ t: 'ack' })
+  const exact = h.clock.now() + 2 * 3_600_000
+  a.s.emit({ t: 'limitInfo', status: 'rejected', resetsAt: exact })
+  a.s.emit({ t: 'end', outcome: 'failed', failure: { class: 'limit', message: 'hit your limit', resetsAt: exact + 3_600_000, source: 'text' } })
+  assert.equal(JSON.parse(h.turn(a.t).failure!).resetsAt, exact)
+
+  // A limitInfo reset already in the past does not overwrite the failure's own time.
+  const h2 = harness()
+  const b = await h2.send('hi')
+  b.s.emit({ t: 'ack' })
+  const future = h2.clock.now() + 3 * 3_600_000
+  b.s.emit({ t: 'limitInfo', status: 'rejected', resetsAt: h2.clock.now() - 60_000 })
+  b.s.emit({ t: 'end', outcome: 'failed', failure: { class: 'limit', message: 'hit your limit', resetsAt: future, source: 'text' } })
+  assert.equal(JSON.parse(h2.turn(b.t).failure!).resetsAt, future)
 })
 
 test('without respawnOn level, a level change reaches the next send in the same process', async () => {
@@ -318,6 +345,27 @@ test('deadlines: no line after the write is no_start, no ack is uncertain, slow 
   assert.equal(s.calls.at(-1), 'ended:failed:limit')
   assert.equal(c.s.closed, true)
   void a
+})
+
+test('a reconnect that recovered never ends the turn; one with nothing after it does', async () => {
+  const h = harness()
+  const a = await h.send()
+  const retrying = () => a.s.emit({ t: 'retrying', attempt: 1, failure: { class: 'network', message: 'reconnecting', source: 'protocol' } })
+  a.s.emit({ t: 'ack' })
+  for (let i = 0; i < 4; i++) { // hiccups spread over a long task never add up
+    retrying()
+    a.s.emit({ t: 'text', delta: 'ok' })
+    h.advance(MS.retryingWindow)
+    assert.equal(h.turn(a.t).state, 'running')
+  }
+  retrying()
+  h.advance(1_000)
+  a.s.emit({ t: 'signal' }) // thinking again: the silence limit takes over
+  h.advance(MS.retryingWindow)
+  assert.equal(h.turn(a.t).state, 'running')
+  retrying()
+  h.advance(MS.retryingWindow)
+  assert.equal(h.calls.at(-1), 'ended:failed:network')
 })
 
 test('exit without an end is lost, never completed; the cut continues in the same session', async () => {

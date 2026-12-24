@@ -31,7 +31,7 @@ const CODES: Record<string, FailureClass> = {
 }
 const TEXT: [RegExp, FailureClass][] = [
   [/credit balance|insufficient[_ ]quota|payment required|out of credits?\b/i, 'billing'],
-  [/usage limit|hit your (usage )?limit|(?<!rate )limit reached|free (tier|usage) (limit|exceeded)|quota exceeded/i, 'limit'],
+  [/usage limit|hit your (?:(?!rate )[\w-]+ ){0,3}limit|(?<!rate )limit reached|free (tier|usage) (limit|exceeded)|quota (exceeded|reached)|exhausted your (quota|capacity)/i, 'limit'],
   [/rate[_ ]limit|too many requests|overloaded|\b(429|529)\b/i, 'rate'],
   [/\/login|not logged in|log ?in (again|required)|unauthori[sz]ed|authentication|invalid (api )?key|token (has )?expired|oauth/i, 'auth'],
   [/prompt is too long|context (length|window)|maximum context|too many tokens/i, 'context_overflow'],
@@ -48,7 +48,8 @@ const byText = (s: string): FailureClass | null => TEXT.find(([re]) => re.test(s
 
 function byStatus(s: number, text: string): FailureClass | null {
   const t = byText(text)
-  if (s === 401 || s === 403) return 'auth'
+  if (s === 401) return 'auth'
+  if (s === 403) return t ?? 'auth'
   if (s === 402) return 'billing'
   if (s === 429) return t === 'limit' || t === 'billing' ? t : 'rate'
   if (s === 529) return 'rate'
@@ -120,7 +121,7 @@ const RATE_LADDER = [1, 5, 25, 60].map((m) => m * MIN)
 export function restFor(f: Failure, t: Target, now: number, prev?: Pick<Rest, 'reason' | 'strikes'> | null): Rest | null {
   const strikes = prev && (prev.reason === 'rate' || prev.reason === 'network') ? prev.strikes + 1 : 1
   const plan: Partial<Record<FailureClass, [boolean, number]>> = { // [whole account, until]
-    limit: [true, (f.resetsAt ?? now + HOUR) + 30_000],
+    limit: [!/hit your (?:[\w-]+ )*(?:opus|sonnet|haiku|fable)\b/i.test(f.message), (f.resetsAt ?? now + HOUR) + 30_000],
     billing: [true, now + 6 * HOUR],
     no_start: [true, now + 5 * MIN],
     rate: [false, now + RATE_LADDER[Math.min(strikes, RATE_LADDER.length) - 1]!],
