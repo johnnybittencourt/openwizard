@@ -77,7 +77,16 @@ On a server of your own, the browser in the panel uses its own sessions: the sit
 
 The pairing link also opens directly in a web browser (computer or phone): confirm the name of the device and click **Connect this device**.
 
-To invite someone or pair another device, open the server in the app and go to **Settings > People and devices > Sharing**: **Invite person** creates a **member** link, and **Generate pairing link** creates an **owner** link. From the server's terminal: `openwizard pair --role member` or `--role owner`.
+### Share a project
+
+To work with someone else, share just the project: they do not see your other projects, accounts or settings. In **Settings > People and devices**, pick the project under **New share**, make the invite and send the link.
+
+- **From a server:** with `--public-url` on your own domain with HTTPS, they join from any network, at any time, in the app or the browser. If the address is a Tailscale one, they need access to your Tailscale network. The project must be on the server.
+- **From your computer, on the same network or VPN:** turn on **Allow on my network** before making the invite. They need the app, and your computer needs to stay on. If its address on the network changes, make another invite.
+
+### Give access to the whole server
+
+A paired device reaches every project on the server. Use it for your own devices, or for people you trust with everything on it. From the server's terminal: `openwizard pair --role member` or `--role owner`.
 
 **Owner and member:** members talk to the agents and use projects, notes and routines, but they do not manage devices or touch the sign-ins and secrets in **Your AIs** and **Connectors**.
 

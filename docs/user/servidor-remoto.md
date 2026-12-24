@@ -77,7 +77,16 @@ Num servidor seu, o navegador do painel funciona com sessões próprias: os site
 
 O link de pareamento também abre direto num navegador (computador ou celular): confirme o nome do aparelho e clique em **Conectar este aparelho**.
 
-Para convidar alguém ou parear outro aparelho, abra o servidor no app e vá em **Configurações > Pessoas e aparelhos > Compartilhar**: **Convidar pessoa** gera um link de **membro**; **Gerar link de pareamento** gera um de **dono**. Pelo terminal do servidor: `openwizard pair --role member` ou `--role owner`.
+### Compartilhar um projeto
+
+Para trabalhar com outra pessoa, compartilhe só o projeto: ela não vê os outros projetos, as contas nem as configurações. Em **Configurações > Pessoas e aparelhos**, escolha o projeto em **Novo compartilhamento**, gere o convite e mande o link.
+
+- **De um servidor:** com `--public-url` num domínio seu com HTTPS, a pessoa entra de qualquer rede, a qualquer hora, pelo app ou pelo navegador. Se o endereço for do Tailscale, ela precisa ter acesso à sua rede do Tailscale. O projeto precisa estar no servidor.
+- **Do seu computador, na mesma rede ou VPN:** ligue **Permitir na minha rede** antes de gerar o convite. A pessoa precisa do app, e o seu computador precisa ficar ligado. Se o endereço dele na rede mudar, gere outro convite.
+
+### Dar acesso ao servidor inteiro
+
+Um aparelho pareado acessa todos os projetos do servidor. Use para os seus aparelhos, ou para quem você confia tudo o que está nele. Pelo terminal do servidor: `openwizard pair --role member` ou `--role owner`.
 
 **Dono vs. membro:** membros conversam com os agentes e usam projetos, notas e rotinas, mas não gerenciam aparelhos nem mexem em logins e segredos em **Suas IAs** e **Conectores**.
 

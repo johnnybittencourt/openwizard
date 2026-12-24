@@ -89,6 +89,16 @@ export const en = {
     ],
     source: "See the code on GitHub",
   },
+  join: {
+    title: "Shared project | OpenWizard",
+    heading: "You were invited to a project",
+    sub: "Open it in OpenWizard. You need to be on the same network or VPN as whoever invited you.",
+    open: "Open in OpenWizard",
+    noApp: "Don't have the app?",
+    install: "Download it",
+    again: "and then open this link again.",
+    bad: "This invite link is incomplete. Ask for it again and open the whole link.",
+  },
   download: {
     title: "Download OpenWizard for Windows and macOS",
     heading: "Download",

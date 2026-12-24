@@ -90,6 +90,16 @@ export const ptBR: Messages = {
     ],
     source: "Ver o código no GitHub",
   },
+  join: {
+    title: "Projeto compartilhado | OpenWizard",
+    heading: "Você foi convidado para um projeto",
+    sub: "Abra no OpenWizard. Você precisa estar na mesma rede ou VPN de quem convidou.",
+    open: "Abrir no OpenWizard",
+    noApp: "Ainda não tem o app?",
+    install: "Baixe aqui",
+    again: "e depois abra este link de novo.",
+    bad: "Este link de convite está incompleto. Peça de novo e abra o link inteiro.",
+  },
   download: {
     title: "Baixe o OpenWizard para Windows e macOS",
     heading: "Baixar",

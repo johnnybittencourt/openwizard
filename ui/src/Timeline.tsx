@@ -7,6 +7,7 @@ import { parseMentions } from '../../shared/chat/mentions.js'
 import { parse, plainText } from '../../shared/chat/markdown.js'
 import { applyToolVisibility, unfoldsFor, type ToolVisibility } from '../../shared/chat/visibility.js'
 import { useSetting } from './settingsStore.js'
+import { guestMessage } from '../../shared/guestMessage.js'
 import { clockStyle, dur, hhmm, noticeVars, rows, type Row, type TurnRow } from '../../shared/chat/rows.js'
 import { resolveTurnAuthor } from '../../shared/chat/turnAuthor.js'
 import { canRetry, keep as keepEqual, RETRY_MS, type Conv, type Pending } from '../../shared/chat/reduce.js'
@@ -46,7 +47,7 @@ type Wait = { rewind: Key | null; fork: Key | null }
 type ChannelAgentInfo = { name: string; shape: number; color: number; expr: BotExpr; isLeader: boolean }
 type Ctx = { convId: string; agent: AgentView | null; agentsById: ReadonlyMap<string, AgentView>; cwd: string; provider: string; queue: QueueItemView[]; turnIds: string[]
   wait: Wait; onRewind(m: MessageView): void; onImage(img: { src: string; file: AttachmentView }): void; isLeader: boolean; isAgentLeader(a: AgentView | null): boolean; channelAgents: readonly ChannelAgentInfo[]
-  multiAuthor: boolean; viewerDeviceId: string | null; renderAuthor?: (m: MessageView) => ReactNode; timeFormat: unknown /* the rows write times */ }
+  multiAuthor: boolean; viewerDeviceId: string | null; people: People | null; renderAuthor?: (m: MessageView) => ReactNode; timeFormat: unknown /* the rows write times */ }
 const OPEN_QUEUE = new Set(['queued', 'starting', 'running'])
 function waitOf(c: Conv | undefined): Wait {
   const working = !!c?.turn
@@ -173,11 +174,18 @@ function List({ convId }: { convId: string }) {
   const agentsById = useMemo(() => new Map((agents ?? []).map((a) => [a.id, a])), [agents])
   const isAgentLeader = useCallback((a: AgentView | null) =>
     !!a && ((Array.isArray(channel?.members) && a.id === entry?.agentId) || leads(a.id)), [channel, entry?.agentId, leads])
-  const renderAuthor = useMemo(() => multiAuthor ? (m: MessageView) => <PersonAuthor m={m} viewerDeviceId={viewerDeviceId} /> : undefined, [multiAuthor, viewerDeviceId])
+  // A project with guests says who wrote each message; so does a chat a guest wrote in, after they left.
+  const guest = state?.caller?.guest
+  const myName = String(useSetting('displayName') ?? '').trim()
+  const withPeople = !!guest || !!state?.sharing?.people.some((p) => p.targetId === entry?.projectId) || !!conv?.messages.some((m) => m.author === 'person' && guestMessage(m.text))
+  const owner = guest ? guest.owner ?? '' : myName
+  const people = useMemo(() => (withPeople ? { owner, me: guest?.name ?? null } : null), [withPeople, owner, guest?.name])
+  const renderAuthor = useMemo(() => people ? (m: MessageView) => <SharedAuthor m={m} people={people} />
+    : multiAuthor ? (m: MessageView) => <PersonAuthor m={m} viewerDeviceId={viewerDeviceId} /> : undefined, [people, multiAuthor, viewerDeviceId])
   const ctx = useRef<Ctx | null>(null)
   const x = ctx.current = keepEqual<Ctx>(ctx.current, { convId, agent, agentsById, cwd: entry?.cwd ?? '', provider: agent?.provider ? PROVIDER_NAMES[agent.provider] : '', queue: conv?.queue ?? [],
     turnIds: list.flatMap((r) => (r.k === 'turn' ? [r.id] : [])), wait: waitOf(conv), onRewind: setRewinding, onImage: setViewing, isLeader, isAgentLeader, channelAgents,
-    multiAuthor, viewerDeviceId, renderAuthor, timeFormat })
+    multiAuthor, viewerDeviceId, people, renderAuthor, timeFormat })
   const cwd = x.cwd
   const openLink = useMemo(() => (p: string) => { openChatTarget({ convId, cwd, target: p }) }, [convId, cwd])
   const mdTargetCtx = useMemo(() => ({ convId, cwd }), [convId, cwd])
@@ -284,7 +292,7 @@ function List({ convId }: { convId: string }) {
   const card = (w: ConversationEntry) => <SubagentCard key={`w:${w.id}`} w={w} />
   let body
   if (!shown) body = <div className="tl-skels" role="status" aria-label={t('tl.loading')}>{[40, 70, 55].map((w) => <div key={w} className="tl-skel" style={{ width: `${w}%` }} />)}</div>
-  else if (!list.length) body = usable === false
+  else if (!list.length) body = usable === false && !state?.caller?.guest // whose AIs those are, a guest cannot fix
     ? (
       <div className="tl-empty-wrap">
         <EmptyState
@@ -596,6 +604,23 @@ function PersonAuthor({ m, viewerDeviceId }: { m: MessageView | null; viewerDevi
   )
 }
 
+type People = { owner: string; me: string | null /* the guest looking; null: the owner */ }
+/** In a shared project: the name of who wrote it and whether they own the project or were invited, the same for everyone. */
+function SharedAuthor({ m, people }: { m: MessageView | null; people: People }) {
+  const t = useT()
+  const g = m && guestMessage(m.text)
+  const guest = g ? g.name : m ? null : people.me // a message still going out is the viewer's
+  const role = t(g?.approved ? 'share.role.guestSent' : guest !== null ? 'share.role.guest' : 'share.role.owner')
+  const name = guest ?? people.owner
+  return (
+    <div className="tl-person-author" data-testid="msg-author" data-role={guest !== null ? 'guest' : 'owner'}>
+      <span className="tl-person-avatar" style={{ background: `var(--agent-${hashAgentColor(name || role)})` }} aria-hidden="true">{authorInitials(name || role)}</span>
+      {name && <strong>{name}</strong>}
+      <span>{role}</span>
+    </div>
+  )
+}
+
 function MessageAttachment({ file, onOpen }: { file: AttachmentView; onOpen(img: { src: string; file: AttachmentView }): void }) {
   const t = useT()
   const { src: thumb, loading } = useAttachmentPreviewState(file.id, isImageFile(file.name, file.mime), undefined, file.missing)
@@ -628,7 +653,7 @@ function Person({ m, p, cont, start, steered, x }: { m: MessageView | null; p: P
   const raw = m?.text ?? p!.text
   // Another chat's agent wrote this (our MCP send_to_chat/ask_chat): a "do chat X" label, the message without its header.
   const from = /^\[Do chat "(.*)"\]\n/.exec(raw)
-  const sent = from ? raw.slice(from[0].length) : raw
+  const sent = from ? raw.slice(from[0].length) : guestMessage(raw)?.text ?? raw
   // Line comments go to the agent as plain text before the message; here they read as comments (file, lines, note).
   const { text, comments } = useMemo(() => fromSent(sent), [sent])
   const files = m?.attachments ?? p!.attachments
@@ -639,6 +664,8 @@ function Person({ m, p, cont, start, steered, x }: { m: MessageView | null; p: P
     <div className="tl-row tl-person" data-cont={cont || undefined} data-testid="msg-person">
       {from ? (
         <p className="tl-from" data-testid="msg-from">{t('tl.fromChat', { chat: from[1]! })}</p>
+      ) : x.people ? (
+        (!cont || !m) && <SharedAuthor m={m} people={x.people} />
       ) : x.multiAuthor ? (
         <PersonAuthor m={m} viewerDeviceId={x.viewerDeviceId} />
       ) : null}
@@ -860,9 +887,9 @@ function openAgentFile(x: Pick<Ctx, 'convId' | 'cwd'>, target: string, turnId?: 
   openChatTarget({ convId: x.convId, cwd: x.cwd, target, ...(turnId ? { turnId } : {}) })
 }
 
-/** Sends the person's text again as a new message (new messageId). */
+/** Sends the person's text again as a new message (new messageId). A guest's keeps their name: the engine adds it back to what a guest sends. */
 const agentSend = (x: Ctx, m: MessageView) =>
-  void Promise.resolve(send({ convId: x.convId, agentId: x.agent?.id ?? '', text: m.text, attachments: m.attachments })).catch(() => {})
+  void Promise.resolve(send({ convId: x.convId, agentId: x.agent?.id ?? '', text: appNow().state?.caller?.guest ? guestMessage(m.text)?.text ?? m.text : m.text, attachments: m.attachments, again: m.id })).catch(() => {})
 
 function Actions({ m, mine, start, x }: { m: MessageView; mine?: boolean; start?: boolean; x: Ctx }) {
   const t = useT()
@@ -873,7 +900,7 @@ function Actions({ m, mine, start, x }: { m: MessageView; mine?: boolean; start?
   const busy = m.status === 'streaming'
   const isReading = reading?.convId === x.convId && reading.messageId === m.id
   const why = busy ? t('tl.waitReply') : undefined
-  const copy = () => navigator.clipboard.writeText(m.text).then(() => (setCopied(true), setTimeout(() => setCopied(false), 1500)),
+  const copy = () => navigator.clipboard.writeText(guestMessage(m.text)?.text ?? m.text).then(() => (setCopied(true), setTimeout(() => setCopied(false), 1500)),
     () => toast({ key: 'common.copyFailed' }))
   const del = () => {
     document.activeElement?.closest<HTMLElement>('.tl')?.focus() // the row goes away: keep the keyboard in the timeline
@@ -894,7 +921,7 @@ function Actions({ m, mine, start, x }: { m: MessageView; mine?: boolean; start?
     const scope = appNow().state?.conversations.find((c) => c.id === x.convId)?.projectId ?? 'geral'
     try {
       const r = await api('/api/brain/save', { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ scope, title: t('brain.saveTitle'), text: picked || m.text }) })
+        body: JSON.stringify({ scope, title: t('brain.saveTitle'), text: picked || (guestMessage(m.text)?.text ?? m.text) }) })
       const b = (await r.json().catch(() => ({}))) as { path?: string; error?: string }
       if (r.ok && b.path) toast({ key: 'brain.savedTo', vars: { note: b.path } })
       else toast({ key: null, text: b.error ?? t('error.fallback') })

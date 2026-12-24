@@ -2123,6 +2123,34 @@ test("an untrusted folder changes the start of the person's own Claude, not of a
   }
 })
 
+test("a guest's AI that fails never pauses the owner's AIs of the same kind, nor the other way round", (t) => {
+  const s = setup(t)
+  s.base()
+  s.ok('agent.create', { agentId: 'bia', name: 'Bia', provider: 'claude', persona: JSON.stringify({ role: 'design' }) })
+  s.db.exec(`UPDATE agents SET peer_person_id = 'maria', model = (SELECT model FROM agents WHERE id = 'a1') WHERE id = 'bia'`)
+  s.ok('conversation.create', { conversationId: 'g1', agentId: 'bia' })
+  const pump = () => schedulePump(s.db, s.clock)
+  const last = (id: string) => s.row<Delivery>('SELECT * FROM deliveries WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1', id)
+  const fail = (conversationId: string, cls: 'limit' | 'network', n: number) => {
+    s.ok('message.send', { conversationId, messageId: `${conversationId}-${n}`, text: 'oi' })
+    const c = s.start(conversationId)
+    s.f.ended(c.turnId, { outcome: 'failed', failure: { class: cls, message: 'x', source: 'protocol', ...(cls === 'limit' && { resetsAt: s.clock.now() + 3_600_000 }) } })
+    return c
+  }
+  for (const [n, cls] of (['limit', 'network'] as const).entries()) {
+    const c = fail('g1', cls, n)
+    assert.deepEqual(s.rows('SELECT * FROM rests'), [], cls)
+    assert.deepEqual([last('g1').state, last('g1').hold_reason], ['failed', null], 'said at once, not a message that waits in silence')
+    if (n === 0) assert.doesNotMatch(c.open.systemPrompt, /read_chat|list_chats|delegate_task/, 'none of the tools it has not got')
+  }
+  // The owner's own limit: hers still answers.
+  fail('c1', 'limit', 9)
+  assert.equal(s.rows('SELECT * FROM rests').length, 1)
+  s.ok('message.send', { conversationId: 'g1', messageId: 'g1-ok', text: 'oi' })
+  pump()
+  assert.equal(last('g1').state, 'starting')
+})
+
 test('a share guest: turns their words start run at ask, their AI only reaches their own bots, and gets nothing of the owner\'s memory', async (t) => {
   const s = setup(t, { caps: { codex: { steer: 'native' } } })
   const persona = JSON.stringify({ role: 'helper' })

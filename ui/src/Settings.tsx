@@ -576,13 +576,13 @@ function PageBody({ slug, sub, isOwner }: { slug: string; sub?: string; isOwner:
       <div className="content" data-testid="set-sharing">
         <h2 className="sr-only">{t(tabKey(slug))}</h2>
         <SettingsIntro what={t('sp.share.intro')} how={t('sp.share.how')} testid="sharing-intro" />
+        <Sections page="compartilhar" />
         <Sharing />
         <section data-testid="set-devices">
           <h3 className="group-title">{t('team.title')}</h3>
           <p className="muted page-desc">{t('team.desc')}</p>
           <Devices />
         </section>
-        <Sections page="compartilhar" />
       </div>
     )
     case 'servidores': return <div className="content" data-testid="set-servers"><h2 className="sr-only">{t(tabKey(slug))}</h2><Servers /></div>

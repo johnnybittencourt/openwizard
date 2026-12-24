@@ -4,6 +4,20 @@ Formato inspirado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)
 
 ## [Não lançado]
 
+## [1.1.2] - 2026-12-24
+
+- Compartilhar um projeto na mesma rede ou VPN, sem servidor: **Permitir na minha rede** em **Configurações > Pessoas e aparelhos**, desligado por padrão. O computador de quem compartilha só escuta enquanto a opção está ligada e há algo compartilhado.
+- O link do convite abre uma página que leva ao app, direto no projeto. A página não recebe o código: ele fica depois do `#`.
+- Os chats compartilhados mostram o nome de quem escreveu e se é o dono do projeto ou um convidado. O projeto compartilhado tem **Voltar aos meus projetos**.
+- Memória por projeto: o que uma IA lembra em um projeto, na memória pessoal ou na do bot, só aparece nos chats dele. A própria IA separa: o que é sobre a pessoa vale em todos. Para corrigir, **Usar em todos os projetos** na tela de memória. O que já estava salvo continua valendo em todos.
+- **Seu nome** também fica na tela de compartilhamento. Quem já entrou vê a mudança.
+- Um convidado que chama um bot da equipe com `@` recebe a resposta desse bot. Antes, quem respondia era a IA do chat.
+- Segurança: a resposta a um convidado não traz mais a pasta do projeto. A retransmissão local limita conexões, tamanho das mensagens, volume por convidado e origem.
+- Segurança: um pedido de convidado não consegue mais esconder outro dentro dele, e uma conexão interrompida no meio não derruba mais o app.
+- Segurança: cada projeto compartilhado abre em um endereço só dele, sem dividir cookies com o app local nem com outros compartilhamentos. A tela de entrar mostra para onde o convite leva, e a entrada não segue redirecionamentos.
+- Segurança: **Tentar de novo** na mensagem de um convidado mantém o nome e os limites dele.
+- Segurança: uma IA não assina uma memória como se fosse a pessoa, nem passa a frente do que a pessoa escreveu. O limite de memórias é por projeto.
+
 ## [1.1.1] - 2026-12-23
 
 - Segurança: o que a IA digita em uma página (senha, token, código) não é mais gravado no histórico, nas aprovações nem nos eventos; o que versões anteriores gravaram é apagado do banco ao abrir. Cópias de segurança antigas ficam como estão.

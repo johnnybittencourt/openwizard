@@ -2,6 +2,7 @@
 // no node types and nothing from engine/, because the UI compiles this file too. engine/model.ts re-exports it.
 import type { Lang } from './i18n/index.js'
 import type { NotifyTarget, NotifyWhen } from './routineNotify.js'
+import { guestMessage } from './guestMessage.js'
 
 export type ProviderId = 'claude' | 'codex' | 'opencode' | 'gemini' | 'openai'
   | 'cursor' | 'copilot' | 'grok' | 'kiro' | 'antigravity' | 'qwen' | 'goose' | 'auggie' | 'droid' // ACP CLIs
@@ -336,7 +337,8 @@ export type ShareAuditView = { id: number; at: number; actor: string; action: Sh
 export type ShareView = { id: string; kind: ShareKind; targetId: string; title: string; scopes: ShareScope[]; createdAt: number
   people: SharePersonView[]; invites: { expiresAt: number }[] /* links not yet used */; pending: ShareRequestView[] }
 /** What a guest's own session can do: one person, one share. */
-export type GuestView = { personId: string; name: string; shareId: string; kind: ShareKind; targetId: string; title: string; scopes: ShareScope[] }
+export type GuestView = { personId: string; name: string; shareId: string; kind: ShareKind; targetId: string; title: string; scopes: ShareScope[]
+  owner?: string /* the owner's name, '' when they set none */ }
 /** People in the shares, for the Team org chart and the offline lines (owner and guests see it). */
 export type SharePeopleView = { personId: string; name: string; shareId: string; kind: ShareKind; targetId: string; peer: 'online' | 'offline' | 'none' }
 /** This machine's AIs linked to someone else's share (the other side of a peer link). */
@@ -446,8 +448,11 @@ export type EventStream = `conv:${string}` | 'engine'
 export type AnyEvent = { [K in EventType]: { seq: number; stream: EventStream; type: K; at: number
   data: EventData[K] & { commandId?: string } } }[EventType]
 /** Sidebar preview: the "from chat X" header and Markdown marks dropped, whitespace collapsed, 120 chars. Engine and UI share it so a refetch never changes the row. */
-export const previewOf = (text: string): string =>
-  text.replace(/^\[(?:Do chat|Delegado por) "[^\n]*"\]\n/, '').replace(/^\s*(?:#{1,6}|>|[-*+]|\d+\.)\s+/gm, '').replace(/`+|\*\*|__|~~/g, '').replace(/\s+/g, ' ').trim().slice(0, 120)
+export function previewOf(raw: string): string {
+  raw = raw.slice(0, 1000) // 120 are shown; headers inside headers or endless blank lines would cost much more
+  const g = guestMessage(raw)
+  return (g ? `${g.name}: ${previewOf(g.text)}` : raw).replace(/^\[(?:Do chat|Delegado por) "[^\n]*"\]\n/, '').replace(/^\s*(?:#{1,6}|>|[-*+]|\d+\.)\s+/gm, '').replace(/`+|\*\*|__|~~/g, '').replace(/\s+/g, ' ').trim().slice(0, 120)
+}
 
 /** Images by mime or extension (the engine sees only the name). */
 export const isImageFile = (name: string, mime?: string): boolean =>

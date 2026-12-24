@@ -5,7 +5,7 @@ import { useSyncExternalStore } from 'react'
 import { BRAND } from '../../shared/brand.js'
 import { DEF_BY_KEY, pick, validSetting, type SettingValue, type Values } from '../../shared/settings.js'
 import { clockStyle } from '../../shared/chat/rows.js'
-import { command, getJson } from './engine.js'
+import { command, getJson, postJson } from './engine.js'
 import { restoreToken } from './themes.js'
 import type { ImportSettingsResult, ImportStatus } from '../../shared/import.js'
 import { adoptImported, setNotify } from './prefs.js'
@@ -140,10 +140,19 @@ function setClient(key: string, v: SettingValue | undefined): void {
 }
 
 /** Sets a setting (undefined = back to the default). Environment settings go to the engine; false when it refused. */
+/** Who already joined a project of this person sees the new name too. */
+async function tellShares(name: string): Promise<void> {
+  const r = await getJson<{ shares?: { id: string }[] }>('/api/shares').catch(() => null)
+  await Promise.all((r?.body?.shares ?? []).map((x) => postJson(`/api/shares/${encodeURIComponent(x.id)}/owner`, { name })))
+}
 export async function setSetting(key: string, v: SettingValue | undefined): Promise<boolean> {
   const d = DEF_BY_KEY.get(key)
   if (!d || (v !== undefined && !validSetting(key, v))) return false
-  if (d.scope === 'client') return setClient(key, v), true
+  if (d.scope === 'client') {
+    setClient(key, v)
+    if (key === 'displayName') await tellShares(String(v ?? ''))
+    return true
+  }
   const r = await command('settings.update', { prefs: { [key]: v ?? d.def } })
   return !!r?.ok
 }

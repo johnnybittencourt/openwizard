@@ -10,6 +10,8 @@ import { say } from '../say.js'
 export const PERSONAL_MEMORY_CAP = 200
 export const BOT_MEMORY_CAP = 100
 export const DEFAULT_MEMORY_CAP = PERSONAL_MEMORY_CAP
+/** The scope of what is learned in chats without a project (the same name the notes use). */
+export const LOOSE = 'geral'
 export const MAX_FACT_CHARS = 500
 /** Character budget of the memory block injected into a session's first turn. */
 export const TURN_CONTEXT_CHARS = 2000
@@ -26,6 +28,8 @@ export interface MemoryFact {
   readonly author: MemoryAuthor
   /** Whose memory: absent is personal memory (shared by every chat); present is that bot's own memory. */
   readonly agentId?: string
+  /** The project an AI learned it in: only that project's chats see it. Absent is valid everywhere. */
+  readonly projectId?: string
   readonly createdAt: number
   /** Essential facts are injected into a turn first. */
   readonly essential: boolean
@@ -58,6 +62,7 @@ const MIGRATIONS: string[] = [
     merged_at INTEGER NOT NULL
   );
   CREATE INDEX merged_facts_survivor ON merged_facts(survivor_id);`,
+  'ALTER TABLE facts ADD COLUMN project_id TEXT', // what was there stays valid everywhere
 ]
 
 /** Lowercase, accents and punctuation stripped, spaces collapsed: what "the same fact" compares on. */
@@ -155,6 +160,7 @@ export class MemoryStore {
         ...(r.conversation_id === null ? {} : { conversationId: String(r.conversation_id) }),
       },
       ...(r.agent_id === null ? {} : { agentId: String(r.agent_id) }),
+      ...(r.project_id === null ? {} : { projectId: String(r.project_id) }),
       createdAt: Number(r.created_at),
       essential: Number(r.essential) === 1,
       ...(r.updated_at === null ? {} : { updatedAt: Number(r.updated_at) }),
@@ -167,19 +173,21 @@ export class MemoryStore {
     return r ? this.row(r) : undefined
   }
 
-  /** Newest first. */
-  list(agentId?: string): MemoryFact[] {
+  /** Newest first. `projectId`: what a chat of that project may see (null: a chat without one); omitted: everything. */
+  list(agentId?: string, projectId?: string | null): MemoryFact[] {
     return (
       this.db
         .prepare('SELECT * FROM facts WHERE agent_id IS ? ORDER BY id DESC')
         .all(agentId ?? null) as FactRow[]
-    ).map((r) => this.row(r))
+    )
+      .map((r) => this.row(r))
+      .filter((f) => projectId === undefined || !f.projectId || f.projectId === (projectId ?? LOOSE))
   }
 
   /** Facts holding every word of `q` (case-insensitive), newest first. ponytail: JS scan; the cap keeps it small. */
-  search(q: string, agentId?: string, limit = 20): MemoryFact[] {
+  search(q: string, agentId?: string, limit = 20, projectId?: string | null): MemoryFact[] {
     const words = (q.match(/[\p{L}\p{N}_]+/gu) ?? []).slice(0, 8)
-    const all = this.list(agentId)
+    const all = this.list(agentId, projectId)
     const hits =
       words.length === 0
         ? all
@@ -191,17 +199,18 @@ export class MemoryStore {
   }
 
   add(
-    input: { text: string; author: MemoryAuthor; agentId?: string; essential?: boolean; createdAt?: number },
+    input: { text: string; author: MemoryAuthor; agentId?: string; projectId?: string; essential?: boolean; createdAt?: number },
     cap?: number,
   ): MemoryFact {
     const text = input.text.trim().replace(/\s+/g, ' ')
     const refused = memoryGuard(text)
     if (refused) throw refused
     const scope = input.agentId ?? null
+    // Counted where it goes and by who writes it: what the AIs of one project save never fills another, nor the person's own.
     const limit = cap ?? capForMemory(input.agentId)
     const { n } = this.db
-      .prepare('SELECT count(*) AS n FROM facts WHERE agent_id IS ?')
-      .get(scope) as { n: number }
+      .prepare('SELECT count(*) AS n FROM facts WHERE agent_id IS ? AND project_id IS ? AND author_kind = ?')
+      .get(scope, input.projectId ?? null, input.author.kind) as { n: number }
     if (n >= limit)
       throw new KnowledgeError(
         `Memory is full (${limit} facts): forget something first`,
@@ -210,17 +219,18 @@ export class MemoryStore {
       )
     if (
       this.db
-        .prepare('SELECT 1 FROM facts WHERE agent_id IS ? AND lower(text) = lower(?)')
-        .get(scope, text)
+        .prepare('SELECT 1 FROM facts WHERE agent_id IS ? AND lower(text) = lower(?) AND (project_id IS NULL OR project_id = ?)')
+        .get(scope, text, input.projectId ?? null)
     )
       throw new KnowledgeError('that is already remembered', 409, { code: 'brain_remembered' })
     const id = this.db
       .prepare(
-        'INSERT INTO facts (text, agent_id, author_kind, author_agent_id, conversation_id, created_at, essential) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO facts (text, agent_id, project_id, author_kind, author_agent_id, conversation_id, created_at, essential) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(
         text,
         scope,
+        input.projectId ?? null,
         input.author.kind,
         input.author.agentId ?? null,
         input.author.conversationId ?? null,
@@ -238,10 +248,27 @@ export class MemoryStore {
     return this.get(id)
   }
 
-  /** Updates a fact's text and/or essential flag; returns undefined when there is no such id. */
-  update(id: number, patch: { text?: string; essential?: boolean }): MemoryFact | undefined {
+  /** Updates a fact's text and/or essential flag, or makes it valid in every project; undefined when there is no such id. */
+  update(id: number, patch: { text?: string; essential?: boolean; everywhere?: boolean }): MemoryFact | undefined {
     const cur = this.get(id)
     if (!cur) return undefined
+    if (patch.everywhere && cur.projectId) {
+      // One copy is enough from now on: the ones other projects held go, and a star on any of them stays.
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        this.db
+          .prepare(`UPDATE facts SET project_id = NULL, essential = (SELECT max(f.essential) FROM facts f
+            WHERE f.agent_id IS facts.agent_id AND lower(f.text) = lower(facts.text)) WHERE id = ?`)
+          .run(id)
+        this.db
+          .prepare('DELETE FROM facts WHERE agent_id IS ? AND lower(text) = lower(?) AND id != ?')
+          .run(cur.agentId ?? null, cur.text, id)
+        this.db.exec('COMMIT')
+      } catch (err) {
+        this.db.exec('ROLLBACK')
+        throw err
+      }
+    }
     let nextText = cur.text
     let textChanged = false
     if (patch.text !== undefined) {
@@ -250,8 +277,8 @@ export class MemoryStore {
       if (refused) throw refused
       if (
         this.db
-          .prepare('SELECT 1 FROM facts WHERE agent_id IS ? AND lower(text) = lower(?) AND id != ?')
-          .get(cur.agentId ?? null, nextText, id)
+          .prepare('SELECT 1 FROM facts WHERE agent_id IS ? AND lower(text) = lower(?) AND id != ? AND project_id IS ?')
+          .get(cur.agentId ?? null, nextText, id, cur.projectId ?? null)
       )
         throw new KnowledgeError('that is already remembered', 409, { code: 'brain_remembered' })
       textChanged = nextText !== cur.text
@@ -269,7 +296,7 @@ export class MemoryStore {
   }
 
   /**
-   * Merges duplicate facts per memory owner: exact normalized matches, plus near-duplicates only when `fuzzy` (the
+   * Merges duplicate facts per memory owner and project: exact normalized matches, plus near-duplicates only when `fuzzy` (the
    * manual button). Survivor: essential, else longer, else older. Losers' text goes to `merged_facts`; one transaction.
    * ponytail: pairwise scan, fine under the cap; bucket by first word if it ever matters.
    */
@@ -291,7 +318,7 @@ export class MemoryStore {
     const byScope = new Map<string, MemoryFact[]>()
     for (const r of all) {
       const f = this.row(r)
-      const key = f.agentId ?? ''
+      const key = `${f.agentId ?? ''}\n${f.projectId ?? ''}`
       byScope.set(key, [...(byScope.get(key) ?? []), f])
     }
     let merged = 0
@@ -359,7 +386,9 @@ export class MemoryStore {
   private pickLines(facts: MemoryFact[], budget: number): { lines: string[]; used: number } {
     const lines: string[] = []
     let used = 0
-    for (const f of [...facts.filter((x) => x.essential), ...facts.filter((x) => !x.essential)]) {
+    // The person's pins, then an AI's. What an AI decided is valid everywhere comes last: it never pushes out the rest.
+    const rank = (f: MemoryFact) => { const mine = f.author.kind === 'user'; return f.essential ? (mine ? 0 : 1) : f.projectId || mine ? 2 : 3 }
+    for (const f of [...facts].sort((a, b) => rank(a) - rank(b))) {
       // Stored facts passed the guard, but an older rule may have been looser: check again before a prompt sees it.
       if (memoryGuard(f.text)) continue
       const line = `- ${f.text}`
@@ -372,11 +401,12 @@ export class MemoryStore {
 
   /**
    * The block a session's first turn gets: essential facts first, then newest, within TURN_CONTEXT_CHARS, framed as data.
-   * For a bot chat (`botAgentId` set), includes personal memory and that bot's own memory. Empty when nothing is remembered.
+   * For a bot chat (`botAgentId` set), includes personal memory and that bot's own memory. Only what is valid
+   * everywhere or was learned in `projectId`. Empty when nothing is remembered.
    */
-  turnContext(botAgentId?: string): string {
-    const personalAll = this.list()
-    const botAll = botAgentId ? this.list(botAgentId) : []
+  turnContext(botAgentId?: string, projectId: string | null = null): string {
+    const personalAll = this.list(undefined, projectId)
+    const botAll = botAgentId ? this.list(botAgentId, projectId) : []
     let pBudget = TURN_CONTEXT_CHARS
     let bBudget = 0
     if (botAll.length > 0) {

@@ -54,6 +54,7 @@ import { command, postJson, useNeedsToken } from './engine.js'
 import { Bands, errorKey, OfflineBand, ProviderBand, UpdateBand, UsageBar } from './status.js'
 import { effectiveSettled } from '../../shared/threadState.js'
 import { archiveConversation, clearConversation, compact, copyText, copyThreadMarkdown, focusPane, makeProject, newThreadOnBranch, startNewThread, onBrowserAction, onWorkspacePanelAction, openChanges, pinConversation, regenerateTitle, renameConversation, setAutoSettle, setScope, settleConversation, show, SIDE_OPEN, steerQueued, toast, useEngineState, useChangesRequest, useConv, useConvMeta, useStore, useFocusedPane, useScope } from './store.js'
+import { deriveProjectIdentity } from './ProjectMonogram.js'
 import { Timeline } from './Timeline.js'
 import { ChatTargetMenu } from './ChatTargetMenu.js'
 import { Toasts } from './Toasts.js'
@@ -1246,12 +1247,6 @@ function ContextDetail({ sess, agent, convId, busy, close }: { sess: SessionView
   )
 }
 
-const monogramOf = (name: string) => {
-  const words = name.trim().split(/[\s_-]+/).filter(Boolean)
-  if (words.length >= 2) return `${words[0]![0] ?? ''}${words[1]![0] ?? ''}`.toUpperCase()
-  return name.trim().slice(0, 2).toUpperCase()
-}
-
 /** On a chat opened for a member of a team: which team it is and who answers. */
 function TeamSign({ entry }: { entry: ConversationEntry }) {
   const t = useT()
@@ -1308,7 +1303,7 @@ function HeaderBreadcrumb({ entry, projectName, projectId, activeFile, onCloseFi
         onClick={() => { setScope(projectId); location.hash = '#/novo' }}
       >
         {projectName ? (
-          <span className="hdr-monogram" aria-hidden="true">{monogramOf(projectName)}</span>
+          <span className="hdr-monogram" aria-hidden="true">{deriveProjectIdentity(projectName).monogram}</span>
         ) : (
           <FolderIcon size={14} />
         )}

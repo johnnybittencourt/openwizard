@@ -38,6 +38,40 @@ export interface EmbeddedReleaseEntry {
  * still see "What's new" on first launch even when the previous updater did not save notes.
  */
 export const EMBEDDED_RELEASE_NOTES: Readonly<Record<string, EmbeddedReleaseEntry>> = {
+  '1.1.2': {
+    en: [
+      '### New',
+      '- Share a project on your own network: turn on Allow on my network and send the invite. The link opens the app straight on that project, and only that one.',
+      '- Shared chats show who wrote each message: the project owner or a guest, by name.',
+      '### Improved',
+      '- Your AIs sort what they remember on their own: what is about you counts in every project, what is about the work stays in its project. What was already saved stays as it was.',
+      '- Back to my projects takes you from a shared project to your own in one click.',
+      '- Your name is now on the sharing screen, and guests see the change right away.',
+      '### Fixed',
+      '- A guest no longer sees the folder of the shared project.',
+      "- A guest who calls a bot with @ now gets that bot's answer.",
+      "- A guest's AI that goes offline or runs out of quota no longer pauses your own AIs of the same kind, nor the other way round. The chat says what happened, and you can send again.",
+      '- A bot a guest lends keeps its own instructions, and no longer mentions tools it does not have.',
+      '- A message you approve still goes to the bot the guest called with @.',
+      '- Security: sharing was reviewed before this release. Guests stay inside what you allowed, and nobody on the network can close the app.',
+    ].join('\n'),
+    'pt-BR': [
+      '### Novidades',
+      '- Compartilhe um projeto na sua própria rede: ligue Permitir na minha rede e mande o convite. O link abre o app direto naquele projeto, e só nele.',
+      '- Os chats compartilhados mostram quem escreveu cada mensagem: o dono do projeto ou um convidado, pelo nome.',
+      '### Melhorias',
+      '- Suas IAs separam sozinhas o que lembram: o que é sobre você vale em todos os projetos, e o que é do trabalho fica no projeto. O que já estava salvo continua como estava.',
+      '- Voltar aos meus projetos leva do projeto compartilhado para os seus em um clique.',
+      '- Seu nome agora fica na tela de compartilhar, e os convidados veem a mudança na hora.',
+      '### Correções',
+      '- Quem é convidado não vê mais a pasta do projeto compartilhado.',
+      '- O convidado que chama um bot com @ recebe a resposta desse bot.',
+      '- A IA de um convidado que sai do ar ou fica sem cota não pausa mais as suas IAs do mesmo tipo, nem o contrário. O chat diz o que aconteceu, e você pode enviar de novo.',
+      '- O bot que um convidado empresta mantém as próprias instruções e não cita mais ferramentas que não tem.',
+      '- A mensagem que você aprova continua indo para o bot que o convidado chamou com @.',
+      '- Segurança: o compartilhamento passou por uma revisão antes desta versão. O convidado fica dentro do que você permitiu, e ninguém na rede consegue fechar o app.',
+    ].join('\n'),
+  },
   '1.1.1': {
     en: [
       '### Fixed',

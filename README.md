@@ -104,7 +104,7 @@ Local does not mean offline. This is what leaves your computer, and where it goe
 | Your messages, and the files and pages an AI reads to answer you. Also short requests such as writing a chat title | The company behind that AI, through your account and under its rules |
 | What you do on a website or in a service you connect, such as Notion or GitHub | That website or service |
 | Checks for new versions of the app and of the AI tools, and for how much of your plan is left | Our download server, the npm registry and the AI companies |
-| A project you choose to share | The person you invite. Over the internet it goes through our relay, encrypted end to end: the relay cannot read it |
+| A project you choose to share | The person you invite, straight from your computer or your server. We host nothing in between |
 
 ## Contributing
 

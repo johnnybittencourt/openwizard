@@ -20,7 +20,7 @@ import { once } from '../../shared/once.js'
 import { command, make, makeChat, postJson } from './engine.js'
 import { useT } from './i18n.js'
 import { PlusIcon } from './icons.js'
-import { useMemoryFacts } from './Memory.js'
+import { MemoryScope, useMemoryFacts } from './Memory.js'
 import { errorKey, PROVIDER_NAMES } from './status.js'
 import { clearBotsIntent, deleteBot, failed, setScope, toast, useEngineState, useBotsIntent, useScope } from './store.js'
 import { botExportOf, botImportTarget, parseBotExport } from '../../shared/botExport.js'
@@ -1048,7 +1048,7 @@ function BotMemorySection({ agentId }: { agentId: string }) {
         {facts.length > 0 ? (
           facts.map((f) => (
             <div key={f.id} className="bot-memory-item" data-testid="memory-item">
-              <span className="bot-memory-text">{f.text}</span>
+              <span className="bot-memory-text">{f.text}<MemoryScope fact={f} onError={setErr} /></span>
               <button
                 type="button"
                 className="icon-btn mem-rm"

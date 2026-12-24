@@ -6,7 +6,7 @@
 // The window opens the host as a remote environment with that session (desktop/main.cjs); nothing here polls the host.
 import { randomUUID } from 'node:crypto'
 import { BRAND } from '../shared/brand.js'
-import { isRelayBase, relayBase, roomOfCode } from '../shared/relay.js'
+import { isLanRelay, isRelayBase, parseRelayBase, relayBase, roomOfCode } from '../shared/relay.js'
 import { isShareKind, normalizeScopes, parseInvite, peerAllowed } from '../shared/share.js'
 import type { JoinedShareView, ShareKind, ShareScope } from '../shared/views.js'
 import type { Clock } from './clock.js'
@@ -43,6 +43,7 @@ const JOIN_ERRORS: readonly JoinError[] = ['invalid_code', 'expired_code', 'used
 /** What a relay failure means to someone joining or opening. */
 const awayOf = (e: unknown): 'host_offline' | 'relay_unavailable' =>
   e instanceof RelayError && (e.code === 'relay_unavailable' || e.code === 'rate_limited') ? 'relay_unavailable' : 'host_offline'
+const onLan = (base: string): boolean => isLanRelay(parseRelayBase(base)?.relay ?? '')
 const JOIN_FAIL: Record<RelayFail, JoinError> = { host_offline: 'host_offline', relay_unavailable: 'relay_unavailable', invalid_code: 'invalid_code',
   revoked: 'invalid_code', rate_limited: 'rate_limited' }
 
@@ -61,12 +62,12 @@ export function createJoined(o: JoinedOpts): Joined {
   /** A guest call to the host with this row's session (the same cookie the window gets); why not when the host did not answer. */
   const call = async (r: Row, method: 'GET' | 'POST', path: string): Promise<{ status: number; body: unknown } | 'host_offline' | 'relay_unavailable'> => {
     try {
-      const res = await doFetch(`${r.base}${path}`, { method, signal: AbortSignal.timeout(HOST_MS),
+      const res = await doFetch(`${r.base}${path}`, { redirect: 'error', method, signal: AbortSignal.timeout(HOST_MS),
         headers: { cookie: `${SESSION_COOKIE}=${r.session}`, 'x-openwizard': '1', ...(method === 'POST' && { 'content-type': 'application/json' }) },
         ...(method === 'POST' && { body: '{}' }) })
       return { status: res.status, body: await res.json().catch(() => null) }
     } catch (e) {
-      return awayOf(e)
+      return onLan(r.base) ? 'host_offline' : awayOf(e)
     }
   }
   /** Links this machine's AIs with a peer code; the link id, or null. */
@@ -88,7 +89,7 @@ export function createJoined(o: JoinedOpts): Joined {
         const scopes = JSON.parse(r.scopes) as ShareScope[]
         return { id: r.id, base: r.base, title: r.title, kind: r.kind, scopes, ownerName: r.owner_name, personName: r.person_name,
           useAIs: r.use_ais === 1 && !!r.peer_link_id, aisAllowed: peerAllowed(scopes), peer: r.peer_link_id ? links.get(r.peer_link_id) ?? 'offline' : null,
-          createdAt: r.created_at, via: isRelayBase(r.base) ? 'relay' : 'direct' }
+          createdAt: r.created_at, via: isRelayBase(r.base) && !onLan(r.base) ? 'relay' : 'direct' }
       })
     },
 
@@ -102,7 +103,7 @@ export function createJoined(o: JoinedOpts): Joined {
       let place: { base: string } | { relay: string; hostKey: string }
       if ('base' in inv) {
         try {
-          const res = await doFetch(`${inv.base}/api/share/join`, { method: 'POST', signal: AbortSignal.timeout(HOST_MS),
+          const res = await doFetch(`${inv.base}/api/share/join`, { redirect: 'error', method: 'POST', signal: AbortSignal.timeout(HOST_MS),
             headers: { 'content-type': 'application/json' }, body: request })
           status = res.status
           body = await res.json().catch(() => null)
@@ -111,7 +112,8 @@ export function createJoined(o: JoinedOpts): Joined {
         }
         place = { base: inv.base }
       } else {
-        const relay = inv.relay || (o.relay?.url() ?? '')
+        const relay = inv.others && o.relay ? await o.relay.client.pick([inv.relay, ...inv.others]) : inv.relay || (o.relay?.url() ?? '')
+        if (relay === null) return { ok: false, error: 'host_offline' }
         if (!o.relay || !relay) return { ok: false, error: 'relay_unavailable' }
         try {
           const out = await o.relay.client.join(relay, inv.code, request)
@@ -119,6 +121,7 @@ export function createJoined(o: JoinedOpts): Joined {
           body = out.body
           place = { relay, hostKey: out.hostKey }
         } catch (e) {
+          if (isLanRelay(relay) && awayOf(e) === 'relay_unavailable') return { ok: false, error: 'host_offline' } // that relay is the host itself
           return { ok: false, error: e instanceof RelayError ? JOIN_FAIL[e.code] : 'relay_unavailable' }
         }
       }
@@ -164,8 +167,9 @@ export function createJoined(o: JoinedOpts): Joined {
       const g = isObj(me.body) && isObj(me.body.guest) ? me.body.guest : null
       const scopes = g ? normalizeScopes(g.scopes) : null
       const title = g && typeof g.title === 'string' ? g.title.slice(0, 200) : r.title
-      if (scopes && (title !== r.title || JSON.stringify(scopes) !== r.scopes)) {
-        tx(o.db, () => o.db.prepare('UPDATE joined_shares SET title = ?, scopes = ? WHERE id = ?').run(title, JSON.stringify(scopes), id))
+      const owner = g && typeof g.owner === 'string' ? g.owner.slice(0, 80) : r.owner_name
+      if (scopes && (title !== r.title || owner !== r.owner_name || JSON.stringify(scopes) !== r.scopes)) {
+        tx(o.db, () => o.db.prepare('UPDATE joined_shares SET title = ?, scopes = ?, owner_name = ? WHERE id = ?').run(title, JSON.stringify(scopes), owner, id))
         changed()
       }
       let base = r.base
@@ -177,7 +181,7 @@ export function createJoined(o: JoinedOpts): Joined {
           return { ok: false, error: 'relay_unavailable' }
         }
       }
-      return { ok: true, base, session: r.session, title, ownerName: r.owner_name }
+      return { ok: true, base, session: r.session, title, ownerName: owner }
     },
 
     async setAIs(id, on) {

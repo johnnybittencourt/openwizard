@@ -15,18 +15,19 @@ function fence(text: string): string {
 export function buildBotPreamble(a: { name: string; project: string; path: string; tools: readonly string[]; role?: string
   instructions: string; memory: string; lang: Lang; others?: readonly string[]
   leads?: boolean /* has team members to hand work to with delegate_task */
+  lent?: boolean /* a guest's: it runs on their machine with no tools */
   own?: boolean /* the chat is its own, not one it was called into */ }): { text: string; hash: string } {
   const t = (k: Parameters<typeof format>[1], v?: Record<string, string | number>) => format(a.lang, k, v)
   const tools = a.tools.map((n) => t(`bot.tool.${n}` as Parameters<typeof format>[1]))
   const memory = a.memory.trim().split('\n').slice(0, BOT_MEMORY_LINES).join('\n')
   const soul = [a.role && t('bot.role', { role: a.role }), a.instructions.trim()].filter(Boolean).join('\n') || t('bot.empty')
-  const rules = [t('bot.rule.final'), t(a.own ? 'bot.rule.own' : 'bot.rule.once'), t('bot.rule.read'), t('bot.rule.stay', { project: a.project }),
-    t('bot.rule.handoff', { delegate: t(a.leads ? 'bot.rule.delegate' : 'bot.rule.noDelegate') }), t('bot.rule.memory')]
+  const rules = [t('bot.rule.final'), t(a.own ? 'bot.rule.own' : 'bot.rule.once'), ...(a.lent ? [] : [t('bot.rule.read')]), t('bot.rule.stay', { project: a.project }),
+    t('bot.rule.handoff', { delegate: t(a.leads ? 'bot.rule.delegate' : 'bot.rule.noDelegate') }), ...(a.lent ? [] : [t('bot.rule.memory')])]
   const head = [t('bot.identity', { name: a.name, project: a.project, path: a.path }),
     a.others?.length ? t('bot.others', { names: a.others.map((n) => `@${n}`).join(', ') }) : ''].filter(Boolean).join('\n')
   const text = [
     head,
-    `## ${t('bot.tools')}\n\n${[t('bot.toolsOwn'), ...tools, t(a.leads ? 'bot.toolsLead' : 'bot.toolsDiscipline')].map((l) => `- ${l}`).join('\n')}`,
+    `## ${t('bot.tools')}\n\n${[t(a.lent ? 'bot.toolsLent' : 'bot.toolsOwn'), ...tools, t(a.leads ? 'bot.toolsLead' : 'bot.toolsDiscipline')].map((l) => `- ${l}`).join('\n')}`,
     `## ${t('bot.soul')}\n\n${soul}`,
     `## ${t('bot.memory')}\n\n${fence(memory || t('bot.empty'))}`,
     `## ${t('bot.rules')}\n\n${rules.map((l) => `- ${l}`).join('\n')}`,

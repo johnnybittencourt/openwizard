@@ -315,6 +315,17 @@ test('per project: a guest of project A never lists, reads or writes project B, 
   assert.equal((await s.owner('POST', '/api/shares', { kind: 'conversation', targetId: 'c2', scopes: ['view'] })).error, 'bad_share')
 })
 
+test('chat without run: the bot she called with @ is still the one that answers once the owner sends it', async (t) => {
+  const s = await setup(t)
+  await s.world()
+  const g = await s.join(['chat'])
+  await s.cmd('agent.create', { agentId: 'nina', name: 'Nina', provider: 'claude', persona: '{"template":"writer"}' })
+  await s.cmd('project.team', { projectId: 'p1', team: { leaderId: 'a1', members: [{ agentId: 'a1' }, { agentId: 'nina' }] } })
+  const held = await s.guestCmd(g.cookie, 'message.send', { conversationId: 'c1', messageId: 'm-n', text: 'peça para @Nina', mentions: ['nina'] })
+  assert.deepEqual(await s.owner('POST', `/api/shares/requests/${held.receipt.result.requestId}/send`, {}), { ok: true })
+  assert.deepEqual(s.db.prepare(`SELECT agent_id a FROM deliveries WHERE message_id = 'm-n'`).all().map((x) => x.a), ['nina'])
+})
+
 test('chat without run: the message waits for the owner, who sends it (her id and name) or dismisses it; three at most', async (t) => {
   const s = await setup(t)
   await s.world()
@@ -365,6 +376,17 @@ test('run: the guest message runs at once, named; a turn outside the share is re
   const c = s.sql(`SELECT project_id, cwd FROM conversations WHERE id = 'c-g'`)
   assert.equal(c.project_id, 'p1')
   assert.notEqual(c.cwd, os.tmpdir(), 'a guest never picks a folder')
+  // The owner tries her message again: still her words, never the owner's (the AI stays at 'ask'). She cannot sign as another.
+  const who = (id: string) => s.sql(`SELECT author_device_id d FROM messages WHERE id = '${id}'`).d
+  await s.cmd('message.send', { conversationId: 'c1', messageId: 'm-again', text: 'Mensagem de Maria (convidado):\n\noi', again: 'm-r' })
+  assert.ok(who('m-r') && who('m-again') === who('m-r'))
+  await s.cmd('message.send', { conversationId: 'c1', messageId: 'm-own', text: 'meu' })
+  await s.cmd('message.send', { conversationId: 'c1', messageId: 'm-own2', text: 'meu', again: 'm-own' })
+  assert.equal(who('m-own2'), null)
+  await s.guestCmd(g.cookie, 'message.send', { conversationId: 'c1', messageId: 'm-r2', text: 'oi', again: 'm-own' })
+  assert.equal(who('m-r2'), who('m-r'))
+  await s.guestCmd(g.cookie, 'conversation.create', { conversationId: 'c-t', agentId: 'a1', projectId: 'p1', title: 'a\n\nb' })
+  assert.equal(s.sql(`SELECT title FROM conversations WHERE id = 'c-t'`).title, 'a b')
   const foreign = await s.guestCmd(g.cookie, 'conversation.create', { conversationId: 'c-h', agentId: 'a9', projectId: 'p1' })
   assert.equal(foreign.receipt.error.code, 'guest_forbidden')
 
@@ -377,6 +399,15 @@ test('run: the guest message runs at once, named; a turn outside the share is re
     const r = await s.req('POST', '/api/commands', { body: { id: `tok-${type}`, type, payload: {} }, headers: { authorization: `Bearer ${agentToken(s.token, 'c1', 'a1')}` } })
     assert.deepEqual([r.status, JSON.parse(r.body).error], [403, 'person_only'], type)
   }
+
+  // She calls a bot of the team with @, like the owner does: the bot answers, not the chat's own AI.
+  await s.cmd('agent.create', { agentId: 'nina', name: 'Nina', provider: 'claude', persona: '{"template":"writer"}' })
+  await s.cmd('agent.create', { agentId: 'zeca', name: 'Zeca', provider: 'claude', persona: '{"template":"writer"}' })
+  await s.cmd('project.team', { projectId: 'p1', team: { leaderId: 'a1', members: [{ agentId: 'a1' }, { agentId: 'nina' }] } })
+  const answers = (id: string) => (s.db.prepare('SELECT agent_id a FROM deliveries WHERE message_id = ?').all(id) as { a: string }[]).map((x) => x.a)
+  await s.guestCmd(g.cookie, 'message.send', { conversationId: 'c1', messageId: 'm-b1', text: '@Nina escreva o título' })
+  await s.guestCmd(g.cookie, 'message.send', { conversationId: 'c1', messageId: 'm-b2', text: 'peça para @Nina', mentions: ['nina', 'zeca'] })
+  assert.deepEqual([answers('m-b1'), answers('m-b2')], [['nina'], ['nina']], 'only bots of the shared team')
 
   // An AI of the owner asks: a question is anyone's to answer, permission to act is the owner's alone.
   const answer = (attentionId: string) => s.guestCmd(g.cookie, 'attention.answer', { attentionId, decision: 'allow' })
@@ -399,6 +430,8 @@ test('run: the guest message runs at once, named; a turn outside the share is re
   await s.cmd('conversation.create', { conversationId: 'c-m', agentId: mine, projectId: 'p1' })
   assert.equal((await answer(waiting(s, 'called', 'c-m', 'a1', 'approval'))).receipt.error?.code, 'guest_owner_approves')
   await s.owner('POST', `/api/shares/${g.shareId}/scopes`, { scopes: ['chat'] })
+  const waits = await s.guestCmd(g.cookie, 'message.send', { conversationId: 'c-m', messageId: 'm-b3', text: '@Nina oi' })
+  assert.deepEqual([answers('m-b3'), waits.receipt?.status === 'accepted'], [[], false], 'calling the owner\'s bot from her own AI\'s chat waits for the owner too')
   assert.equal((await answer(waiting(s, 'called2', 'c-m', 'a1', 'question'))).receipt.error?.code, 'guest_forbidden')
   assert.equal((await s.guestCmd(g.cookie, 'turn.stop', { turnId: 't-called' })).receipt.error?.code, 'guest_forbidden')
   assert.equal((await answer(waiting(s, 'own', 'c-m', mine!, 'question'))).receipt.status, 'accepted', 'her own AI')
@@ -493,7 +526,7 @@ test('peer mode: her own app links its AIs; turns run there (at ask, in its own 
   const herDb = openDb(path.join(herDir, 'engine.db'))
   const herCtx: StoreCtx = { db: herDb, clock: s.clock, env: {}, chatsDir: path.join(herDir, 'chats'), settings: () => DEFAULT_SETTINGS,
     caps: () => undefined, bin: () => undefined, closing: () => false }
-  command(herCtx, { id: 'h1', type: 'agent.create', payload: { agentId: 'b1', name: 'Bia', provider: 'claude' } })
+  command(herCtx, { id: 'h1', type: 'agent.create', payload: { agentId: 'b1', name: 'Bia', provider: 'claude', instructions: 'Fale como a Bia.' } })
   command(herCtx, { id: 'h2', type: 'agent.create', payload: { agentId: 'b2', name: 'Caio', provider: 'codex' } })
   const seen: { opts?: OpenOpts; input?: TurnInput; opened: number; emit?: (e: ProviderEvent) => void; answers: unknown[] } = { opened: 0, answers: [] }
   const echo: ProviderAdapter = { id: 'claude', caps: claude.caps, lends: true, async open(o, emit) {
@@ -540,6 +573,7 @@ test('peer mode: her own app links its AIs; turns run there (at ask, in its own 
   assert.equal(seen.opts?.env.SECRET, undefined, 'nothing of the owner\'s environment crosses')
   assert.equal(seen.opts?.api, undefined)
   assert.equal(seen.opts?.lent, true, 'with no tool that acts or reads')
+  assert.equal(seen.opts?.systemPrompt, 'Fale como a Bia.', 'her bot stays itself: its instructions are added on her machine')
 
   // Whoever drives her AI never allows it anything: an approval is refused on her machine and the host only hears questions.
   const ask = (id: string, kind: 'approval' | 'question') => seen.emit!({ t: 'request', id, kind, summary: 'rm -rf', options: [] } as unknown as ProviderEvent)
@@ -563,7 +597,7 @@ test('peer mode: her own app links its AIs; turns run there (at ask, in its own 
   const folder = String(s.sql(`SELECT cwd FROM conversations WHERE id = 'c-p'`).cwd)
   const clean = await adapter.open({ ...base, sessionRowId: 's4', systemPrompt: `Projeto em ${folder}` }, () => {})
   await clean.send({ turnId: 't3', deliveryIds: ['d3'], text: `leia ${path.join(folder, 'a.ts')} e ${path.join(os.homedir(), 'n.md')}`, level: 'ask' })
-  assert.deepEqual([seen.opts?.systemPrompt, seen.input?.text], ['Projeto em .', `leia .${path.sep}a.ts e ~${path.sep}n.md`])
+  assert.deepEqual([seen.opts?.systemPrompt, seen.input?.text], ['Projeto em .\n\nFale como a Bia.', `leia .${path.sep}a.ts e ~${path.sep}n.md`])
 
   // Her own AI answers her even without run.
   await s.cmd('conversation.create', { conversationId: 'c-b', agentId, projectId: 'p1' })
@@ -619,8 +653,10 @@ test('joining from the app: one invite joins with the share\'s scopes and links 
   assert.equal(client.list().length, 1, 'her AIs joined without a second link')
 
   // Opening: the session she keeps is a guest's like any other, shut in the share; the shared project's brain only.
+  assert.deepEqual(await s.owner('POST', `/api/shares/${share.id}/owner`, { name: 'João Lima' }), { ok: true })
   const opened = await joined.open(j.id)
   assert.ok(opened.ok)
+  assert.deepEqual([opened.ownerName, joined.list()[0]?.ownerName], ['João Lima', 'João Lima'], 'the owner\'s new name reaches who already joined')
   const guest = s.as(`ow_session=${opened.session}`)
   assert.deepEqual(JSON.parse((await guest('GET', '/api/state')).body).conversations.map((c: { id: string }) => c.id), ['c1'])
   assert.equal((await guest('GET', '/api/brain/notes?scope=geral')).status, 403)
@@ -645,7 +681,7 @@ test('joining from the app: one invite joins with the share\'s scopes and links 
   const inv2 = await s.owner('POST', `/api/shares/${share.id}/invite`, {})
   const k = await joined.join(String(inv2.url), 'Maria', true)
   assert.ok(k.ok)
-  assert.deepEqual([joined.list()[0]?.useAIs, joined.list()[0]?.aisAllowed, joined.list()[0]?.ownerName, client.list().length], [false, false, 'João', 0])
+  assert.deepEqual([joined.list()[0]?.useAIs, joined.list()[0]?.aisAllowed, joined.list()[0]?.ownerName, client.list().length], [false, false, 'João Lima', 0])
   assert.deepEqual(await joined.setAIs(k.id, true), { ok: false, error: 'not_allowed' })
   assert.deepEqual(await s.owner('POST', `/api/shares/${share.id}/revoke`, {}), { ok: true })
   assert.deepEqual(await joined.open(k.id), { ok: false, error: 'revoked' })

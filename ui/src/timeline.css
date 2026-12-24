@@ -1128,6 +1128,11 @@ p.tl-ask {
   font-size: var(--fs-12);
   color: var(--text-3);
 }
+.tl-person-author strong {
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--text);
+}
 .tl-person-avatar {
   flex: none;
   width: 16px;

@@ -54,7 +54,7 @@ export function refusedBody(db: Db, me: Lane, p: string, dataDir: string, body: 
   if (p === '/api/memory/remove') {
     if (!Number.isInteger(b.id)) return 'owner_only'
     const fact = openMemory(dataDir).get(b.id as number)
-    return !fact || ownAgent(me, fact.agentId ?? '') ? null : 'owner_only'
+    return !fact || (ownAgent(me, fact.agentId ?? '') && (!fact.projectId || fact.projectId === (mine?.project_id ?? 'geral'))) ? null : 'owner_only'
   }
   return null
 }

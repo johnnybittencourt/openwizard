@@ -1,4 +1,5 @@
 // One store for the chat UI: reduce() over engine state, snapshots and the event stream, plus every action the screens call.
+import { guestMessage } from '../../shared/guestMessage.js'
 import { useRef, useSyncExternalStore } from 'react'
 import { addComment as withComment, drafts, newDraftKey, pendingStore, refill, type Draft, type DraftComment } from '../../shared/chat/drafts.js'
 import { initialState, keep, needsState, reduce, retryOf, type Action, type AppState, type Conv, type Pending, type Toast } from '../../shared/chat/reduce.js'
@@ -407,7 +408,7 @@ async function deliver(convId: string, p: Pending): Promise<Result | null> {
     if (opened.has(convId)) void load(convId)
   }
   r = await command('message.send', { conversationId: convId, messageId: p.messageId, text: p.text,
-    ...(p.attachments.length ? { attachments: p.attachments.map((a) => a.id) } : {}), ...(p.mode && { mode: p.mode }), ...(p.restart && { restart: true }), ...(p.plan && { plan: true }), ...(p.mentions?.length && { mentions: p.mentions }) },
+    ...(p.attachments.length ? { attachments: p.attachments.map((a) => a.id) } : {}), ...(p.mode && { mode: p.mode }), ...(p.restart && { restart: true }), ...(p.plan && { plan: true }), ...(p.mentions?.length && { mentions: p.mentions }), ...(p.again && { again: p.again }) },
   p.commandId)
   dispatch({ t: 'pendingDone', convId, messageId: p.messageId, ok: !!r?.ok, error: r?.code ?? undefined, unconfirmed: !r })
   persist(convId)
@@ -425,7 +426,7 @@ function enqueue(convId: string, p: Pending): Promise<Result | null> {
  * when asked). mode: what the person chose while the agent works (Guiar agora / Enfileirar); restart: Reiniciar turno (with mode
  * 'steer'); plan: the Plano chip. */
 export async function send(o: { convId: string; newConv?: { projectId: string | null; worktree?: boolean; base?: string; fromOrigin?: boolean }; agentId: string; text: string
-  attachments: AttachmentView[]; mode?: 'steer' | 'queue'; restart?: boolean; plan?: boolean; mentions?: string[] }): Promise<Result | null> {
+  attachments: AttachmentView[]; mode?: 'steer' | 'queue'; restart?: boolean; plan?: boolean; mentions?: string[]; again?: string }): Promise<Result | null> {
   if (new TextEncoder().encode(o.text).length > MAX.textBytes) return { ok: false, code: 'too_long', receipt: null, status: 0 }
   const create = o.newConv && { agentId: o.agentId, projectId: o.newConv.projectId, ...(o.newConv.worktree && o.newConv.projectId && { worktree: { ...(o.newConv.base && { base: o.newConv.base }), ...(o.newConv.fromOrigin !== undefined && { fromOrigin: o.newConv.fromOrigin }) } }) }
   if (create) {
@@ -435,7 +436,7 @@ export async function send(o: { convId: string; newConv?: { projectId: string | 
   }
   fire(hooks.send, o.convId)
   return enqueue(o.convId, { messageId: crypto.randomUUID(), commandId: crypto.randomUUID(), text: o.text, attachments: o.attachments,
-    state: 'sending', at: Date.now(), ...(o.mode && { mode: o.mode }), ...(o.restart && { restart: true as const }), ...(o.plan && { plan: true as const }), ...(o.mentions?.length && { mentions: o.mentions }), ...(create && { create }) })
+    state: 'sending', at: Date.now(), ...(o.mode && { mode: o.mode }), ...(o.restart && { restart: true as const }), ...(o.plan && { plan: true as const }), ...(o.mentions?.length && { mentions: o.mentions }), ...(o.again && { again: o.again }), ...(create && { create }) })
 }
 export function retry(convId: string, messageId: string): Promise<Result | null> | null {
   const p = s.convs[convId]?.pending.find((x) => x.messageId === messageId)
@@ -616,7 +617,8 @@ const refilled = new Map<string, { convId: string; before: Draft | null; text: s
 export async function rewind(convId: string, messageId: string, files: boolean): Promise<{ r: Result | null; batchId: string }> {
   const batchId = crypto.randomUUID()
   const m = s.convs[convId]?.messages.find((x) => x.id === messageId)
-  rewinds.set(batchId, { convId, text: m?.text ?? '', attachments: m?.attachments ?? [] }) // before the command: its event may come first
+  // A guest's message comes back as the owner's own words: without the line that says who wrote it.
+  rewinds.set(batchId, { convId, text: m ? guestMessage(m.text)?.text ?? m.text : '', attachments: m?.attachments ?? [] }) // before the command: its event may come first
   const r = await command('conversation.rewind', { conversationId: convId, messageId, batchId, files })
   if (!r?.ok) rewinds.delete(batchId)
   return { r, batchId }
@@ -899,8 +901,9 @@ export async function copyThreadMarkdown(convId: string, youLabel: string): Prom
   if (entry?.title) lines.push(`# ${entry.title}`, '')
   for (const m of messages) {
     if (m.kind !== 'text' || !m.text.trim()) continue
-    const who = m.author === 'person' ? youLabel : (m.agentId ? agents.get(m.agentId) : null) || 'Agent'
-    lines.push(`## ${who}`, '', m.text.trim(), '')
+    const guest = m.author === 'person' ? guestMessage(m.text) : null
+    const who = guest ? guest.name : m.author === 'person' ? youLabel : (m.agentId ? agents.get(m.agentId) : null) || 'Agent'
+    lines.push(`## ${who}`, '', (guest?.text ?? m.text).trim(), '')
   }
   copyText(lines.join('\n').trim())
 }

@@ -3,9 +3,9 @@
 import { HttpError, type Route, type RouteCtx } from '../api.js'
 import { type BrainTask, type CardStatus, cardFromNote, cardShortId, COLUMNS, descriptionOf, movedCardText, newCardPath, orderForDrop, serializeCard, type Card } from '../../shared/kanban.js'
 import { Crash } from '../model.js'
-import { many, one } from '../rows.js'
+import { getConv, many, one } from '../rows.js'
 import { projectLogPath } from '../../shared/projectLog.js'
-import { capForMemory, closeMemory, openMemory, type MemoryAuthor } from './memory.js'
+import { capForMemory, closeMemory, LOOSE, openMemory, type MemoryAuthor } from './memory.js'
 import { closeVaults, KnowledgeError, openVault, type Vault } from './vault.js'
 
 export { closeMemory, closeVaults }
@@ -20,6 +20,10 @@ export function vaultFor(c: Pick<RouteCtx, 'dirs' | 'db'>, scope: unknown): Vaul
 const scopesOf = (c: Pick<RouteCtx, 'db'>): { scope: string; projectName: string | null }[] => [
   ...many<{ scope: string; projectName: string }>(c.db, 'SELECT id scope, name projectName FROM projects WHERE archived_at IS NULL ORDER BY created_at, id'),
   { scope: 'geral', projectName: null }]
+
+/** The project an agent's memory is limited to: its own chat's, never what the request says. undefined for the person, who sees all. */
+const memoryProject = (c: Pick<RouteCtx, 'db' | 'caller'>): string | undefined =>
+  c.caller?.kind === 'token' && c.caller.agent ? getConv(c.db, c.caller.agent.conversationId)?.project_id ?? LOOSE : undefined
 
 /** The app's text for a refusal (error.<code> in shared/i18n); `error` keeps the English line agents read. */
 const codeOf = (e: KnowledgeError): string =>
@@ -357,12 +361,12 @@ export const brainRoutes: Route[] = [
     const limit = rawLimit ? Number(rawLimit) : undefined
     const m = openMemory(c.dirs.data)
     return run(() => ({
-      facts: q !== null && q.trim() ? m.search(q, agent, Number.isFinite(limit) ? limit : undefined) : m.list(agent),
+      facts: q !== null && q.trim() ? m.search(q, agent, Number.isFinite(limit) ? limit : undefined, memoryProject(c)) : m.list(agent, memoryProject(c)),
       cap: capForMemory(agent),
     }))
   } },
   { method: 'POST', path: /^\/api\/memory$/, run: async (c, _r, _u, _m, body) => {
-    const b = (body ?? {}) as { text?: unknown; essential?: unknown; agentId?: unknown; authorAgentId?: unknown; conversationId?: unknown }
+    const b = (body ?? {}) as { text?: unknown; essential?: unknown; agentId?: unknown; authorAgentId?: unknown; conversationId?: unknown; projectId?: unknown; about?: unknown }
     if (typeof b.text !== 'string') throw new HttpError(400, 'text_required')
     const text = b.text
     const owner = typeof b.agentId === 'string' && b.agentId.trim() ? b.agentId.trim() : undefined
@@ -370,15 +374,22 @@ export const brainRoutes: Route[] = [
     const authorAgent = typeof b.authorAgentId === 'string' && b.authorAgentId.trim()
       ? b.authorAgentId.trim()
       : (owner && convId ? owner : undefined)
-    const author: MemoryAuthor = authorAgent
+    const me = c.caller?.kind === 'token' ? c.caller.agent : undefined
+    const author: MemoryAuthor = me // an AI signs as itself, whatever the request says
+      ? { kind: 'agent', agentId: me.agentId, conversationId: me.conversationId }
+      : authorAgent
       ? { kind: 'agent', agentId: authorAgent, ...(convId ? { conversationId: convId } : {}) }
       : { kind: 'user' }
+    const own = memoryProject(c)
+    const projectId = own === undefined ? (typeof b.projectId === 'string' ? b.projectId : null) // the person's undo puts it back
+      : b.about === 'person' ? null : own
     const m = openMemory(c.dirs.data)
     return run(() => m.add({
       text,
       author,
+      ...(projectId ? { projectId } : {}),
       ...(owner ? { agentId: owner } : {}),
-      ...(b.essential === true ? { essential: true } : {}),
+      ...(b.essential === true && !(me && !projectId) ? { essential: true } : {}),
     }))
   } },
   { method: 'POST', path: /^\/api\/memory\/remove$/, run: async (c, _r, _u, _m, body) => {
@@ -392,7 +403,7 @@ export const brainRoutes: Route[] = [
     })
   } },
   { method: 'POST', path: /^\/api\/memory\/update$/, run: async (c, _r, _u, _m, body) => {
-    const b = (body ?? {}) as { id?: unknown; text?: unknown; essential?: unknown }
+    const b = (body ?? {}) as { id?: unknown; text?: unknown; essential?: unknown; everywhere?: unknown }
     if (!Number.isInteger(b.id)) throw new HttpError(400, 'bad_id')
     if (b.text !== undefined && typeof b.text !== 'string') throw new HttpError(400, 'bad_text')
     if (b.essential !== undefined && typeof b.essential !== 'boolean') throw new HttpError(400, 'bad_essential')
@@ -400,6 +411,7 @@ export const brainRoutes: Route[] = [
     const patch = {
       ...(typeof b.text === 'string' ? { text: b.text } : {}),
       ...(typeof b.essential === 'boolean' ? { essential: b.essential } : {}),
+      ...(b.everywhere === true ? { everywhere: true } : {}),
     }
     const m = openMemory(c.dirs.data)
     return run(() => {

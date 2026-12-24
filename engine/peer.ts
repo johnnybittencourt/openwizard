@@ -296,7 +296,7 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
     const body = l.out
     l.out = { jobs: [], events: [] }
     try {
-      await doFetch(`${l.row.base}/api/peer/reply`, { method: 'POST', headers: { 'content-type': 'application/json', [PEER_HEADER]: l.row.token },
+      await doFetch(`${l.row.base}/api/peer/reply`, { redirect: 'error', method: 'POST', headers: { 'content-type': 'application/json', [PEER_HEADER]: l.row.token },
         body: JSON.stringify(body) })
     } catch { /* the link drops too; the host fails what it waited for */ }
     l.flushing = false
@@ -332,7 +332,8 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
           queue(l, { event: { sid: j.sid, e: hidePaths(e, { [cwd]: '.' }) } }) // without this machine's folders or user name
         }
         const opts: OpenOpts = { sessionRowId: `peer-${l.row.id}-${j.sid}`, started: j.open.started, cwd, level: 'ask',
-          systemPrompt: j.open.systemPrompt, env: o.env, bin: o.bin(provider) ?? { command: provider, args: [] }, secrets: knownSecrets, mcp: [], lent: true, promptDir: path.join(o.dataDir, PROMPTS),
+          systemPrompt: [j.open.systemPrompt, a.instructions].filter((x) => x.trim()).join('\n\n'), // the bot stays itself: the host only knows its name and role
+          env: o.env, bin: o.bin(provider) ?? { command: provider, args: [] }, secrets: knownSecrets, mcp: [], lent: true, promptDir: path.join(o.dataDir, PROMPTS),
           ...(j.open.nativeId && { nativeId: j.open.nativeId }), ...(j.open.model && { model: j.open.model }), ...(j.open.effort && { effort: j.open.effort }),
           ...(j.open.plan && { plan: true as const }), ...(j.open.introPending && { introPending: true as const }),
           ...(a.endpoint && { api: { base: a.endpoint, ...(a.api_key_env && { keyEnv: a.api_key_env }), ...(o.key(a.id) && { key: o.key(a.id) }) } }) }
@@ -374,14 +375,14 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
     l.ac = ac
     let opened = false
     try {
-      const r = await doFetch(`${l.row.base}/api/peer/stream`, { headers: { [PEER_HEADER]: l.row.token }, signal: ac.signal })
+      const r = await doFetch(`${l.row.base}/api/peer/stream`, { redirect: 'error', headers: { [PEER_HEADER]: l.row.token }, signal: ac.signal })
       if (r.status === 401 || r.status === 403) l.tries = RECONNECT_TRIES // revoked: no point retrying
       if (r.ok && r.body) {
         opened = true
         l.state = 'online'
         l.tries = 0
         changed()
-        void doFetch(`${l.row.base}/api/peer/agents`, { method: 'POST', headers: { 'content-type': 'application/json', [PEER_HEADER]: l.row.token },
+        void doFetch(`${l.row.base}/api/peer/agents`, { redirect: 'error', method: 'POST', headers: { 'content-type': 'application/json', [PEER_HEADER]: l.row.token },
           body: JSON.stringify({ agents: offered() }) }).catch(() => undefined)
         const reader = r.body.pipeThrough(new TextDecoderStream()).getReader()
         let buf = ''
@@ -443,7 +444,7 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
       }
       let body: unknown
       try {
-        const r = await doFetch(`${base}/api/peer/redeem`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code }) })
+        const r = await doFetch(`${base}/api/peer/redeem`, { redirect: 'error', method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code }) })
         body = await r.json().catch(() => null)
         if (!r.ok) return { ok: false, error: isObj(body) && typeof body.error === 'string' ? body.error : 'invalid_code' }
       } catch {

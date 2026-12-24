@@ -5,6 +5,13 @@ import { BOT_MEMORY_LINES, BOT_TOOLS, buildBotPreamble, projectIndex } from './b
 const base = { name: 'Luna', project: 'Site', path: '/w/site', tools: BOT_TOOLS, role: 'Reviewer',
   instructions: 'Review the diff.', memory: 'Prefers short answers', lang: 'en' as const }
 
+test('a lent bot is told it only answers in text', () => {
+  const { text } = buildBotPreamble({ ...base, tools: [], lent: true, others: ['Rex'] })
+  assert.doesNotMatch(text, /read_chat|Your own tools|save to memory/i)
+  assert.match(text, /only answer in text/)
+  assert.match(text, /@Rex/)
+})
+
 test('bot preamble: identity, Tools, SOUL, fenced memory, Rules, in that order', () => {
   const { text } = buildBotPreamble(base)
   const at = (s: string) => { const i = text.indexOf(s); assert.ok(i >= 0, `missing ${s}`); return i }

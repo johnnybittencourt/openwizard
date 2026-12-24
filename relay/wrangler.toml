@@ -1,4 +1,4 @@
-# The OpenWizard relay (relay/README.md). Deploy only after the owner approves: npx wrangler deploy --config relay/wrangler.toml
+# The OpenWizard relay (relay/README.md). We host none; to run your own, change name and routes, then npx wrangler deploy --config relay/wrangler.toml
 name = "openwizard-relay"
 main = "worker.js"
 compatibility_date = "2025-06-01"

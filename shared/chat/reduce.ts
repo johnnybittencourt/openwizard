@@ -14,6 +14,7 @@ export type Pending = { messageId: string; commandId: string; text: string; atta
   mode?: 'steer' | 'queue' /* sent while the agent worked: Guiar agora or Enfileirar */; plan?: true /* Plano chip on */
   restart?: true /* Reiniciar turno: mode steer, always restarts */
   mentions?: string[] /* bound @ bot ids */
+  again?: string /* the message it repeats */
   create?: { agentId: string; projectId: string | null
     worktree?: { prefix?: string; base?: string; fromOrigin?: boolean } /* "Novo worktree": POST /api/worktrees runs first (idempotent, same conversation id) */ } /* first send of a new draft */ }
 export type Conv = { id: string; loaded: boolean; seq: number; messages: MessageView[] /* by n, visible only */; hasMore: boolean

@@ -1,30 +1,21 @@
 # OpenWizard relay
 
-Sharing a project works between two ordinary computers on the internet: no server of your own, no port forwarding, nothing
-else to install. Both apps keep a WebSocket to this relay, which pipes frames between them. It is a Cloudflare Worker with one
-Durable Object per room (`worker.js`, `wrangler.toml`). The same protocol runs locally in `dev.ts`, which the tests and the UI
-tours use.
+With a relay, sharing a project works between two ordinary computers on the internet: no port forwarding, nothing else to
+install. Both apps keep a WebSocket to it, and it pipes frames between them. We do not host one: run your own (below). It is a
+Cloudflare Worker with one Durable Object per room (`worker.js`, `wrangler.toml`).
+
+The same protocol runs in `dev.ts`, inside the app: with **Allow on my network** on, the host's computer is the relay for its own
+room (`engine/lan.ts`), open to private and VPN addresses only while something is shared. The tests and the UI tours use it too.
 
 The relay **can read nothing**, and keeps only the hash of each host's token. Everything between the two apps is end-to-end encrypted by the apps
 (`engine/relay.ts`): X25519 key agreement, HKDF-SHA256 and AES-256-GCM. If the relay leaks, it exposes no data and no access.
-
-## Deploy (after the owner approves)
-
-```sh
-npx wrangler login                                   # once, with the account that owns openwizard.site
-npx wrangler deploy --config relay/wrangler.toml     # publishes wss://relay.openwizard.site
-```
-
-Do not deploy without the owner's go-ahead. The app's default relay is `wss://relay.openwizard.site`
-(`shared/relay.ts` `DEFAULT_RELAY_URL`).
 
 ## Run your own
 
 Anyone can run a relay. Deploy this folder to your own account (change `name` and `routes` in `wrangler.toml`), then set
 **Settings > People and devices > Sharing > Advanced > Relay address** to `wss://your-relay.example.com` on the host's app and on the guests' apps. An invite
-made on a host with a relay other than ours carries it in its app link (`openwizard://join?code=…&relay=…`); a guest who only
-types the code uses their own setting. An empty setting turns the relay off: then invites work only through the host's own
-address (same network, or a server of your own).
+carries the relay in its app link (`openwizard://join?code=…&relay=…`); a guest who only types the code uses their own setting.
+An empty setting (the default) turns the relay off: then invites work on the same network, if allowed, or from a server of your own.
 
 For development, `npm run build && node dist/relay/dev.js 8790` starts a local relay; run the app with
 `OPENWIZARD_RELAY_URL=ws://127.0.0.1:8790` (the variable wins over the setting).

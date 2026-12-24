@@ -1,6 +1,6 @@
 {
   "name": "openwizard",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "type": "module",
   "description": "Workspace multiagente local-first: agentes de IA em conversas, rodando nas assinaturas e CLIs que você já usa.",
