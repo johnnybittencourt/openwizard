@@ -25,9 +25,12 @@ jobs:
             platform: windows
             args: --win
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
@@ -42,11 +45,12 @@ jobs:
         if: github.event_name == 'push'
         shell: bash
         run: node -e "if (!require('./desktop/update-keys.json').length) { console.error('desktop/update-keys.json is empty, see docs/RELEASING.md'); process.exit(1) }"
-      - run: npm ci
+      - run: npm ci --ignore-scripts
+      - run: node node_modules/electron/install.js
       - run: npm test
       - run: npm run build
       # identity '-' in shared/packaging.ts signs the Mac app ad hoc: no developer account, no keychain.
-      - run: npx electron-builder --config electron-builder.config.cjs ${{ matrix.args }} --publish never
+      - run: npx --no electron-builder --config electron-builder.config.cjs ${{ matrix.args }} --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
@@ -97,6 +101,7 @@ jobs:
           dir="$(cygpath "$LOCALAPPDATA")/Programs/openwizard"
           installed() { node -p "JSON.parse(require('@electron/asar').extractFile(process.argv[1], 'package.json')).version" "$(cygpath -m "$dir")/resources/app.asar"; }
           curl -fsSL -o "$RUNNER_TEMP/old.exe" https://downloads.openwizard.site/OpenWizard-1.0.21-x64.exe
+          [ "$(openssl dgst -sha512 -binary "$RUNNER_TEMP/old.exe" | openssl base64 -A)" = "AB9NdDwZhc5leWS6W/Jp6HtG4MjHA0eBtGcgL2i0TII/fazRHKF/RxCHgQGvCiGKzbIA6TMDG3jFU2rlykAPYw==" ] || { echo "not the 1.0.21 we published"; exit 1; }
           "$RUNNER_TEMP/old.exe" /S
           [ "$(installed)" = 1.0.21 ] || { echo "the previous app is not in $dir"; ls "$dir"; exit 1; }
           "$(ls release/OpenWizard-"$version"-x64.exe)" --updated /S
@@ -108,7 +113,7 @@ jobs:
           kill -0 "$pid" || { cat "$RUNNER_TEMP/start.log"; echo "the updated app exited on start"; exit 1; }
           kill "$pid"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: openwizard-${{ matrix.platform }}
           if-no-files-found: error

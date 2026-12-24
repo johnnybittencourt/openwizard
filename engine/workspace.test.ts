@@ -16,6 +16,7 @@ import {
   WORKSPACE_TOOLS_HINT,
   type PanelAction,
 } from '../shared/workspace.js'
+import { agentToken } from './agentToken.js'
 import { makeApi, type ApiEngine } from './api.js'
 import { fixedClock } from './clock.js'
 import { openDb } from './db.js'
@@ -69,12 +70,12 @@ async function setup(t: test.TestContext) {
     db.close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
-  const req = (method: string, p: string, body?: unknown): Promise<Res> =>
+  const req = (method: string, p: string, body?: unknown, as = auth): Promise<Res> =>
     new Promise((resolve, reject) => {
       const payload = body === undefined ? undefined : JSON.stringify(body)
       http.request({
         host: '127.0.0.1', port, path: p, method,
-        headers: { host: `127.0.0.1:${port}`, ...auth, ...(payload ? { 'content-type': 'application/json' } : {}) },
+        headers: { host: `127.0.0.1:${port}`, ...as, ...(payload ? { 'content-type': 'application/json' } : {}) },
       }, (res) => {
         let out = ''
         res.setEncoding('utf8').on('data', (c: string) => (out += c))
@@ -88,7 +89,7 @@ async function setup(t: test.TestContext) {
   ok('agent.create', { agentId: 'a1', name: 'Ana', provider: 'claude' }, 'cmd-a1')
   ok('conversation.create', { conversationId: 'c1', agentId: 'a1', title: 'Chat 1' }, 'cmd-c1')
   ok('conversation.create', { conversationId: 'c2', agentId: 'a1', title: 'Chat 2' }, 'cmd-c2')
-  return { port, token, auth, db, ctx, workspace, req }
+  return { port, token, auth, db, ctx, engine, workspace, req }
 }
 
 function sse(port: number, p: string, headers: http.OutgoingHttpHeaders) {
@@ -166,6 +167,16 @@ test('workspace store and HTTP routes: unknown conversation, capped size, panel 
   assert.equal(ev.kind, 'pr')
   assert.equal(ev.target, '42')
   assert.equal(ev.baseRev, 2)
+})
+
+test('with the browser off for AIs, an AI cannot open it in the panel; the person can', async (t) => {
+  const s = await setup(t)
+  const { settings, ...rest } = s.engine.state()
+  s.engine.state = () => ({ ...rest, settings: { ...settings, prefs: { ...settings.prefs, enableAgentBrowserAccess: false } } })
+  const open = { op: 'open', kind: 'browser' }
+  const refused = await s.req('POST', '/api/conversations/c1/panel', open, { authorization: `Bearer ${agentToken(s.token, 'c1', 'a1')}` })
+  assert.deepEqual([refused.status, JSON.parse(refused.body)], [403, { error: 'agent_browser_off' }])
+  assert.equal((await s.req('POST', '/api/conversations/c1/panel', open)).status, 200)
 })
 
 test('MCP server exposes workspace_state and panel tools end-to-end', async (t) => {

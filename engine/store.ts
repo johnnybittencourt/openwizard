@@ -54,6 +54,7 @@ import { codexModelViews, codexModels } from './providers/codex.js'
 import { TESTED } from './providers/index.js'
 import { onLost } from './recovery.js'
 import type * as Rows from './rows.js'
+import { staysHere } from './staysHere.js'
 import {
   ACTIVE, activeTurn, addDelivery, addEffect, addMessage, agentView, attachmentView, attentionView, conv, convPrs, convView, cutTools, emit, lastTurn,
   getAgent, getConv, getPersonalTeam, getProject, prView, projectView, toolRows, cpView, folderKey, openRewind, overlaps, rewindView, toolCpView, within, worktreeDir,
@@ -317,7 +318,7 @@ export function answeredAhead(db: Db, turnId: string, e: { summary: string; deta
   const t = getTurn(db, turnId)
   if (!t || (t.state !== 'starting' && t.state !== 'running') || guestOfTurn(db, t)) return false
   const { cwd } = getConv(db, t.conversation_id)!
-  if (onlyReads(asked, cwd)) return true
+  if (onlyReads(asked, cwd) && staysHere(asked.detail.input, cwd)) return true
   const grants = t.plan ? [] : many<{ granted: string }>(db, `SELECT a.granted FROM attention a JOIN turns t ON t.id = a.turn_id
     WHERE a.conversation_id = ? AND a.granted IS NOT NULL AND a.level = ? AND t.agent_id = ?`, t.conversation_id, t.level, t.agent_id)
   return grants.length > 0 && covered(grants.map((g) => JSON.parse(g.granted) as GrantView), asked, cwd)

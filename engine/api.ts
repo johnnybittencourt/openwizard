@@ -41,7 +41,8 @@ import { deliverNotice, parseStoredNotify } from './notify.js'
 import { PEER_HEADER } from './peer.js'
 import { projectFolder } from './projectFolder.js'
 import { rewindRoutes } from './rewind.js'
-import { attentionView, getConv, getTurn, isObj, many, one, personRooted, toolRows } from './rows.js'
+import { agentState, refusedBody, refusedCommand, refusedRoute } from './agentGate.js'
+import { attentionView, getConv, getTurn, isObj, many, one, toolRows } from './rows.js'
 import { HEADERS, json } from './server.js'
 import { checkGuestCommand, guestEvent, guestPaths, guestSnapshot, guestState } from './shareApi.js'
 import { createJoined } from './joined.js'
@@ -107,10 +108,6 @@ const WEBHOOK_RATE_LIMIT = 30
 const WEBHOOK_RATE_WINDOW_MS = 60_000
 const PAIR_RATE_LIMIT = 10
 const PAIR_RATE_WINDOW_MS = 60_000
-/** Membership, team and agent instructions: an agent runs them only in a turn the person started (not a bot or a routine). */
-const PERSON_ONLY_COMMANDS: ReadonlySet<string> = new Set(['project.team', 'team.update', 'agent.create', 'agent.update', 'agent.archive'])
-/** Saying yes to an AI: never an AI's, not even in the person's turn (a program it runs can read its key). */
-const ANSWERS: ReadonlySet<string> = new Set(['attention.answer', 'attention.revoke', 'routine.decide'])
 /** What sending a message may run: /api/warm tries these and undoes them. */
 const WARM_COMMANDS: ReadonlySet<string> = new Set(['agent.create', 'conversation.create', 'message.send'])
 const OWNER_ONLY_COMMANDS: ReadonlySet<string> = new Set(['account.create', 'account.rename', 'account.delete', 'login.update', 'models.set'])
@@ -228,7 +225,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
 
   function clientIp(req: http.IncomingMessage): string {
     if (trustProxy) {
-      const xff = String(req.headers['x-forwarded-for'] ?? '').split(',')[0]?.trim()
+      const xff = String(req.headers['x-forwarded-for'] ?? '').split(',').at(-1)?.trim() // what the proxy itself added: the ones before it are the client's word
       if (xff) return xff
     }
     return req.socket.remoteAddress ?? 'unknown'
@@ -650,15 +647,11 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
       return json(req, res, 403, { error: 'owner_only' })
     }
     if (caller.kind === 'token' && caller.agent && isObj(body) && typeof body.type === 'string') {
-      if (ANSWERS.has(body.type)) return json(req, res, 403, { error: 'person_only' })
-      const { conversationId, agentId } = caller.agent
-      const guest = guestOfAgent(engine.db, conversationId, agentId) !== null // a guest is not the person: nor may their request leave a routine behind
-      if (guest ? PERSON_ONLY_COMMANDS.has(body.type) || body.type.startsWith('routine.')
-        : PERSON_ONLY_COMMANDS.has(body.type) && !personRooted(engine.db, conversationId, agentId)) return json(req, res, 403, { error: 'person_only' })
+      // A guest is not the person: their request leaves no routine behind.
+      const no = body.type.startsWith('routine.') && guestOfAgent(engine.db, caller.agent.conversationId, caller.agent.agentId) !== null ? 'person_only'
+        : refusedCommand(engine.db, caller.agent, body)
+      if (no) return json(req, res, 403, { error: no })
     }
-    // Where an API connection's saved key is sent is never an agent's choice, nor is an access level.
-    if (caller.kind === 'token' && caller.agent && isObj(body) && (body.type === 'agent.update' || body.type === 'agent.create') && isObj(body.payload)
-      && (body.payload.endpoint !== undefined || body.payload.apiKeyEnv !== undefined || body.payload.level !== undefined)) return json(req, res, 403, { error: 'owner_only' })
     if (isObj(body) && body.type === 'project.create' && isObj(body.payload) && typeof body.payload.folder === 'string') {
       const f = await projectFolder(engine.db, body.payload.folder)
       if ('error' in f) return json(req, res, 200, { receipt: { commandId: String(body.id ?? ''), type: body.type, status: 'rejected', result: null,
@@ -737,6 +730,8 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
     let out: RouteOut
     try {
       const body = method === 'POST' ? await readJson(req, r.maxBody) : undefined
+      const no = method === 'POST' && caller.kind === 'token' && caller.agent ? refusedBody(engine.db, caller.agent, url.pathname, engine.kit.dirs.data, body) : null
+      if (no) return json(req, res, 403, { error: no }), true
       // What a route queues for an agent is that agent's, exactly as through /api/commands.
       const mine: ApiEngine = caller.kind === 'token' && caller.agent ? Object.create(engine, { command: { value: (cmd: unknown) => engine.command(cmd, caller) } }) : engine
       out = await r.run({ ...engine.kit, db: engine.db, engine: mine, caller, now: () => (engine.clock ?? Date).now() }, req, url, g, body)
@@ -808,6 +803,8 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
         req.resume()
         return json(req, res, 403, { error: 'owner_only' })
       }
+      const no = caller.kind === 'token' && caller.agent ? refusedRoute(engine.db, caller.agent, req.method ?? 'GET', url) : null
+      if (no) return req.resume(), json(req, res, 403, { error: no })
       if (await shareRoutes(req, res, p)) return
       if (p === '/api/devices') {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -958,6 +955,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') return json(req, res, 405, { error: 'method_not_allowed' }, { Allow: 'GET, HEAD' })
       // A request the relay carried says so (engine/relay.ts sets it on the loopback replay; from anyone else it only changes a label).
+      if (p === '/api/state' && caller.kind === 'token' && caller.agent) return json(req, res, 200, agentState(engine.state(), caller.agent))
       if (p === '/api/state') return json(req, res, 200, guest ? guestState(engine.db, { ...engine.state(), sharing: sharing() }, guest,
         req.headers['x-openwizard-via'] === 'relay' ? 'relay' : 'direct')
         : { ...engine.state(), sharing: sharing(), caller: { role: caller.role, deviceId: caller.deviceId },

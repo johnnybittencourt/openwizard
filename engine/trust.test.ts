@@ -25,10 +25,10 @@ test('only what runs by itself counts; notes, plain skills, reading permissions 
       '.claude/settings.json': JSON.stringify({ model: 'sonnet', permissions: { allow: ['Read(./**)', 'Grep'], deny: ['Bash'] }, outputStyle: 'x' }) })
     assert.deepEqual(kinds(), [])
     put(dir, { '.claude/settings.json': JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'node  x.js' }] }] }, env: { NODE_OPTIONS: 'valor-secreto' },
-      apiKeyHelper: './key.sh', enabledPlugins: { 'p@m': true, 'q@m': false }, permissions: { allow: ['Bash(npm test)'] } }),
+      apiKeyHelper: './key.sh', statusLine: { type: 'command', command: './line.sh' }, enabledPlugins: { 'p@m': true, 'q@m': false }, permissions: { allow: ['Bash(npm test)', 'Read(//etc/**)', 'Read(./src/**)'], additionalDirectories: ['../x'] } }),
       '.claude/commands/ship.md': '---\nallowed-tools: Bash(git push:*)\n---\nx', '.claude/agents/z.md': '---\nname: z\nhooks:\n  Stop:\n    - x\n---\n',
       '.claude/skills/b/SKILL.md': 'now: !`date`' })
-    assert.deepEqual(kinds(), ['hook Stop: node x.js', 'env NODE_OPTIONS', 'command apiKeyHelper: ./key.sh', 'plugin p@m', 'allow Bash(npm test)',
+    assert.deepEqual(kinds(), ['hook Stop: node x.js', 'env NODE_OPTIONS', 'command apiKeyHelper: ./key.sh', 'command statusLine: ./line.sh', 'plugin p@m', 'allow additionalDirectories: ../x', 'allow Bash(npm test)', 'allow Read(//etc/**)',
       'skill .claude/skills/b/SKILL.md', 'skill .claude/commands/ship.md', 'skill .claude/agents/z.md'])
     put(dir, { '.claude/settings.json': '{ not json' })
     assert.equal(scanFolder(dir)[0]?.kind, 'other', 'what we cannot read is not called harmless')

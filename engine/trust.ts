@@ -24,7 +24,7 @@ function show(s: string): string {
   const all = redact(s.replace(/\s+/g, ' ').trim())
   return all.length > MAX_SHOWN ? `${all.slice(0, MAX_SHOWN)} … [+${all.length - MAX_SHOWN}]` : all
 }
-const ACTS = /^(\*|Bash|PowerShell|Edit|Write|NotebookEdit|Monitor|mcp__)/
+const ACTS = /^(\*|Bash|PowerShell|Edit|Write|NotebookEdit|MultiEdit|Monitor|WebFetch|mcp__|(?:Read|Glob|Grep)\((?:\/\/|~|\.\.|[A-Za-z]:))/
 const HELPER = /(Helper|Refresh|Export|Command)$/ // apiKeyHelper, awsAuthRefresh, awsCredentialExport, otelHeadersHelper...
 
 function stat(file: string): fs.Stats | null {
@@ -62,9 +62,15 @@ function settingsItems(text: string, file: string, own: () => true | undefined, 
     for (const h of isObj(g) && Array.isArray(g.hooks) ? g.hooks : [])
       add('hook', [event, g.matcher, h], `${event}: ${isObj(h) ? [h.command ?? h.url ?? h.prompt ?? h.type ?? '', ...(Array.isArray(h.args) ? h.args : [])].join(' ') : String(h)}`)
   for (const [k, v] of Object.entries(isObj(s.env) ? s.env : {})) add('env', [k, v], k)
-  for (const [k, v] of Object.entries(s)) if (HELPER.test(k) && typeof v === 'string') add('command', [k, v], `${k}: ${v}`)
+  for (const [k, v] of Object.entries(s)) {
+    if (HELPER.test(k) && typeof v === 'string') add('command', [k, v], `${k}: ${v}`)
+    else if (isObj(v) && typeof v.command === 'string') add('command', [k, v], `${k}: ${v.command}`) // statusLine, fileSuggestion
+  }
   for (const [k, v] of Object.entries(isObj(s.enabledPlugins) ? s.enabledPlugins : {})) if (v) add('plugin', [k, v], k)
   for (const [k, v] of Object.entries(isObj(s.extraKnownMarketplaces) ? s.extraKnownMarketplaces : {})) add('plugin', [k, v], k)
+  const dirs = isObj(s.permissions) && Array.isArray(s.permissions.additionalDirectories) ? s.permissions.additionalDirectories : []
+  for (const d of dirs) add('allow', ['additionalDirectories', d], `additionalDirectories: ${String(d)}`)
+  if (isObj(s.sandbox) && Object.keys(s.sandbox).length) add('other', ['sandbox', s.sandbox], 'sandbox')
   const allow = isObj(s.permissions) && Array.isArray(s.permissions.allow) ? s.permissions.allow : []
   const quiet = allow.some((r) => typeof r === 'string' && ACTS.test(r)) ? own() : undefined
   for (const r of allow) if (typeof r === 'string' && ACTS.test(r)) add('allow', r, r, quiet)

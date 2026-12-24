@@ -351,7 +351,7 @@ export const PROJECT_CHAT_EAGER_TOOLS = ['read_chat', 'search_chats', 'log_entry
 /** A bot's up-front tools: talk within its project, report progress; nothing that opens chats (one leading its own chat also delegates). */
 export const BOT_EAGER_TOOLS = ['list_chats', 'read_chat', 'search_chats', 'send_to_chat', 'ask_chat', 'task_status', 'post_progress'] as const
 /** Not offered to a bot called into a chat it does not own: it answers there instead. */
-export const BOT_HIDDEN_TOOLS = ['open_chat', 'delegate_task'] as const
+export const BOT_HIDDEN_TOOLS = ['open_chat', 'delegate_task', 'start_worker'] as const
 /** How long delegate_task keeps its caller waiting for the answer. */
 export const DELEGATE_WAIT_MS = 5 * 60_000
 /** The longest answer handed over as a tool result; a longer delegated one also arrives whole, as a message. */

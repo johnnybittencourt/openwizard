@@ -5,7 +5,7 @@ else to install. Both apps keep a WebSocket to this relay, which pipes frames be
 Durable Object per room (`worker.js`, `wrangler.toml`). The same protocol runs locally in `dev.ts`, which the tests and the UI
 tours use.
 
-The relay **stores nothing and can read nothing**. Everything between the two apps is end-to-end encrypted by the apps
+The relay **can read nothing**, and keeps only the hash of each host's token. Everything between the two apps is end-to-end encrypted by the apps
 (`engine/relay.ts`): X25519 key agreement, HKDF-SHA256 and AES-256-GCM. If the relay leaks, it exposes no data and no access.
 
 ## Deploy (after the owner approves)
@@ -32,7 +32,8 @@ For development, `npm run build && node dist/relay/dev.js 8790` starts a local r
 ## How it works
 
 - **Rooms.** A host holds a random secret token; its room is the first 8 Crockford base32 characters of `sha256(token)`. Only
-  whoever holds the token can be the host of that room, and the relay checks it without storing anything. A new host connection
+  whoever holds the token can be the host of that room: the relay keeps the whole hash of the first token that opens it and
+  refuses any other. A new host connection
   replaces the old one (close code 4409).
 - **Invite codes.** `OW-RRRR-RRRR-SSSS-SSSS`: the room, then 40 random bits. The guest's app reaches the room and proves it
   knows the code with a tag (a hash of `scrypt(code)`), never the code itself. The code is single use, expires (1 h, 24 h or
@@ -57,7 +58,7 @@ The relay is public and the code is open, so it defends itself (numbers in `shar
 | Bytes per room per minute, both ways | 32 MiB | the sender is closed (4429) |
 | Guest connections per host | 16 | refused (4429) |
 | Guest connections per address per host | 4 | refused (4429) |
-| Code lookups per address | 30 a minute | refused (4429), via the `LOOKUPS` rate-limit binding |
+| Code lookups per address, and host connections per address | 30 a minute each | refused (4429), via the `LOOKUPS` rate-limit binding |
 | Handshake | 512 bytes, within 10 s, must start with `OWR1` | closed (4400) |
 | Idle guest | 15 min without a frame either way | closed (4408) |
 | Host ping | every 5 min while connected; no pong by the next one | closed (4408); the app reconnects |

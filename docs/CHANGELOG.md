@@ -8,6 +8,10 @@ Formato inspirado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)
 
 - Segurança: o que a IA digita em uma página (senha, token, código) não é mais gravado no histórico, nas aprovações nem nos eventos; o que versões anteriores gravaram é apagado do banco ao abrir. Cópias de segurança antigas ficam como estão.
 - Segurança: a leitura oculta de uma página não sai do site aprovado; um redirecionamento para outro site pede nova aprovação antes de abrir.
+- Segurança: a chave que cada IA recebe só vale para o próprio chat, os chats do mesmo projeto e as ferramentas do app. Antes, ela alcançava o terminal, o e-mail e as notas de outros chats e podia mudar agentes e rotinas de outros projetos.
+- Segurança: um comando que só lê volta a pedir aprovação quando um atalho leva para fora da pasta ou quando a configuração Git do projeto roda um programa.
+- Segurança: com o navegador desligado para as IAs, elas também não o abrem pelo painel. A pergunta de confiança da pasta mostra os comandos de `statusLine` e `fileSuggestion`.
+- Segurança: atrás de um proxy, o limite de tentativas conta o endereço que o proxy viu. A sala de compartilhamento pertence à primeira chave que a abriu.
 - O chat mantém a própria IA e o modelo ao reabrir o app, mesmo quando um bot respondeu primeiro.
 - Permitir um site no navegador não trava mais o app.
 - Sair de uma rotina logo depois de editar não perde a última mudança, e Rodar agora usa sempre o que você acabou de escrever.
