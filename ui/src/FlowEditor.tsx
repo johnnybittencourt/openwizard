@@ -16,7 +16,7 @@ import { Resizer } from './side.js'
 import { describe, fromCron, ScheduleField, toCron, type Plan } from './Routines.js'
 import { Switch } from './Settings.js'
 import { errorKey, useTime } from './status.js'
-import { PROVIDER_NAMES, useEngineState } from './store.js'
+import { PROVIDER_NAMES, runRoutine, shown, useEngineState } from './store.js'
 import './flow.css'
 
 const PORT_Y = 22
@@ -46,16 +46,41 @@ function Editor({ r, s }: { r: RoutineView; s: StateView }) {
 
   // Autosave: 600 ms after the last edit; a refusal shows in the header and the draft stays as typed.
   const first = useRef(true)
+  const unsaved = useRef<Draft | null>(null)
+  const saving = useRef<Promise<boolean>>(Promise.resolve(true))
+  const left = useRef(false)
+  /** Saves what is not saved yet, after a save still on its way. False: refused, and the draft waits for the next try. */
+  const flush = () => (saving.current = saving.current.then(async (before) => {
+    const x = unsaved.current
+    if (!x) return before
+    unsaved.current = null
+    const res = await command('routine.update', { routineId: r.id, name: x.name, schedule: toCron(x.plan), quiet: x.quiet, steps: x.steps, layout: x.layout })
+    if (!res?.ok) unsaved.current ??= x
+    if (left.current) shown(res)
+    else if (unsaved.current === null || unsaved.current === x) setSave(res?.ok ? 'saved' : { err: res?.code ?? 'offline' })
+    return !!res?.ok
+  }))
   useEffect(() => {
     if (first.current) return void (first.current = false)
-    if (!parseCron(toCron(d.plan))) return setSave({ err: 'bad_schedule' })
+    if (!parseCron(toCron(d.plan))) return (unsaved.current = null), setSave({ err: 'bad_schedule' })
+    unsaved.current = d
     setSave('saving')
-    const id = setTimeout(async () => {
-      const res = await command('routine.update', { routineId: r.id, name: d.name, schedule: toCron(d.plan), quiet: d.quiet, steps: d.steps, layout: d.layout })
-      setSave(res?.ok ? 'saved' : { err: res?.code ?? 'offline' })
-    }, 600)
+    const id = setTimeout(flush, 600)
     return () => clearTimeout(id)
   }, [d])
+  // Leaving within those 600 ms still saves.
+  useEffect(() => {
+    left.current = false
+    return () => {
+      left.current = true
+      if (unsaved.current) void flush()
+    }
+  }, [])
+  const runNow = async () => {
+    if (!parseCron(toCron(d.plan))) return // the header says why: nothing runs with half an edit
+    setRunId(null)
+    if (await flush()) await runRoutine(r.id)
+  }
 
   const put = (p: Partial<Draft>) => setD((x) => ({ ...x, ...p }))
   const putStep = (id: string, p: Partial<FlowStep>) => put({ steps: d.steps.map((x) => (x.id === id ? ({ ...x, ...p } as FlowStep) : x)) })
@@ -92,7 +117,7 @@ function Editor({ r, s }: { r: RoutineView; s: StateView }) {
         </span>
         <span className="rt-gap" />
         <Switch testid="flow-enabled" label={t('rt.enabled')} on={r.enabled} onChange={(v) => void command('routine.update', { routineId: r.id, enabled: v })} />
-        <button className="btn primary rt-run" type="button" data-testid="flow-run" onClick={() => (setRunId(null), void command('routine.run', { routineId: r.id, runId: crypto.randomUUID() }))}>
+        <button className="btn primary rt-run" type="button" data-testid="flow-run" onClick={() => void runNow()}>
           <PlayIcon size={12} />{t('rt.runNow')}
         </button>
       </header>

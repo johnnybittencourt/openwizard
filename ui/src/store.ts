@@ -464,6 +464,12 @@ export const compact = async (convId: string, save = false) => {
   const r = await command('session.compact', { conversationId: convId, ...(save && { save }) })
   if (!r?.ok) failed(r)
 }
+/** "Rodar agora": says so when the routine or its chat is still busy and this run was skipped. */
+export async function runRoutine(routineId: string): Promise<void> {
+  const r = await command('routine.run', { routineId, runId: crypto.randomUUID() })
+  if (!r?.ok) failed(r)
+  else if (r.receipt?.result?.skipped) toast({ key: 'rt.busy' })
+}
 export const resend = (deliveryId: string) => command('delivery.resend', { deliveryId, messageId: crypto.randomUUID() })
 
 /** A failed command as a toast: what to do, plus the code to copy. */
@@ -577,7 +583,7 @@ export const listFiles = async (convId: string) => (await getJson<AttachmentView
 
 // --- E3: queue, questions, rewind, fork, draft comments and plan, Mudanças, Git, project actions ---
 /** A refusal as a toast; the result passes through. */
-const shown = (r: Result | null): Result | null => (r?.ok || failed(r), r)
+export const shown = (r: Result | null): Result | null => (r?.ok || failed(r), r)
 
 /** Editar on a queued row: editing holds its lane; text saves it. Refusals come back to the caller (not_queued keeps the text). */
 export const editQueued = (deliveryId: string, o: { editing?: boolean; text?: string }) => command('delivery.edit', { deliveryId, ...o })

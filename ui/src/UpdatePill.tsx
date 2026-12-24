@@ -73,7 +73,7 @@ export function UpdatePill() {
     : isChecking ? t('upd.checking')
     : t('upd.all.title')
 
-  const url = version ? releaseUrl(BRAND.releases, version) : null
+  const url = version ? releaseUrl(BRAND.releases) : null
   const subtitle =
     'releasedAt' in u && u.releasedAt && !Number.isNaN(Date.parse(u.releasedAt))
       ? `${vTag} · ${new Date(u.releasedAt).toLocaleDateString()}`

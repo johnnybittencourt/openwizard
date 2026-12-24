@@ -138,13 +138,26 @@ explorerRoutes.push({ method: 'POST', path: /^\/api\/look$/, async run(c, _req, 
   if (!isAllowedBrowserUrl(url)) return { status: 400, body: { error: 'only http(s) pages' } }
   // "Acesso do agente ao navegador" off: the agent cannot open pages.
   if (c.engine.state().settings.prefs?.enableAgentBrowserAccess === false) return { status: 403, body: { error: 'agent_browser_off' } }
-  const approval = await requestBrowserApproval(c, String(conversationId ?? ''), 'navigate', { url }, { site: normalizeBrowserSite(url) ?? undefined })
-  if (!approval.ok) return { status: 403, body: { error: approval.error } }
-  try {
-    return { status: 200, body: await lookAt(url, path.join(c.dirs.data, 'looks')) }
-  } catch (e) {
-    return { status: 502, body: { error: (e as Error).message } }
+  // Each site a redirect leads to is asked for before it is opened; a site already approved in this look is not asked again.
+  const approved = new Set<string>()
+  let at = url
+  for (let hop = 0; hop < 10; hop++) {
+    const site = isAllowedBrowserUrl(at) ? normalizeBrowserSite(at) : null
+    if (!site) return { status: 400, body: { error: 'only http(s) pages' } }
+    if (!approved.has(site)) {
+      const approval = await requestBrowserApproval(c, String(conversationId ?? ''), 'navigate', { url: at }, { site })
+      if (!approval.ok) return { status: 403, body: { error: approval.error } }
+      approved.add(site)
+    }
+    try {
+      const seen = await lookAt(at, site, path.join(c.dirs.data, 'looks'))
+      if (!('redirect' in seen)) return { status: 200, body: seen }
+      at = seen.redirect
+    } catch (e) {
+      return { status: 502, body: { error: (e as Error).message } }
+    }
   }
+  return { status: 502, body: { error: 'too many redirects' } }
 } })
 
 // --- private notepad per conversation (only the person sees it; agents never read it) ------------

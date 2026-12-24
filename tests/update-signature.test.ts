@@ -75,6 +75,22 @@ test('signed update: each platform accepts its good release and refuses every al
   }
 })
 
+test('the Mac feed lists the Apple Silicon zip first: apps up to 1.0.21 take the first zip, and all of them are Apple Silicon', async (t) => {
+  const r = await release(t)
+  const at = r.feedFile('latest-mac.yml')
+  const intel = 'App-1.2.0-x64.zip'
+  fs.writeFileSync(path.join(path.dirname(at), intel), 'intel bytes')
+  const sha = await sha512Of(path.join(path.dirname(at), intel))
+  const arm = r.feed('latest-mac.yml').files[0]
+  // As electron-builder writes it: Intel first, at the top level too.
+  fs.writeFileSync(at, `version: 1.2.0\nfiles:\n  - url: ${intel}\n    sha512: ${sha}\n    size: 11\n  - url: ${arm.url}\n    sha512: ${arm.sha512}\n    size: 9\npath: ${intel}\nsha512: ${sha}\nreleaseDate: '2026-12-22T00:00:00.000Z'\n`)
+  await signRelease(r.out, r.key.file, r.keys)
+  const feed = r.feed('latest-mac.yml')
+  assert.deepEqual(feed.files.map((f: { url: string }) => f.url), [arm.url, intel])
+  assert.deepEqual([feed.path, feed.sha512, feed.releaseDate], [arm.url, arm.sha512, '2026-12-22T00:00:00.000Z'])
+  assert.equal(reasonOf(() => checkRelease(feed, '1.1.0', r.keys, 'darwin')), 'accepted')
+})
+
 test('signed update: an old release dressed up as a new one is refused', async (t) => {
   const r = await release(t, '1.1.0')
   await signRelease(r.out, r.key.file, r.keys)
@@ -129,7 +145,9 @@ test('signing on the owner\'s machine: the key stays out of the project, is neve
   const r = await release(t)
   assert.throws(() => createKey(path.join(root, 'owner.pem'), r.keysFile), /dentro do projeto/)
   assert.throws(() => createKey(path.join(root, 'nova', 'pasta', 'owner.pem'), r.keysFile), /dentro do projeto/)
-  assert.throws(() => createKey(path.join(r.dir, 'x', '..', '..', path.relative(os.tmpdir(), path.join(root, 'k.pem'))), r.keysFile), /dentro do projeto/)
+  const fromTemp = path.relative(os.tmpdir(), path.join(root, 'k.pem'))
+  // On another Windows drive there is no relative way in.
+  if (!path.isAbsolute(fromTemp)) assert.throws(() => createKey(path.join(r.dir, 'x', '..', '..', fromTemp), r.keysFile), /dentro do projeto/)
   assert.equal(fs.existsSync(path.join(root, 'nova')), false)
   assert.throws(() => createKey(r.key.file, r.keysFile), /já existe/)
   if (process.platform === 'win32') {

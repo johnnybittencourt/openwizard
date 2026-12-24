@@ -49,7 +49,7 @@ test('tx commits, rolls back on throw, refuses nesting', () => {
   )
   assert.throws(() => tx(db, () => tx(db, () => 0)), /nested/)
   assert.equal(db.isTransaction, false)
-  assert.deepEqual(db.prepare('SELECT key FROM kv ORDER BY key').all().map((r) => r.key), ['ok'])
+  assert.deepEqual(db.prepare('SELECT key FROM kv ORDER BY key').all().map((r) => r.key), ['ok', 'typed.hidden'])
   db.close()
 })
 
@@ -255,6 +255,52 @@ test('repair on open: a built-in agent moved to another AI is its own AI again; 
     { id: 'claude', provider: 'claude', model: 'sonnet' },
     { id: 'codex', provider: 'codex', model: null },
   ])
+})
+
+test('reopening keeps a chat with its own AI when a bot called by @ gave the first answer', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-db-'))
+  const file = path.join(dir, 'engine.db')
+  let db = openDb(file)
+  db.exec(`PRAGMA foreign_keys = OFF;
+    INSERT INTO agents (id, name, provider, persona, created_at) VALUES ('claude', 'Claude', 'claude', NULL, 1), ('bot-x', 'Atlas', 'claude', '{}', 1);
+    INSERT INTO conversations (id, title, agent_id, model, provider, cwd, created_at) VALUES ('c1', 'Chat', 'claude', 'opus', 'claude', '/w', 1);
+    INSERT INTO messages (id, conversation_id, n, author, agent_id, turn_id, text, created_at) VALUES ('m1', 'c1', 1, 'person', NULL, NULL, '@Atlas oi', 1), ('m2', 'c1', 2, 'agent', 'bot-x', 't1', 'Oi', 2)`)
+  db.close()
+  db = openDb(file)
+  t.after(() => (db.close(), fs.rmSync(dir, { recursive: true, force: true })))
+  assert.deepEqual({ ...db.prepare('SELECT agent_id, model, provider FROM conversations').get() }, { agent_id: 'claude', model: 'opus', provider: 'claude' })
+})
+
+test('what agents typed into pages before 1.1.1 leaves the file, once; everything else stays', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-db-'))
+  const file = path.join(dir, 'engine.db')
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  let db = openDb(file)
+  db.exec('PRAGMA foreign_keys = OFF')
+  const call = db.prepare(`INSERT INTO tool_calls (turn_id, id, name, kind, verb, state, text_at, started_at, input, output) VALUES ('t1', ?, ?, 'mcp', 'mcp', 'ok', 0, 1, ?, ?)`)
+  call.run('u1', 'mcp__openwizard__browser_fill', JSON.stringify({ fields: [{ ref: 'e1', value: 'S3GREDO' }] }), 'values S3GREDO')
+  call.run('u2', 'openwizard/browser_type', '{"ref":"e1","text":"S3GREDO cut', null)
+  call.run('u3', 'execute', JSON.stringify({ ServerName: 'openwizard', ToolName: 'browser_type', Arguments: { ref: 'e1', text: 'S3GREDO' } }), null)
+  call.run('u4', 'Bash', JSON.stringify({ command: 'grep browser_type' }), 'kept')
+  call.run('u5', 'browser_type(ref: e1, text: S3GREDO)', null, null)
+  call.run('u6', 'mcp__openwizard__browser_read', '{}', '- [e1] input (value="S3GREDO")')
+  call.run('u7', 'preview_act', JSON.stringify({ action: 'type', text: 'S3GREDO' }), 'S3GREDO')
+  db.prepare(`INSERT INTO events (stream, type, at, data) VALUES ('conv:c1', 'tool.changed', 1, ?)`).run(JSON.stringify({ tool: { name: 'browser_type(text: S3GREDO)', summary: 'S3GREDO' }, view: { name: 'browser_type(text: S3GREDO)' } }))
+  const detail = { tool: 'browser_type', input: { ref: 'e1', text: 'S3GREDO' }, site: 'https://a.example' }
+  db.prepare(`INSERT INTO attention (id, turn_id, conversation_id, kind, provider_request_id, summary, options, detail, level, state, closed_at, expires_at, created_at)
+    VALUES ('a1', 't1', 'c1', 'approval', 'p1', 'browser_type e1', '[]', ?, 'ask', 'expired', 2, 2, 1)`).run(JSON.stringify(detail))
+  db.prepare(`INSERT INTO events (stream, type, at, data) VALUES ('conv:c1', 'attention.changed', 1, ?)`).run(JSON.stringify({ attention: { id: 'a1', summary: 'browser_type e1', detail } }))
+  db.exec(`DELETE FROM kv WHERE key = 'typed.hidden'`)
+  db.close()
+  db = openDb(file)
+  const kept = db.prepare('SELECT id, name, input, output FROM tool_calls ORDER BY id').all().map((r) => ({ ...r }))
+  const shown = JSON.parse((db.prepare('SELECT detail FROM attention').get() as { detail: string }).detail)
+  assert.throws(() => db.exec('UPDATE events SET at = 2'), /events_append_only/)
+  db.close()
+  assert.deepEqual(shown, { ...detail, input: { ref: 'e1', text: '••••' } })
+  assert.deepEqual([kept[4]!.name, kept[5]!.output], ['browser_type', '- [e1] input (value="••••")'])
+  assert.deepEqual([kept[1], kept[3]].map(({ name: _, ...r }: any) => r), [{ id: 'u2', input: null, output: null }, { id: 'u4', input: '{"command":"grep browser_type"}', output: 'kept' }])
+  for (const f of fs.readdirSync(dir)) assert.ok(!fs.readFileSync(path.join(dir, f)).includes('S3GREDO'), f)
 })
 
 test('tx: onCommit runs after COMMIT only; a fired failpoint makes tx refuse', async () => {

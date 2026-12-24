@@ -1,5 +1,6 @@
 // Rows shared by the store, recovery, the runtime and the scheduler: SQL helpers, the views the events carry,
 // and the small writes that keep a projection and its event together (call them inside a transaction).
+import { TYPED } from '../shared/agentTools.js'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import type { SQLInputValue } from 'node:sqlite'
@@ -76,7 +77,8 @@ export const toolView = (t: ToolCall & { attention_id?: string | null }): ToolVi
   added: t.added, removed: t.removed, attentionId: t.attention_id ?? null, ...(t.cp && { cp: toolCpView(JSON.parse(t.cp)) }),
   // ponytail: input is the stored <= 8 KiB redacted copy; two huge inputs equal in their first 8 KiB share a sig
   // a finished call counts its output too: re-reading a page that changes (polling) is progress, not a loop
-  ...(t.input !== null && { sig: createHash('sha1').update(`${t.name}\0${sigInput(t.kind, t.input)}\0${t.state === 'running' ? '' : t.output ?? ''}`).digest('hex').slice(0, 12) }) })
+  // typed text is hidden, so two different ones would look the same: such a call has no sig
+  ...(t.input !== null && !t.input.includes(TYPED) && { sig: createHash('sha1').update(`${t.name}\0${sigInput(t.kind, t.input)}\0${t.state === 'running' ? '' : t.output ?? ''}`).digest('hex').slice(0, 12) }) })
 /** What a call runs, for the loop check: a command's `description` (Claude and OpenCode rewrite it on every call) and its
  *  `timeout` (it does not change what runs) do not count. Codex commands carry only {command, cwd}. An input cut at 8 KiB
  *  is not JSON and counts whole. */

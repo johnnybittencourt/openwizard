@@ -16,7 +16,7 @@ Um arquivo só: `npx tsc -p tsconfig.json && node --test dist/engine/rules.test.
 
 Um teste novo é um `*.test.ts` ao lado do código (`engine/`) ou em `tests/`: o `npm test` já o pega. O runner é o `node --test` nativo, sem framework.
 
-O CI (`.github/workflows/ci.yml`) roda typecheck, testes e build em Ubuntu, Windows e macOS com Node 24 (a versão mínima, a mesma do Electron do app), e os passeios da interface uma vez por sistema (Node 24), sobre o `dist/` já compilado (no Linux, com `xvfb-run`). As capturas sobem como artefato `ui-<sistema>`.
+O CI (`.github/workflows/ci.yml`) roda typecheck, testes e build em Ubuntu, Windows e macOS com Node 24 (a versão mínima, a mesma do Electron do app), e os passeios da interface no Windows e no macOS, os sistemas do app, sobre o `dist/` já compilado. As capturas sobem como artefato `ui-<sistema>`.
 
 ## Testes do motor com CLIs falsas
 
@@ -54,6 +54,7 @@ Nenhum teste gasta tokens. O provedor falso toca **gravações reais** de cada C
 | `engine/e3-cancel.test.ts`, `engine/runtime.test.ts`, `engine/e3.test.ts` | Ajustes do E3 no motor: guiar ou parar com pedido ou pergunta aberta cancela (nunca recusa); aviso sem resposta aos 90 s, uma vez, desfeito por qualquer quadro, nunca com pergunta esperando, também com ferramenta aberta, e depois de um salto de sono; Reiniciar turno (primeiro na fila, para na hora, nunca nativo, fila não segura, idempotente pelo recibo e pela mensagem, antes do ack, queda logo depois do comando); assinatura da ferramenta (a `description` de um comando não conta) |
 | `tests/ui/smoke-e3.cjs` | Passeio do E3 (trabalho à vista): um passo por linha do plano de teste, lista abaixo |
 | `tests/ui/smoke-e2.cjs` | Passeio do E2 (chat do dia a dia): um passo por linha do plano de teste, lista abaixo |
+| `tests/ui/look-redirect.cjs` | Leitura oculta de páginas em Electron real: redirecionamento e navegação nunca saem do site aprovado (`npx electron tests/ui/look-redirect.cjs desktop/look.cjs`) |
 | `tests/ui/smoke.cjs` | Passeio no Electron: temas, idioma, movimento reduzido, larguras, reabrir; E1: faixa de versão não testada, faixa de recuperação, linha de descanso com "Voltar agora", lista de provedores |
 
 ### As 17 regras (`engine/rules.test.ts`)

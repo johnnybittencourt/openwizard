@@ -996,6 +996,15 @@ test('agent team: personal default inheritance, project override, partial overri
   assert.equal(s.no('team.update', { team: { leaderId: 'ghost', members: [{ agentId: 'ghost' }] } }), 'agent_not_found')
   assert.deepEqual(s.cmd('team.update', { team: { leaderId: 'b1', members: [] } } as never), { error: 'bad_command' })
 
+  // An AI removed after the team was saved leaves it on the next save, instead of blocking every change.
+  s.ok('agent.create', { agentId: 'gone', name: 'Saiu', provider: 'claude' })
+  s.ok('agent.archive', { agentId: 'gone', archived: true })
+  for (const [type, extra] of [['project.team', { projectId: 'p-custom' }], ['team.update', {}]] as const) {
+    const saved = s.ok(type, { ...extra, team: { leaderId: 'gone', members: [{ agentId: 'gone' }, { agentId: 'b1' }], edges: [{ from: 'gone', to: 'b1' }] } } as never) as { team: { leaderId: string | null; members: { agentId: string }[]; edges?: unknown[] } }
+    assert.deepEqual([saved.team.leaderId, saved.team.members.map((m) => m.agentId), saved.team.edges ?? []], [null, ['b1'], []], type)
+    s.ok(type, { ...extra, team: null } as never)
+  }
+
   // Set personal default team: Lia leads on opus/edits, Caio on haiku/full.
   const personal = {
     leaderId: 'b1',

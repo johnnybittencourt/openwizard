@@ -372,6 +372,26 @@ test('available(): macOS stub without the Command Line Tools counts as missing; 
   assert.deepEqual(await mk({ bin: { command: path.join(root, 'no-such-git'), args: [] } }).available(), { ok: false, code: 'missing' })
 })
 
+test('Git that arrives later is noticed: the tools installed, or `git init` run by an AI, without restarting the app', async () => {
+  const root = tempRepo({ init: false })
+  open.push(() => rmTemp(root))
+  const up = path.dirname(root)
+  const base = { dataDir: path.join(up, 'd'), chatsDir: path.join(up, 'c'), worktreesDir: path.join(up, 'w'), home: up, env: testEnv() }
+  let installed = false
+  const g = createGit({ ...base, bin: null, retryMs: 0, findGit: () => (installed ? findCli('git') : null) })
+  assert.deepEqual(await g.repoOf(root), { skip: 'no_git' })
+  installed = true
+  const before = await g.repoOf(root)
+  assert.ok(!('skip' in before) && before.shadow)
+  await g.run(['init', '-q'], { cwd: root })
+  const after = await g.repoOf(root)
+  assert.ok(!('skip' in after) && !after.shadow, 'the folder has its own repository now')
+
+  // Apple's stub opens an installer dialog: without the tools it never runs, whoever asks.
+  const stub = createGit({ ...base, platform: 'darwin', bin: { command: '/usr/bin/git', args: [] }, xcodeSelect: { command: process.execPath, args: ['-e', 'process.exit(2)'] } })
+  await assert.rejects(stub.run(['--version'], { cwd: up }), (e: { code?: string }) => e.code === 'missing')
+})
+
 test('"dubious ownership" is untrusted, never a safe.directory write', async () => {
   const root = tempRepo({ init: false })
   open.push(() => rmTemp(root))

@@ -136,7 +136,8 @@ function extraDirs(home: string, platform: NodeJS.Platform, env: NodeJS.ProcessE
       path.join(local, 'Programs', 'Antigravity', 'bin'),
       path.join(local, 'agy'),
       path.join(local, 'agy', 'bin'),
-      ...(pf ? [path.join(pf, 'Antigravity'), path.join(pf, 'Antigravity', 'bin'), path.join(pf, 'agy'), path.join(pf, 'agy', 'bin')] : []),
+      path.join(local, 'Programs', 'Git', 'cmd'),
+      ...(pf ? [path.join(pf, 'Git', 'cmd'), path.join(pf, 'Antigravity'), path.join(pf, 'Antigravity', 'bin'), path.join(pf, 'agy'), path.join(pf, 'agy', 'bin')] : []),
       ...(pf86 ? [path.join(pf86, 'Antigravity'), path.join(pf86, 'agy')] : []),
     ]
   }
@@ -860,10 +861,10 @@ export function spawnCli(bin: Bin, args: string[], o: SpawnOpts): ChildProcess {
   const argv = [...bin.args, ...args]
   if (WIN && [bin.command, ...argv].reduce((n, a) => n + a.length + 3, 0) > ARGV_CAP) throw noStart('argv too long for Windows')
   const env: NodeJS.ProcessEnv = { ...cleanEnv(o.env ?? process.env), ...bin.env }
-  // Production's guard: a CLI that wants a browser (Antigravity's ACP onboarding) gets a no-op one, so probes and turns
-  // never open the person's system browser. Only an explicit sign-in (OW_ALLOW_BROWSER) keeps the real one.
+  // Antigravity's onboarding wants a browser: it gets a no-op one, so probes and turns never open the person's. Only an explicit
+  // sign-in (OW_ALLOW_BROWSER) keeps the real one. No other child: the helper's ELECTRON_RUN_AS_NODE breaks their Electron projects.
   if (env.OW_ALLOW_BROWSER === '1') delete env.OW_ALLOW_BROWSER
-  else Object.assign(env, noBrowserEnv())
+  else if ([bin.command, ...bin.args].some((a) => /(^|[\\/])(agy|antigravity)/i.test(a))) Object.assign(env, noBrowserEnv())
   // The app's own tools are at this engine's address: a proxy set for the internet must not get those calls.
   if (Object.keys(env).some((k) => /^(https?|all)_proxy$/i.test(k))) {
     const own = Object.keys(env).filter((k) => /^no_proxy$/i.test(k))

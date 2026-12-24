@@ -12,6 +12,7 @@ const os = require('node:os')
 const { spawn } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
 
+process.env.OW_ONLY_FAKE_CLIS = '1' // never run, install or sign in to a real AI on the machine that runs the tour
 const root = path.join(__dirname, '..', '..')
 const OUT = path.resolve(process.env.OPENWIZARD_UI_OUT || path.join(os.tmpdir(), 'openwizard-ui-e2'))
 
@@ -463,6 +464,7 @@ app.whenReady().then(async () => {
   const on = (w) => (wc = w.webContents)
   const js = (code) => wc.executeJavaScript(code)
   const until = async (code, what, ms = 10_000) => {
+    if (process.env.CI) ms *= 3 // shared runners are slow; a passing check still returns at once
     let err = '' // a script that throws is not a pass
     for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) {
       const v = await js(code).catch((e) => ((err = String(e?.message ?? e)), false))

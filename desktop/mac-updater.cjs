@@ -26,8 +26,10 @@ class MacZipUpdater extends BaseUpdater {
 
   doDownloadUpdate(options) {
     const { provider, info } = options.updateInfoAndProvider
-    const fileInfo = macZipFor(provider.resolveFiles(info), process.arch)
-    if (!fileInfo) throw new Error(`latest-mac.yml lists no zip for ${process.arch}`)
+    // An Intel copy running translated on Apple Silicon moves to the native build.
+    const arch = require('electron').app.runningUnderARM64Translation ? 'arm64' : process.arch
+    const fileInfo = macZipFor(provider.resolveFiles(info), arch)
+    if (!fileInfo) throw new Error(`latest-mac.yml lists no zip for ${arch}`)
     return this.executeDownload({
       fileExtension: 'zip',
       fileInfo,

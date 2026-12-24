@@ -40,7 +40,7 @@ import { channelNode, channelPeerNodeId, childrenOf, getTeamLeaderMember, hasDel
 import { ANSWER_MAX_CHARS, appendNotesText, DELEGATE_WAIT_MS } from '../shared/agentTools.js'
 import { parseDeliveryTarget, resolveTarget, type DeliveryTarget } from '../shared/target.js'
 import { resolveFlowStep } from '../shared/routineStep.js'
-import { previewOf, type AttentionView, type GrantView, type TeamMember } from '../shared/views.js'
+import { previewOf, type AttentionView, type GrantView, type TeamConfig, type TeamMember } from '../shared/views.js'
 import { attachDir, copyAttachmentFile } from './attachments.js'
 import { untrusted } from './trust.js'
 import { memoryFile, openMemory } from './brain/memory.js'
@@ -623,6 +623,14 @@ function sendTimeTeamTarget(db: Db, agent: Agent, c: Pick<Conversation, 'project
 function targetAgain(db: Db, d: Delivery): string | null {
   return parseDeliveryTarget(d.target)?.source === 'team' || !d.target
     ? sendTimeTeamTarget(db, getAgent(db, d.agent_id)!, getConv(db, d.conversation_id)!) : d.target
+}
+/** A team as it is saved: an AI archived since then leaves it with its links, instead of blocking every later change. */
+function savedTeam(w: W, raw: unknown): TeamConfig {
+  const team = normalizeTeam(raw) ?? refuse('bad_team')
+  const gone = new Set(team.members.filter((m) => (getAgent(w.db, m.agentId) ?? refuse('agent_not_found')).archived_at).map(memberId))
+  if (!gone.size) return team
+  return { ...team, leaderId: team.leaderId && gone.has(team.leaderId) ? null : team.leaderId, members: team.members.filter((m) => !gone.has(memberId(m))),
+    ...(team.edges && { edges: team.edges.filter((e) => !gone.has(e.from) && !gone.has(e.to)) }) }
 }
 /** A message held because its member had no AI captured that absence: a team saved since may have chosen one. */
 function retargetHeld(w: W): void {
@@ -1279,11 +1287,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     const pr = getProject(w.db, p.projectId) ?? refuse('not_found')
     let team: ReturnType<typeof normalizeTeam> = null
     if (p.team !== null) {
-      team = normalizeTeam(p.team) ?? refuse('bad_team')
-      for (const m of team.members) {
-        const a = getAgent(w.db, m.agentId)
-        if (!a || a.archived_at) refuse('agent_not_found')
-      }
+      team = savedTeam(w, p.team)
     }
     const c = p.conversationId ? getConv(w.db, p.conversationId) ?? refuse('not_found') : null
     const before = new Set(parseTeam(pr.team)?.members.map((m) => m.agentId) ?? [])
@@ -1300,11 +1304,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
   'team.update'(w, p) {
     let team: ReturnType<typeof normalizeTeam> = null
     if (p.team !== null) {
-      team = normalizeTeam(p.team) ?? refuse('bad_team')
-      for (const m of team.members) {
-        const a = getAgent(w.db, m.agentId)
-        if (!a || a.archived_at) refuse('agent_not_found')
-      }
+      team = savedTeam(w, p.team)
       run(w.db, `INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         KV.personalTeam, JSON.stringify(team))
     } else {

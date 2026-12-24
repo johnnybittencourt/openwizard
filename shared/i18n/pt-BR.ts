@@ -683,6 +683,7 @@ export const ptBase = {
   'rt.inChatDesc': 'Cada execução aparece no chat da rotina, com aprovações e histórico.',
   'rt.agentFixed': 'O agente e o projeto ficam com o chat da rotina.',
   'rt.runNow': 'Rodar agora',
+  'rt.busy': 'A rotina ou a conversa dela ainda está ocupada. Tente de novo quando terminar.',
   'rt.deleteAsk': 'Excluir a rotina "{name}"? O chat dela fica arquivado.',
   'rt.desc.hourly': 'a cada hora, aos {mm} min',
   'rt.desc.daily': 'todo dia às {at}',

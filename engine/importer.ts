@@ -41,6 +41,7 @@ import { findSecrets } from './brain/secrets.js'
 import { KnowledgeError, openVault } from './brain/vault.js'
 import { systemClock, type Clock } from './clock.js'
 import { rowRepo } from './checkpoint.js'
+import { hideTyped, typesText } from '../shared/agentTools.js'
 import { tx, type Db } from './db.js'
 import type { Git } from './gitexec.js'
 import {
@@ -2525,12 +2526,13 @@ function mapTurnItem(item: SourceTurnItem, cwd: string): {
     target = str(p.title) ?? str(p.summary) ?? toolTarget(name, p, cwd)
   }
 
-  const cleanTarget = target ? redact(target.replace(/\s+/g, ' ').trim()).slice(0, 500) : null
+  const cleanTarget = target && !typesText(name, p.input) ? redact(target.replace(/\s+/g, ' ').trim()).slice(0, 500) : null
   const inputVal = rawType === HANDOFF ? undefined : p.input !== undefined ? p.input : Object.keys(p).length ? p : undefined
-  const input = inputVal !== undefined ? redact(JSON.stringify(inputVal, null, 2)).slice(0, MAX.toolInput) : null
+  const typed = typesText(name, inputVal)
+  const input = inputVal !== undefined ? redact(JSON.stringify(typed ? hideTyped(inputVal) : inputVal, null, 2)).slice(0, MAX.toolInput) : null
   const rawOut = rawType === 'subagent' ? textOf(p.result) || textOf(p.output) : rawType === 'error' && isObj(p.failure) ? textOf(p.failure.message)
     : textOf(p.output) || str(p.stdout) || str(p.stderr) || textOf(p.error) || answersOf(p)
-  const whole = rawOut ? redact(rawOut) : null
+  const whole = rawOut && !typed ? redact(rawOut) : null
   const output = whole && (rawType === HANDOFF ? whole : whole.slice(-MAX.toolOutput))
   const exitCode = typeof p.exitCode === 'number' && Number.isInteger(p.exitCode)
     ? p.exitCode

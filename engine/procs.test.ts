@@ -381,10 +381,15 @@ test('CLIs get the node/electron BROWSER helper so probes and turns never open t
   assert.equal(winEnv.ELECTRON_RUN_AS_NODE, '1')
   assert.deepEqual(noBrowserEnv('win32', 'C:\\bad;dir\\node.exe'), { BROWSER: '' })
 
-  // spawnCli injects BROWSER helper by default, and preserves real BROWSER only when OW_ALLOW_BROWSER=1.
-  const readEnv = async (extra: NodeJS.ProcessEnv): Promise<{ browser: string | null; asNode: string | null }> => {
+  // Only Antigravity gets the helper. In any other child ELECTRON_RUN_AS_NODE would make the person's own Electron project start as plain Node.
+  const script = path.join(tmp(), 'antigravity', 'env.js')
+  fs.mkdirSync(path.dirname(script))
+  fs.writeFileSync(script, 'console.log(JSON.stringify({browser:process.env.BROWSER??null,asNode:process.env.ELECTRON_RUN_AS_NODE??null}))')
+  const plain = path.join(path.dirname(path.dirname(script)), 'env.js')
+  fs.copyFileSync(script, plain)
+  const readEnv = async (extra: NodeJS.ProcessEnv, file = script): Promise<{ browser: string | null; asNode: string | null }> => {
     const p = spawnCli(
-      { command: process.execPath, args: ['-e', 'console.log(JSON.stringify({browser:process.env.BROWSER??null,asNode:process.env.ELECTRON_RUN_AS_NODE??null}))'] },
+      { command: process.execPath, args: [file] },
       [],
       { cwd: os.tmpdir(), env: { ...process.env, ...extra } },
     )
@@ -396,6 +401,7 @@ test('CLIs get the node/electron BROWSER helper so probes and turns never open t
   const guarded = await readEnv({ BROWSER: 'real-browser' })
   assert.equal(guarded.browser, BROWSER)
   assert.equal(guarded.asNode, '1')
+  assert.deepEqual(await readEnv({ BROWSER: 'real-browser' }, plain), { browser: 'real-browser', asNode: null })
   const allowed = await readEnv({ BROWSER: 'real-browser', OW_ALLOW_BROWSER: '1' })
   assert.equal(allowed.browser, 'real-browser')
 })

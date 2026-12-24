@@ -307,7 +307,8 @@ export function pageCheckError(req: BrowserPageCheck, url: string): string | nul
 /**
  * Approval policy for browser tools:
  * - Reading/inspecting and tab chrome (`read`, `scroll`, `wait`, `tabs`, `screenshot`, `back`, `forward`, `reload`, `new_tab`, `close_tab`) are always allowed.
- *   An address to open is not: a new tab, panel or look with one asks as `navigate`.
+ *   An address to open is not: a new tab, panel or look with one asks as `navigate`. In the visible browser the approval is for the address
+ *   asked: the person sees where a redirect leads, and acting there asks for that site. A hidden look never leaves the approved site.
  * - Sensitive actions (payments, passwords, deleting accounts/data, sending messages/emails/posts) ALWAYS ask every time.
  * - Full access mode skips non-sensitive approval.
  * - Allowed sites skip non-sensitive approval.

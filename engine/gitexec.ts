@@ -68,7 +68,7 @@ export const SHADOW_EXCLUDE = 'node_modules/\n.venv/\n__pycache__/\ndist/\nbuild
 const SHADOW_ATTRIBUTES = '* -text -filter -ident -working-tree-encoding\n'
 const MIN = [2, 30] as const
 
-export function createGit(o: { bin: Bin | null; dataDir: string; chatsDir: string; worktreesDir: string; home: string
+export function createGit(o: { bin: Bin | null; findGit?: () => Bin | null /* looks again while Git is missing */; retryMs?: number; dataDir: string; chatsDir: string; worktreesDir: string; home: string
   platform?: NodeJS.Platform /* tests: macOS stub detection */; xcodeSelect?: Bin /* default xcode-select */
   env?: NodeJS.ProcessEnv /* default process.env; tests pass an isolated Git env */ }): Git {
   const data = real(o.dataDir)
@@ -81,7 +81,9 @@ export function createGit(o: { bin: Bin | null; dataDir: string; chatsDir: strin
   const locks = new Map<string, Promise<unknown>>()
   const repos = new Map<string, Promise<Repo | { skip: string }>>()
   let closed = false
+  let bin = o.bin
   let avail: ReturnType<Git['available']> | undefined
+  let missingAt = 0
 
   const baseEnv = (): Record<string, string> => {
     const e: Record<string, string> = {}
@@ -134,25 +136,42 @@ export function createGit(o: { bin: Bin | null; dataDir: string; chatsDir: strin
     })
   }
 
-  const run = (args: string[], ro: GitRunOpts): Promise<GitOut> => {
-    if (!o.bin) return Promise.reject(new GitError('missing'))
+  const isAppleStub = () => platform === 'darwin' && bin?.command === '/usr/bin/git'
+  const exec = (args: string[], ro: GitRunOpts): Promise<GitOut> => {
+    if (!bin) return Promise.reject(new GitError('missing'))
     fs.mkdirSync(hooks, { recursive: true })
-    return spawnRaw(o.bin, ['-c', `core.hooksPath=${hooks}`, '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'core.longpaths=true',
+    return spawnRaw(bin, ['-c', `core.hooksPath=${hooks}`, '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'core.longpaths=true',
       '-c', 'core.quotepath=off', '-c', 'color.ui=false', '--no-optional-locks', ...args], ro)
   }
+  const run = async (args: string[], ro: GitRunOpts): Promise<GitOut> => {
+    if (isAppleStub()) {
+      const a = await available()
+      if (!a.ok && a.code === 'missing') throw new GitError('missing')
+    }
+    return exec(args, ro)
+  }
 
-  const available: Git['available'] = () => (avail ??= (async () => {
-    if (!o.bin) return { ok: false, code: 'missing' } as const
+  const available: Git['available'] = () => {
+    if (missingAt && Date.now() - missingAt >= (o.retryMs ?? 5_000)) avail = undefined
+    if (avail) return avail
+    missingAt = 0
+    const p = (avail = probe())
+    void p.then((a) => { if (!a.ok && a.code === 'missing' && avail === p) missingAt = Date.now() })
+    return p
+  }
+  const probe = async (): ReturnType<Git['available']> => {
+    bin ??= o.findGit?.() ?? null
+    if (!bin) return { ok: false, code: 'missing' } as const
     // macOS's /usr/bin/git without the Command Line Tools opens an installer dialog: never call it then.
-    if (platform === 'darwin' && o.bin.command === '/usr/bin/git'
+    if (isAppleStub()
       && !(await spawnRaw(o.xcodeSelect ?? { command: 'xcode-select', args: [] }, ['-p'], { cwd: os.tmpdir(), timeoutMs: 10_000 }).catch(() => null)))
       return { ok: false, code: 'missing' } as const
-    const v = await run(['--version'], { cwd: os.tmpdir(), timeoutMs: 15_000 }).catch(() => null)
+    const v = await exec(['--version'], { cwd: os.tmpdir(), timeoutMs: 15_000 }).catch(() => null)
     const m = v && /(\d+)\.(\d+)/.exec(v.stdout.toString())
     if (!m) return { ok: false, code: 'missing' } as const
     const [a, b] = [Number(m[1]), Number(m[2])]
     return a > MIN[0] || (a === MIN[0] && b >= MIN[1]) ? { ok: true } as const : { ok: false, code: 'git_old' } as const
-  })())
+  }
 
   /** Our bare repo for a folder without Git (same capture code). Refused for home, drive roots and our own data. */
   async function shadow(cwd: string): Promise<Repo | { skip: string }> {
@@ -191,18 +210,30 @@ export function createGit(o: { bin: Bin | null; dataDir: string; chatsDir: strin
     return { root, gitDir: real(gitDir), commonDir: real(path.resolve(cwd, common)), shadow: false }
   }
 
+  /** A .git in the folder or above it, short of home and the drive root (find() ignores those). */
+  function gitAbove(cwd: string): boolean {
+    for (let d = real(cwd); !isDriveRoot(d) && folderKey(d) !== folderKey(home); d = path.dirname(d)) if (fs.existsSync(path.join(d, '.git'))) return true
+    return false
+  }
+  function lookUp(cwd: string, k: string): Promise<Repo | { skip: string }> {
+    const p = find(cwd)
+    repos.set(k, p)
+    const drop = () => { if (repos.get(k) === p) repos.delete(k) }
+    void p.then((r) => { if ('skip' in r && (r.skip === 'error' || r.skip === 'no_git')) drop() }, drop)
+    return p
+  }
+
   return {
     dirs,
     run,
     available,
-    repoOf(cwd) {
+    async repoOf(cwd) {
       const k = folderKey(cwd)
-      let p = repos.get(k)
-      if (!p) {
-        repos.set(k, (p = find(cwd)))
-        void p.then((r) => { if ('skip' in r && r.skip === 'error') repos.delete(k) }, () => repos.delete(k))
-      }
-      return p
+      const known = repos.get(k)
+      if (!known) return lookUp(cwd, k)
+      const r = await known
+      // `git init` after the first look: the folder's own repository takes over from our private one.
+      return !('skip' in r) && r.shadow && gitAbove(cwd) ? lookUp(cwd, k) : r
     },
     forgetRepo(cwd) {
       if (!cwd) return void repos.clear()

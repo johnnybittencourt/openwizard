@@ -16,9 +16,8 @@ export function parseReleaseNotes(raw: string | null | undefined): ReleaseNotes 
   return { items: all.slice(0, MAX_ITEMS).map((s) => (s.length > 200 ? `${s.slice(0, 199)}…` : s)), omitted: Math.max(0, all.length - MAX_ITEMS) }
 }
 
-/** The release page of a version on GitHub. */
-export const releaseUrl = (repo: { owner: string; repo: string }, version: string): string =>
-  `https://github.com/${repo.owner}/${repo.repo}/releases/tag/v${version.replace(/^v/, '')}`
+/** The project's releases on GitHub. Never one version's page: a small fix may reach people as an update only. */
+export const releaseUrl = (repo: { owner: string; repo: string }): string => `https://github.com/${repo.owner}/${repo.repo}/releases`
 
 /** The updater's notes in any of its shapes (a string, or a list of { version, note }) as one string, cut to `max` characters. */
 export function notesText(raw: unknown, max = 16_000): string {
@@ -39,6 +38,30 @@ export interface EmbeddedReleaseEntry {
  * still see "What's new" on first launch even when the previous updater did not save notes.
  */
 export const EMBEDDED_RELEASE_NOTES: Readonly<Record<string, EmbeddedReleaseEntry>> = {
+  '1.1.1': {
+    en: [
+      '### Fixed',
+      '- What an AI types into a page (a password, a code) is no longer kept in the history, and what was kept is erased.',
+      '- When an AI reads a page and it redirects to another site, the app asks before opening that site.',
+      '- A chat keeps its own AI and model after the app restarts, also when a bot answered first.',
+      '- Allowing a site in the browser no longer freezes the app.',
+      '- Leaving a routine right after editing it no longer loses the last change, and Run now uses what you just wrote and says when the routine is busy.',
+      '- A team that still lists a removed AI can be changed again.',
+      '- Electron projects started by the AI open normally.',
+      '- Restore points work as soon as Git is installed or the folder gets its own repository, without restarting the app.',
+    ].join('\n'),
+    'pt-BR': [
+      '### Correções',
+      '- O que a IA digita em uma página (uma senha, um código) não fica mais no histórico, e o que tinha ficado é apagado.',
+      '- Quando a IA lê uma página e ela leva a outro site, o app pergunta antes de abrir esse site.',
+      '- O chat mantém a própria IA e o modelo ao reabrir o app, mesmo quando um bot respondeu primeiro.',
+      '- Permitir um site no navegador não trava mais o app.',
+      '- Sair de uma rotina logo depois de editar não perde a última mudança, e Rodar agora usa o que você acabou de escrever e avisa se a rotina está ocupada.',
+      '- Uma equipe que ainda tem uma IA removida volta a aceitar mudanças.',
+      '- Projetos Electron iniciados pela IA abrem normalmente.',
+      '- Os pontos de restauração funcionam assim que o Git é instalado ou a pasta ganha o próprio repositório, sem reiniciar o app.',
+    ].join('\n'),
+  },
   '1.1.0': {
     en: [
       '### New',
@@ -69,13 +92,15 @@ export const EMBEDDED_RELEASE_NOTES: Readonly<Record<string, EmbeddedReleaseEntr
   },
 }
 
-/** Looks up embedded release notes for a final version (e.g. "1.1.0"), localized to the app language. */
+/** Embedded release notes for a final version (e.g. "1.1.0"), in the app language. `firstTime`: someone who never saw any
+ *  (coming from 1.0) gets the big news of x.y.0, not the last fixes. */
 export function embeddedReleaseNotes(
   version: string,
   lang: 'en' | 'pt-BR',
+  firstTime = false,
 ): { version: string; notes: string; releasedAt?: string } | null {
   const clean = version.trim().replace(/^v/i, '')
-  const entry = EMBEDDED_RELEASE_NOTES[clean]
+  const entry = (firstTime ? EMBEDDED_RELEASE_NOTES[clean.replace(/\.\d+$/, '.0')] : undefined) ?? EMBEDDED_RELEASE_NOTES[clean]
   if (!entry) return null
   return {
     version: clean,

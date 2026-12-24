@@ -93,6 +93,7 @@ async function fixture(t: { after(fn: () => void): void }): Promise<Fixture> {
   item('main', 'r1', 2, 'dynamic_tool', { toolName: 'conta', input: {}, output: { total: 3 }, htmlRender: { attachmentId: 'page' }, ...at(12, 14) })
   item('main', 'r1', 3, 'subagent', { title: 'Regas', prompt: 'regue', result: 'Tudo regado', childThreadId: 'sub', ...at(14, 15) })
   item('main', 'r1', 4, 'file_change', { fileName: 'a.txt', diffStr: '--- a\n+++ b\n@@\n-x\n+two\n+three', ...at(15, 16) })
+  item('main', 'r3', 1, 'dynamic_tool', { toolName: 'preview_act', input: { action: 'type', locator: '#a', text: 'S3GREDO' }, output: 'S3GREDO', ...at(41, 42) })
   item('main', 'r1', 5, 'reasoning', { text: 'hum' })
   item('main', 'r2', 1, 'error', { failure: { class: 'usage_limit', code: 'x1', message: 'Limite do plano' }, ...at(31, 32) }, 'failed')
   item('sub', null, 1, 'command_execution', { input: 'regar --tudo', output: 'ok', ...at(51, 53) })
@@ -163,6 +164,7 @@ test('import: outputs, times, answers of subagents, failures, stopped runs and s
     const steps = (runId: string) => many<{ name: string; output: string | null; added: number | null; removed: number | null; started_at: number; ended_at: number; output_cut: number }>(e.db,
       'SELECT name, output, added, removed, started_at, ended_at, output_cut FROM tool_calls WHERE turn_id = ? ORDER BY rowid', idOf(e, 'run', runId))
     const r1 = steps('r1')
+    assert.ok(!JSON.stringify(e.db.prepare('SELECT * FROM tool_calls').all()).includes('S3GREDO'), 'what the previous app typed into a page does not come along')
     assert.deepEqual(r1.map((s) => s.output?.slice(0, 20)), ['linha 1\nlinha 2', '{\n  "total": 3\n}', 'Tudo regado', undefined, `Resumo ${'x'.repeat(13)}`])
     assert.deepEqual(r1.slice(0, 2).map((s) => [s.started_at, s.ended_at]), [[T0 + 11_000, T0 + 12_000], [T0 + 12_000, T0 + 14_000]])
     assert.deepEqual([r1[3]!.added, r1[3]!.removed], [2, 1])
@@ -287,7 +289,7 @@ test('repair: an older import is completed once, after a backup, and nothing of 
     assert.deepEqual([half.chats, half.authors + half.files > 0], [0, true])
     const rest = (await repairImported({ ...opts, backup })) as Repaired
     assert.deepEqual([backups, copies], [1, [undefined, 'copy-1']], 'the rest goes on under the same copy')
-    assert.deepEqual(Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, v + half[k as keyof Repaired]])), { chats: 2, failed: 0, authors: 3, steps: 6, failures: 0, checkpoints: 2, turns: 2, files: 2, noteVersions: 2 })
+    assert.deepEqual(Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, v + half[k as keyof Repaired]])), { chats: 2, failed: 0, authors: 3, steps: 7, failures: 0, checkpoints: 2, turns: 2, files: 2, noteVersions: 2 })
     assert.deepEqual(many<{ author: string; text: string; deleted_batch: string | null }>(e.db, 'SELECT author, text, deleted_batch FROM messages WHERE conversation_id = ? ORDER BY n', main).slice(2, 5).map((m) => Object.values(m)),
       [['system', 'Reguei tudo', null], ['person', 'mudei', null], ['system', 'Hora de regar', 'b']])
     assert.equal(mine(), before)

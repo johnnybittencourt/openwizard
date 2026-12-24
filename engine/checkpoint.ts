@@ -309,8 +309,12 @@ export function createCheckpoints(d: { db: Db; facts: CpFacts; clock: Clock; git
         const t = turnOf(turnId)
         if (!t || t.kind === 'compact') return
         // Finding the repo has the budget too: a slow Git must not hold the person's message.
-        const repo = await Promise.race([git.repoOf(t.cwd), sleep(beforeBudget()).then(() => ({ skip: 'slow' as const }))])
+        const found = await Promise.race([git.repoOf(t.cwd), sleep(beforeBudget()).then(() => ({ skip: 'slow' as const }))])
         if (gone()) return
+        // After a `git init` this chat stays on the private store it began in: a diff or a rewind across two stores is impossible.
+        const last = 'skip' in found || found.shadow ? undefined : one<Checkpoint>(db, `SELECT c.* FROM checkpoints c JOIN turns t ON t.id = c.turn_id
+          WHERE t.conversation_id = ? AND c.state = 'ok' ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1`, t.conversation_id)
+        const repo = last?.shadow === 1 && folderKey(last.root) === folderKey(real(t.cwd)) && fs.existsSync(path.join(last.git_dir, 'HEAD')) ? rowRepo(last) : found
         const at = 'skip' in repo ? { gitDir: '', root: real(t.cwd), shadow: false } : { gitDir: repo.gitDir, root: repo.root, shadow: repo.shadow }
         if (!facts.cpOpen(turnId, at)) return
         if ('skip' in repo) return facts.cpSet(turnId, { state: 'skipped', skip: repo.skip })
