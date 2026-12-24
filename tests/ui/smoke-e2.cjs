@@ -1603,8 +1603,8 @@ app.whenReady().then(async () => {
         await until(`document.querySelector('[data-testid=browser-page]')?.src?.includes('localhost:4321')`, 'URL abriu no navegador do painel', 15_000)
 
         // 6. Right-click context menu on URL offers "Abrir no navegador do sistema" and "Copiar link"
-        await js(`document.querySelector('.md a[href^="http://localhost:4321"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 300, clientY: 300 }))`)
-        await until(`!!${tid('chat-target-menu')} && !!${tid('ctx-open-external')} && !!${tid('ctx-copy')}`, 'menu de contexto do link com abrir externo e copiar')
+        // The page still loading beside it can take the focus, which closes any open menu: right-click again until it stays.
+        await until(`(${tid('chat-target-menu')} || document.querySelector('.md a[href^="http://localhost:4321"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 300, clientY: 300 })), !!${tid('chat-target-menu')} && !!${tid('ctx-open-external')} && !!${tid('ctx-copy')})`, 'menu de contexto do link com abrir externo e copiar')
         key('Escape')
         await until(`!${tid('chat-target-menu')}`, 'menu de contexto fechou')
 
