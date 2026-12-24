@@ -17,7 +17,7 @@ type ShareRow = { id: string; kind: ShareKind; target_id: string; scopes: string
 type PersonRow = { id: string; share_id: string; name: string; device_id: string | null; peer_hash: string | null; joined_at: number
   revoked_at: number | null }
 type RequestRow = { id: string; share_id: string; person_id: string; conversation_id: string; message_id: string; text: string
-  state: 'pending' | 'sent' | 'dismissed'; created_at: number }
+  state: 'pending' | 'sent' | 'dismissed'; created_at: number; mentions: string | null }
 
 export type Guest = GuestView & { deviceId: string }
 /** Who is online through a peer link right now (memory only, from engine/peer.ts). */
@@ -135,9 +135,17 @@ export function leaveShare(db: Db, clock: Clock, personId: string): boolean {
   })
 }
 
-/** The owner's name as their last invite carried it ('' when none did). */
+/** The owner's name as they last gave it ('' when they never did). */
 export const shareOwnerName = (db: Db, shareId: string): string =>
   one<{ owner_name: string }>(db, 'SELECT owner_name FROM shares WHERE id = ?', shareId)?.owner_name ?? ''
+
+/** The owner changed their name: the guests of this share see the new one. */
+export const setOwnerName = (db: Db, clock: Clock, shareId: string, name: unknown): boolean => tx(db, () => {
+  if (!liveShare(db, shareId)) return false
+  db.prepare('UPDATE shares SET owner_name = ? WHERE id = ?').run(cleanGuestName(name) ?? '', shareId)
+  changed(db, clock, shareId)
+  return true
+})
 
 /** A one-use invite code (OW-XXXX-XXXX-XXXX-XXXX), stored as sha256. Returned raw once for the owner to send. `from`: the
  *  owner's name, shown to guests who join from their app ("Compartilhados comigo"). `room`: this host's room on the relay,
@@ -221,7 +229,7 @@ export function guestSeesConv(db: Db, g: Pick<Guest, 'kind' | 'targetId'>, conve
 }
 
 /** A guest message waiting for the owner (no 'run' scope). The same message id twice is the same request. */
-export function holdMessage(db: Db, clock: Clock, g: Guest, conversationId: string, messageId: string, text: string):
+export function holdMessage(db: Db, clock: Clock, g: Guest, conversationId: string, messageId: string, text: string, mentions: string[] = []):
   { ok: true; requestId: string } | { ok: false; error: 'busy' | 'too_long' | 'empty' } {
   const body = text.trim()
   if (!body) return { ok: false, error: 'empty' }
@@ -233,8 +241,8 @@ export function holdMessage(db: Db, clock: Clock, g: Guest, conversationId: stri
     if (waiting >= GUEST_PENDING_LIMIT) return { ok: false as const, error: 'busy' as const }
     const id = randomUUID()
     const now = clock.now()
-    db.prepare('INSERT INTO share_requests (id, share_id, person_id, conversation_id, message_id, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(id, g.shareId, g.personId, conversationId, messageId, body, now)
+    db.prepare('INSERT INTO share_requests (id, share_id, person_id, conversation_id, message_id, text, created_at, mentions) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, g.shareId, g.personId, conversationId, messageId, body, now, mentions.length ? JSON.stringify(mentions) : null)
     audit(db, g.shareId, now, g.name, 'held', body.slice(0, 80))
     changed(db, clock, g.shareId)
     return { ok: true as const, requestId: id }
@@ -242,14 +250,14 @@ export function holdMessage(db: Db, clock: Clock, g: Guest, conversationId: stri
 }
 
 export type HeldRequest = { id: string; shareId: string; conversationId: string; messageId: string; text: string; personName: string
-  deviceId: string | null }
+  deviceId: string | null; mentions: string[] }
 /** A pending request, with what the owner's send needs. */
 export function pendingRequest(db: Db, id: string): HeldRequest | null {
   const r = one<RequestRow & { name: string; device_id: string | null }>(db, `SELECT r.*, p.name, p.device_id FROM share_requests r
     JOIN share_people p ON p.id = r.person_id JOIN shares s ON s.id = r.share_id
     WHERE r.id = ? AND r.state = 'pending' AND s.revoked_at IS NULL`, id)
   return r ? { id: r.id, shareId: r.share_id, conversationId: r.conversation_id, messageId: r.message_id, text: r.text, personName: r.name,
-    deviceId: r.device_id } : null
+    deviceId: r.device_id, mentions: r.mentions ? JSON.parse(r.mentions) as string[] : [] } : null
 }
 
 export function resolveRequest(db: Db, clock: Clock, id: string, state: 'sent' | 'dismissed'): boolean {

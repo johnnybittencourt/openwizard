@@ -1,12 +1,15 @@
 // What a share guest's session sees and may do. A guest is shut in one share: a fixed set of reads, their share's
 // conversations only, and a few commands gated by scope. Everything else answers 403 (engine/api.ts asks these helpers).
-import { guestMessageText, guestMustWait, guestNeed, guestRunsNow, shareCovers } from '../shared/share.js'
+import { guestMustWait, guestNeed, guestRunsNow, shareCovers } from '../shared/share.js'
+import { openingCalls } from '../shared/chat/mentions.js'
+import { guestMessageText } from '../shared/guestMessage.js'
 import { memberId, normalizeTeam } from '../shared/team.js'
 import type { AgentView, AnyEvent, ConversationView, Level, MessageView, ShareVia, Snapshot, StateView, TeamConfig, TeamMember } from '../shared/views.js'
 import type { Db } from './db.js'
 import { hidePaths } from './redact.js'
 import { getConv, getPersonalTeam, getProject, isObj, one } from './rows.js'
-import { type Guest, guestSeesConv } from './shares.js'
+import { type Guest, guestSeesConv, shareOwnerName } from './shares.js'
+import { projectBots } from './store.js'
 
 /** Never a path of this machine, nor a secret's name, in what a guest reads. */
 const plainConv = <C extends ConversationView>(c: C): C => ({ ...c, cwd: '', worktree: null })
@@ -61,7 +64,7 @@ export function guestState(db: Db, st: StateView, g: Guest, via: ShareVia = 'dir
     personalTeam: project && !project.team ? (st.personalTeam ?? null) : null,
     sharing: st.sharing ? { mode: st.sharing.mode, people: st.sharing.people.filter((p) => p.shareId === g.shareId), pending: [] } : undefined,
     caller: { role: 'member', deviceId: g.deviceId, guest: { personId: g.personId, name: g.name, shareId: g.shareId, kind: g.kind,
-      targetId: g.targetId, title: g.title, scopes: g.scopes, via } },
+      targetId: g.targetId, title: g.title, scopes: g.scopes, owner: shareOwnerName(db, g.shareId), via } },
   }
 }
 
@@ -108,7 +111,7 @@ export function guestEvent(db: Db, g: Guest, seen: Map<string, boolean>, e: AnyE
 
 export type GuestCommand =
   | { kind: 'pass'; body: { id: string; type: string; payload: Record<string, unknown> }; audit?: string }
-  | { kind: 'hold'; conversationId: string; messageId: string; text: string }
+  | { kind: 'hold'; conversationId: string; messageId: string; text: string; mentions: string[] }
   | { kind: 'deny'; status: number; error: string }
 
 const deny = (error: string, status = 403): GuestCommand => ({ kind: 'deny', status, error })
@@ -183,8 +186,13 @@ export function checkGuestCommand(db: Db, g: Guest, raw: unknown, lang: string):
   if (!g.scopes.includes('chat')) return deny('guest_forbidden')
   if (Array.isArray(p.attachments) && p.attachments.length) return deny('guest_no_files')
   if (typeof p.messageId !== 'string' || typeof p.text !== 'string') return deny('bad_command', 400)
-  if (!runs) return { kind: 'hold', conversationId, messageId: p.messageId, text: p.text }
+  // A bot called with @ is judged like the chat's own AI: calling one of the owner's from a chat of theirs is no way around 'run'.
+  const conv = getConv(db, conversationId)
+  const bots = conv ? projectBots(db, conv, conv.agent_id) : []
+  const mentions = Array.isArray(p.mentions) ? bots.filter((b) => (p.mentions as unknown[]).includes(b.id)) : []
+  const called = [...mentions, ...openingCalls(p.text, bots)]
+  if (!runs || !called.every((b) => guestRunsNow(g.scopes, b.peer_person_id, g.personId))) return { kind: 'hold', conversationId, messageId: p.messageId, text: p.text, mentions: mentions.map((b) => b.id) }
   body.payload = { conversationId, messageId: p.messageId, text: guestMessageText(lang, g.name, p.text, false),
-    ...(p.mode === 'queue' || p.mode === 'steer' ? { mode: p.mode } : {}) }
+    ...(p.mode === 'queue' || p.mode === 'steer' ? { mode: p.mode } : {}), ...(mentions.length && { mentions: mentions.map((b) => b.id) }) }
   return { kind: 'pass', body, audit: 'ran' }
 }

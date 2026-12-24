@@ -8,22 +8,25 @@ import { DEFAULT_INVITE_TTL, GUEST_NAME_MAX, INVITE_TTLS, inviteAppLink, type In
 import type { PeerLinkView, ShareAuditView, ShareKind, SharePersonView, ShareScope, ShareView } from '../../shared/views.js'
 import { Pop } from './App.js'
 import { EmptyState } from './EmptyState.js'
+import { guideUrl } from './EnvSwitcher.js'
 import { once } from '../../shared/once.js'
 import { enc, getJson, postJson } from './engine.js'
 import { useT } from './i18n.js'
 import { LinkIcon, UsersIcon, WizardMark } from './icons.js'
 import { defaultDeviceName } from './Pair.js'
+import { usePrefs } from './prefs.js'
 import { SelectMenu, type SelectOption } from './SelectMenu.js'
 import { Row, Switch } from './Settings.js'
-import { getClientSetting } from './settingsStore.js'
+import { getClientSetting, setSetting } from './settingsStore.js'
 import { errorKey, useTime } from './status.js'
 import { failed, useEngineState, useStore } from './store.js'
 import './sharing.css'
 
 type RelayState = 'online' | 'connecting' | 'off' | 'disabled'
 type Shares = { shares: ShareView[]; mode: 'peer' | 'host'; base: string | null; relay?: RelayState }
-type Link = { url: string; expiresAt: number; app?: string /* the same invite as an openwizard:// link that opens the app */
-  code?: string /* the short code (OW-…) people type or paste; through the relay it works from anywhere */ }
+type Link = { relay?: boolean /* other computers can use it */; url: string; expiresAt: number; app?: string /* the same invite as an openwizard:// link that opens the app */
+  code?: string /* the short code (OW-…) people type or paste; through the relay it works from anywhere */
+  lan?: string /* the clickable link for people on the same network: it opens their app (the code alone does not lead here) */ }
 const RELAY_KEY: Record<RelayState, Key> = { online: 'share.relay.online', connecting: 'share.relay.connecting', off: 'share.relay.off',
   disabled: 'share.relay.disabled' }
 /** Scopes the owner turns on; 'view' is always there. A shared conversation has no team to edit. */
@@ -64,7 +67,15 @@ function LinkBox({ link, testid, note, project }: { link: Link; testid: string; 
       {/* An invite is for one project: say which, so the owner never sends the wrong one. */}
       {project !== undefined && <p className="row-title" data-testid={`${testid}-project`}>{t('share.inviteFor', { name: project })}</p>}
       {/* The short code first: what people send, read out or type; the app link and the web page are the same invite. */}
-      {link.code && (
+      {link.lan && (
+        <div className="dev-link-row">
+          <code className="dev-link-url" data-testid={`${testid}-lan`} title={link.lan}>{link.lan}</code>
+          <button className="btn primary" type="button" data-testid={`${testid}-app`} onClick={() => copyApp(link.lan ?? '')} aria-live="polite">
+            {t(appCopied ? 'common.copied' : 'common.copy')}
+          </button>
+        </div>
+      )}
+      {link.code && !link.lan && (
         <div className="dev-link-row share-code-row">
           <span className="share-code-text">
             <span className="row-desc">{t('share.inviteCode')}</span>
@@ -76,7 +87,7 @@ function LinkBox({ link, testid, note, project }: { link: Link; testid: string; 
           {appButton}
         </div>
       )}
-      {link.code && !web && <p className="row-desc" data-testid={`${testid}-local`}>{t('share.inviteLocal')}</p>}
+      {link.code && !web && !link.relay && <p className="pop-error" role="status" data-testid={`${testid}-local`}>{t('share.inviteLocal')}</p>}
       {link.code && web && <p className="row-desc">{t('share.inviteWeb')}</p>}
       {web && <div className="dev-link-row">
         <code className="dev-link-url" data-testid={`${testid}-url`} title={link.url}>{link.url}</code>
@@ -86,7 +97,7 @@ function LinkBox({ link, testid, note, project }: { link: Link; testid: string; 
         {!link.code && appButton}
       </div>}
       <p className="muted">{note}</p>
-      {link.app && <p className="muted">{t('share.inviteAppNote')}</p>}
+      {link.app && (link.relay || web) && <p className="muted">{t(link.lan ? 'share.inviteLanNote' : 'share.inviteAppNote')}</p>}
     </div>
   )
 }
@@ -95,6 +106,7 @@ function LinkBox({ link, testid, note, project }: { link: Link; testid: string; 
 
 export function Sharing() {
   const t = useT()
+  const { lang } = usePrefs()
   const s = useEngineState()
   const [data, setData] = useState<Shares | null>(null)
   const [links, setLinks] = useState<PeerLinkView[] | null>(null)
@@ -118,15 +130,24 @@ export function Sharing() {
     }
   }, [tick, n])
 
+  const rename = async (name: string) => {
+    if (name === String(getClientSetting('displayName') ?? '')) return
+    await setSetting('displayName', name)
+  }
   return (
     <>
       <div className="card">
         <Row title={t('share.mode')} desc={t(data?.mode === 'host' ? 'share.mode.hostDesc' : 'share.mode.peerDesc')}>
+          {data?.mode === 'peer' && <a className="link-btn" href={guideUrl(lang)} target="_blank" rel="noreferrer" data-testid="share-guide">{t('share.guide')}</a>}
           <span className="badge" data-testid="share-mode" data-status={data?.mode === 'host' ? 'ok' : undefined}>
             {t(data?.mode === 'host' ? 'share.mode.host' : 'share.mode.peer')}
           </span>
         </Row>
-        {data?.relay && (
+        <Row title={t('sp.displayName.t')} desc={t('share.ownerNameDesc')}>
+          <input className="set-text" data-testid="share-owner-name" aria-label={t('sp.displayName.t')} maxLength={GUEST_NAME_MAX} placeholder={t('join.namePh')}
+            defaultValue={String(getClientSetting('displayName') ?? '')} onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()} onBlur={(e) => void rename(e.target.value.trim())} />
+        </Row>
+        {data?.relay && data.relay !== 'disabled' && (
           <Row title={t('share.relay')} desc={t('share.relayDesc')}>
             <span className="badge" data-testid="share-relay" data-state={data.relay} data-status={data.relay === 'online' ? 'ok' : undefined}>
               {t(RELAY_KEY[data.relay])}
@@ -495,24 +516,20 @@ export function GuestBand() {
   const t = useT()
   const s = useEngineState()
   const g = s?.caller?.guest
-  const offline = useStore((app) => app.offline)
+  const envs = window.desktop?.envs
   if (!g) return null
-  const me = s?.sharing?.people.find((p) => p.personId === g.personId)
-  const scopes = g.scopes.map((sc) => t(`share.scope.${sc}`)).join(' · ')
+  const peer = s?.sharing?.people.find((p) => p.personId === g.personId)?.peer
   return (
     <div className="bands">
       <div className="band share-guest-band" role="status" data-testid="guest-band">
         <UsersIcon size={14} />
-        <span className="share-guest-text">{t('share.guestBand', { title: g.title || t('chat.newTitle'), scopes })}</span>
-        {/* How this window reaches the owner's machine: through the relay, or straight on the same network. */}
-        {g.via && !offline && <span className="badge" data-testid="guest-via" data-via={g.via} data-status="ok">{t(g.via === 'relay' ? 'join.via.relay' : 'join.via.direct')}</span>}
-        <span className="badge" data-testid="guest-peer" data-status={me?.peer === 'online' ? 'ok' : undefined}>
-          {me?.peer === 'offline' ? t('share.peerOffline', { name: g.name }) : t(PEER_KEY[me?.peer ?? 'none'])}
-        </span>
-        {/* The link carries the address of this page: it helps only when the guest's own app can reach that address. */}
-        <Pop className="btn band-btn" testid="guest-connect" label={t('share.guestConnect')} width={360} align="right" button={t('share.guestConnect')}>
+        <span className="share-guest-text" title={g.scopes.map((sc) => t(`share.scope.${sc}`)).join(' · ')}>{t('share.guestBand', { title: g.title || t('chat.newTitle') })}</span>
+        {peer === 'offline' && <span className="badge" data-testid="guest-peer">{t('share.peerOffline', { name: g.name })}</span>}
+        {/* Lending their AIs is offered until it is done. The link carries this page's address: it helps only when the guest's own app can reach it. */}
+        {(peer ?? 'none') === 'none' && <Pop className="btn band-btn" testid="guest-connect" label={t('share.guestConnect')} width={360} align="right" button={t('share.guestConnect')}>
           {() => g.via === 'relay' || onlyHere(location.href) ? <p className="muted" data-testid="guest-connect-hint">{t('share.guestLend')}</p> : <PeerCode />}
-        </Pop>
+        </Pop>}
+        {envs && <button type="button" className="btn band-btn" data-testid="guest-back" onClick={() => void envs.switch('local').catch(() => {})}>{t('share.guestBack')}</button>}
       </div>
     </div>
   )

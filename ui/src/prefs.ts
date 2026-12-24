@@ -255,6 +255,7 @@ export function setBots(on: boolean): void {
   apply()
 }
 
+export const getLang = (): Lang => snapshot.lang
 export const getReadSpeed = (): ReadSpeed => choice.readSpeed
 
 export function setReadSpeed(readSpeed: ReadSpeed): void {

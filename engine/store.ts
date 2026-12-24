@@ -40,6 +40,7 @@ import { channelNode, channelPeerNodeId, childrenOf, getTeamLeaderMember, hasDel
 import { ANSWER_MAX_CHARS, appendNotesText, DELEGATE_WAIT_MS } from '../shared/agentTools.js'
 import { parseDeliveryTarget, resolveTarget, type DeliveryTarget } from '../shared/target.js'
 import { resolveFlowStep } from '../shared/routineStep.js'
+import { guestMessage } from '../shared/guestMessage.js'
 import { previewOf, type AttentionView, type GrantView, type TeamConfig, type TeamMember } from '../shared/views.js'
 import { attachDir, copyAttachmentFile } from './attachments.js'
 import { untrusted } from './trust.js'
@@ -84,12 +85,12 @@ export function projectMemory(chatsDir: string, projectId: string | null): strin
 ${text.slice(0, 2000)}` : ''
 }
 
-/** Personal memory (and, for a bot chat, that bot's own memory), framed as data and capped; '' when empty or on error. */
-export function personalMemory(dataDir: string | undefined, botAgentId?: string): string {
+/** Personal memory (and, for a bot chat, that bot's own memory) that chats of this project may see, framed as data and capped; '' when empty or on error. */
+export function personalMemory(dataDir: string | undefined, projectId: string | null, botAgentId?: string): string {
   if (!dataDir) return ''
   try {
     if (!fs.existsSync(memoryFile(dataDir))) return ''
-    return openMemory(dataDir).turnContext(botAgentId)
+    return openMemory(dataDir).turnContext(botAgentId, projectId)
   } catch {
     return ''
   }
@@ -491,7 +492,7 @@ const SHAPES: Record<CommandType, Record<string, string>> = {
   'conversation.regenerateTitle': { conversationId: 'id' },
   'conversation.delete': { conversationId: 'id', deleted: 'b?', archived: 'b?' },
   'message.send': { conversationId: 'id', messageId: 'id', text: 's', mode: 'mode?', attachments: 'ids?', plan: 'b?',
-    restart: 'b?', mentions: 'ids?' },
+    restart: 'b?', mentions: 'ids?', again: 'id?' },
   'message.delete': { conversationId: 'id', messageId: 'id', batchId: 'id' },
   'conversation.clear': { conversationId: 'id', batchId: 'id' },
   'message.restore': { batchId: 'id' },
@@ -801,7 +802,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     const teamPinsModel = Boolean(teamMember && (teamMember.model || (project?.id && projTeam ? personalTeam?.members.find((m) => memberId(m) === a.id)?.model : null)))
     const dm = !channel && !teamPinsModel && isSet(prefs, 'defaultModelSelection') ? parseModelSelection(String(prefs.defaultModelSelection)) : null
     const model = dm?.model && dm.provider === inTeam.provider ? dm.model : null
-    insert(w.db, 'conversations', { id: p.conversationId, agent_id: p.agentId, title: p.title ?? '', cwd, created_at: w.now,
+    insert(w.db, 'conversations', { id: p.conversationId, agent_id: p.agentId, title: (p.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 200), cwd, created_at: w.now,
       project_id: project?.id ?? null, worktree: worktree ? JSON.stringify(worktree) : null, channel, model })
     if (worktree) {
       const deps = fs.existsSync(path.join(cwd, 'package.json')) && !fs.existsSync(path.join(cwd, 'node_modules'))
@@ -984,7 +985,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     // Bots answer when bound by a picker chip or addressed at the start; the primary agent runs only when none is.
     const bots = projectBots(w.db, c, c.agent_id)
     const bound = [...new Set(p.mentions ?? [])].flatMap((id) => bots.filter((b) => b.id === id))
-    const mentioned = [...new Set([...bound, ...openingCalls(p.text, bots)])]
+    const mentioned = [...new Set([...bound, ...openingCalls(guestMessage(p.text)?.text ?? p.text, bots)])]
     const targets = mentioned.length ? mentioned : [primaryAgent]
     for (const target of targets) {
       const eff = effectiveAgent(w.db, target, c)
@@ -1024,12 +1025,16 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
         c.id, c.cleared_at)) retireSession(w, s.id, 'cleared')
       patch(w.db, 'conversations', c.id, { cleared_at: null })
     }
+    // "Tentar de novo" on a guest's message: whoever clicks, the words are still the guest's.
+    const guest = p.again === undefined ? undefined : one<{ d: string }>(w.db, `SELECT p.device_id d FROM messages m JOIN share_people p ON p.device_id = m.author_device_id
+      WHERE m.id = ? AND m.conversation_id = ? AND m.author = 'person'`, p.again, c.id)?.d
+    if (guest) w = { ...w, authorDeviceId: guest }
     addMessage(w, { id: p.messageId, conversation_id: c.id, author: 'person', text: p.text,
       ...(bound.length ? { meta: JSON.stringify({ mentions: bound.map((b) => b.id) }) } : {}),
       ...(w.authorDeviceId ? { author_device_id: w.authorDeviceId } : {}) }, files.map((f) => (f.message_id ? copyAttachment(w, f) : f.id)))
     if (!c.title || c.snoozed_until !== null || c.settled_at !== null) { // the person writing again wakes a snoozed or settled conversation
       const prefs = w.ctx.settings().prefs
-      patch(w.db, 'conversations', c.id, { ...(!c.title && { title: [...p.text.replace(/\s+/g, ' ').trim()].slice(0, 60).join(''),
+      patch(w.db, 'conversations', c.id, { ...(!c.title && { title: [...(guestMessage(p.text)?.text ?? p.text).replace(/\s+/g, ' ').trim()].slice(0, 60).join(''),
         title_pending: isSet(prefs, 'textGenerationModel') || isSet(prefs, 'threadTitleInstructions') ? 1 : 0 }),
         ...(c.snoozed_until !== null && { snoozed_until: null, snoozed_at: null }),
         ...(c.settled_at !== null && { settled_at: null }) })
@@ -1960,6 +1965,7 @@ const toMsg = (m: MsgRow): Msg => ({ n: m.n, author: m.author, text: m.text, at:
 
 /** Compact team context (role, leader, members, delegation targets) appended to a new session's system prompt. */
 function teamPrompt(w: W, conversationId: string, agent: Agent): string {
+  const how = !agent.peer_person_id // a guest's AI has no tools: it hands work over with an @Name line
   const c = getConv(w.db, conversationId)
   if (!c) return ''
   const project = c.project_id ? getProject(w.db, c.project_id) : undefined
@@ -2011,7 +2017,7 @@ function teamPrompt(w: W, conversationId: string, agent: Agent): string {
     if (others.length > 0) lines.push(format(lang, 'team.prompt.members', { members: others.join('; ') }))
     if (targets.length > 0) {
       lines.push(format(lang, 'team.prompt.delegatesTo', { targets: targets.join(', ') }))
-      lines.push(format(lang, 'team.prompt.delegateHow'))
+      if (how) lines.push(format(lang, 'team.prompt.delegateHow'))
     }
     return lines.join(' ')
   }
@@ -2022,7 +2028,7 @@ function teamPrompt(w: W, conversationId: string, agent: Agent): string {
   if (leader) lines.push(format(lang, 'team.prompt.leaderIs', { leader: nameOf(leader) }))
   if (targets.length > 0) {
     lines.push(format(lang, 'team.prompt.delegatesTo', { targets: targets.join(', ') }))
-    lines.push(format(lang, 'team.prompt.delegateHow'))
+    if (how) lines.push(format(lang, 'team.prompt.delegateHow'))
   }
   return lines.join(' ')
 }
@@ -2039,11 +2045,12 @@ function botPreambleFor(w: W, agent: Agent, c: Conversation): { text: string; ha
   const pr = c.project_id ? one<Project>(w.db, 'SELECT * FROM projects WHERE id = ?', c.project_id) : undefined
   let role = ''
   try { role = String((JSON.parse(agent.persona) as { role?: unknown }).role ?? '') } catch { /* stored by personaOf: valid */ }
-  const hasMcp = w.ctx.mcp?.(c.id, agent.id).some((m) => m.name === BRAND.id) ?? false
+  const lent = !!agent.peer_person_id
+  const hasMcp = !lent && (w.ctx.mcp?.(c.id, agent.id).some((m) => m.name === BRAND.id) ?? false)
   return buildBotPreamble({ name: agent.name, project: pr?.name ?? path.basename(c.cwd), path: pr?.folder ?? c.cwd,
     tools: hasMcp ? BOT_TOOLS : [], role, instructions: agent.instructions,
-    memory: agent.peer_person_id || sharedSince(w.db, c.project_id) !== null ? '' : personalMemory(w.ctx.dataDir, agent.id), // a guest's AI runs on their machine
-    lang: w.ctx.settings().lang, own: c.agent_id === agent.id, others: projectBots(w.db, c, agent.id).map((b) => b.name),
+    lent, memory: lent || sharedSince(w.db, c.project_id) !== null ? '' : personalMemory(w.ctx.dataDir, c.project_id, agent.id), // a guest's AI runs on their machine
+    lang: w.ctx.settings().lang, own: c.agent_id === agent.id, others: mayCall(w.db, agent.id, projectBots(w.db, c, agent.id)).map((b) => b.name),
     leads: hasMcp && c.agent_id === agent.id
       && hasDelegates(resolveTeam(parseTeam(pr?.team), getPersonalTeam(w.db)).team, { agentId: agent.id, channel: c.channel }) })
 }
@@ -2061,7 +2068,8 @@ function sessionFor(w: W, d: Delivery, agent: Agent, provider: ProviderId, model
   if (open) return open
   const id = randomUUID()
   const guest = !!bot && getConv(w.db, d.conversation_id)?.agent_id !== agent.id
-  const parts = [bot ? bot.text : agent.instructions, guest ? '' : teamPrompt(w, d.conversation_id, agent), channelPrompt(w, d.conversation_id), projectLogPrompt(w, d.conversation_id), workspaceToolsPrompt(w, d.conversation_id)].filter(Boolean)
+  const parts = [bot ? bot.text : agent.instructions, guest ? '' : teamPrompt(w, d.conversation_id, agent), channelPrompt(w, d.conversation_id),
+    ...(agent.peer_person_id ? [] : [projectLogPrompt(w, d.conversation_id), workspaceToolsPrompt(w, d.conversation_id)])].filter(Boolean)
   const systemPrompt = parts.join('\n\n')
   // ponytail: claude is the one CLI that takes our id (--session-id); the others report theirs via Facts.sessionId.
   insert(w.db, 'sessions', { id, conversation_id: d.conversation_id, agent_id: agent.id, provider, model,
@@ -2352,7 +2360,7 @@ function endTurn(w: W, t: Turn, e: Parameters<Facts['ended']>[1]): void {
     for (const d of main) setDelivery(w, d.id, { state: 'done' })
     closeTurn(w, t, 'completed', e.reason ?? null)
     const turnAcc = turnAccountId(w.db, t, main[0])
-    const cleared = many<Rest>(w.db, `DELETE FROM rests WHERE provider = ? AND account_id = ? AND model = ? AND reason IN ('rate','network','provider') RETURNING *`,
+    const cleared = getAgent(w.db, t.agent_id)?.peer_person_id ? [] : many<Rest>(w.db, `DELETE FROM rests WHERE provider = ? AND account_id = ? AND model = ? AND reason IN ('rate','network','provider') RETURNING *`,
       t.provider, turnAcc ?? '', t.model ?? '')
     for (const r of cleared) emit(w, 'engine', 'rest.changed', { rest: null, provider: r.provider, model: r.model })
     workerEnd = { outcome: 'completed' }
@@ -2398,7 +2406,7 @@ function endTurn(w: W, t: Turn, e: Parameters<Facts['ended']>[1]): void {
 
 /** A chat reaches the bots of its team: the project's own, else the personal default; a channel also its members
  *  (the composer's @ list shows the same ones). */
-function projectBots(db: Db, c: Pick<Conversation, 'project_id' | 'channel'>, except: string): Agent[] {
+export function projectBots(db: Db, c: Pick<Conversation, 'project_id' | 'channel'>, except: string): Agent[] {
   const ids = new Set(resolveTeam(parseTeam(c.project_id ? getProject(db, c.project_id)?.team : null), getPersonalTeam(db)).team.members.map((m) => m.agentId))
   const members = c.channel ? (JSON.parse(c.channel) as { members?: unknown }).members : null
   if (Array.isArray(members)) for (const id of members) { const a = getConv(db, String(id))?.agent_id; if (a) ids.add(a) }
@@ -2515,7 +2523,11 @@ function applyDecision(w: W, t: Turn, f: Failure, ds: Delivery[]): void {
   const gf = autoFallback && !explicitStep ? globalFallback(settings) : null
   const rawCandidates = gf && !own.some((c) => targetKey(c) === targetKey(gf)) ? [...own, gf] : own
   const candidates = rawCandidates.filter((c, i) => i === 0 || Boolean(getLoginPrefs(w.db, `default:${c.provider}`).enabled))
-  let dec = decideAfterEnd({ turn: t, accountId: turnAccountId(w.db, t, ds[0]), failure: f, deliveries: ds, candidates, rests: many<Rest>(w.db, 'SELECT * FROM rests'), now: w.now, autoFallback })
+  // A guest's AI is another machine and another login: its trouble pauses nothing here, and what they asked fails in the open.
+  const peer = !!agent.peer_person_id
+  let dec = peer ? decideAfterEnd({ turn: t, failure: f, deliveries: ds, candidates: [], rests: [], now: w.now })
+    : decideAfterEnd({ turn: t, accountId: turnAccountId(w.db, t, ds[0]), failure: f, deliveries: ds, candidates, rests: many<Rest>(w.db, 'SELECT * FROM rests'), now: w.now, autoFallback })
+  if (peer && dec.rest) dec = dec.holdReason === 'rest' ? { deliveryState: 'failed', reason: 'exhausted' } : { ...dec, rest: undefined }
   // "Resume after usage limits": waiting for the reset and sending again is how the engine always worked. Turned off on purpose,
   // the message fails with the limit instead and the person resumes it (the limit banner, or sending again).
   if (f.class === 'limit' && dec.holdReason === 'rest' && settings.prefs.autoResumeLimitedThreads === false)
@@ -2645,7 +2657,7 @@ export function facts(ctx: StoreCtx): Facts {
       // Token economy: project and personal memory go once, with a session's first turn, never in front of a /command.
       const firstTurn = s.started !== 1 && !request.some((m) => m.text.trimStart().startsWith('/'))
       const memo = firstTurn // a bot's memory rides in its preamble
-        ? [projectMemory(ctx.chatsDir, c.project_id), bot || agent.peer_person_id || shared !== null ? '' : personalMemory(ctx.dataDir)].filter(Boolean).join('\n\n')
+        ? [projectMemory(ctx.chatsDir, c.project_id), bot || agent.peer_person_id || shared !== null ? '' : personalMemory(ctx.dataDir, c.project_id)].filter(Boolean).join('\n\n')
         : ''
       const rulesUpdate = bot && s.bot_hash !== bot.hash ? `${format(lang, 'bot.rulesUpdate')}\n${bot.text}` : ''
       const asks = ids.filter((id) => fromBot.get(id) !== 'bot.answered')

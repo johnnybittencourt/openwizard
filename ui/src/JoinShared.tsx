@@ -3,14 +3,15 @@
 // the guest session the local engine keeps (desktop/main.cjs); "Usar minhas IAs neste projeto" lends this machine's AIs.
 // The engine side is engine/joined.ts. Nothing here polls: the list rides the state (share.changed refetches it).
 import { useEffect, useId, useRef, useState, type FormEvent, type MouseEvent } from 'react'
-import type { Key } from '../../shared/i18n/index.js'
-import { GUEST_NAME_MAX } from '../../shared/share.js'
+import { format, type Key } from '../../shared/i18n/index.js'
+import { GUEST_NAME_MAX, parseInvite } from '../../shared/share.js'
 import type { JoinedShareView } from '../../shared/views.js'
 import { Pop } from './App.js'
 import { enc, postJson } from './engine.js'
 import { useT } from './i18n.js'
 import { FolderPlusIcon, MoreIcon, XIcon } from './icons.js'
 import { openFolder } from './OpenFolder.js'
+import { getLang } from './prefs.js'
 import { Switch } from './Settings.js'
 import { getClientSetting } from './settingsStore.js'
 import { toast, useEngineState } from './store.js'
@@ -20,16 +21,16 @@ const OPEN_EVENT = 'openwizard:join-open'
 /** Opens the join step from anywhere (sidebar "+", command palette); `link` fills the invite. */
 export const openJoinDialog = (link = ''): void => void dispatchEvent(new CustomEvent<string>(OPEN_EVENT, { detail: link }))
 
-const hostOf = (base: string): string => {
-  try {
-    return new URL(base).host
-  } catch {
-    return base
-  }
-}
-/** Whose machine it is, as people say it: the owner's name, else the host's address (behind the relay: its room, the code's start). */
-const ownerOf = (j: Pick<JoinedShareView, 'ownerName' | 'base'>): string => j.ownerName || hostOf(j.base)
+/** Whose project it is: the owner's name, or "whoever invited you" while they have not set one. */
+const ownerOf = (j: Pick<JoinedShareView, 'ownerName'>): string => j.ownerName || format(getLang(), 'join.app.host')
 const envIdOf = (id: string) => `shared-${id}`
+
+/** Where an invite leads, for the person to see before joining: every address it may use, or nothing for a code of the app's own relay. */
+function inviteHost(link: string): string {
+  const to = parseInvite(link)
+  if (!to) return ''
+  return ('base' in to ? [to.base] : [to.relay, ...(to.others ?? [])]).filter(Boolean).map((at) => new URL(at).host).join(', ')
+}
 
 function joinErrorKey(code: string | null): Key {
   if (code === 'bad_link') return 'join.app.err.link'
@@ -130,11 +131,13 @@ function JoinDialog({ initial, onClose }: { initial: string; onClose(): void }) 
           </button>
         </header>
         <div className="env-dialog-body">
-          <label className="field">
+          {/* Opened by an invite link: the invite is already here, only the name is left. */}
+          {!initial && <label className="field">
             <span className="row-title">{t('join.app.invite')}</span>
-            <input data-testid="join-app-invite" autoFocus={!initial} spellCheck={false} value={invite} placeholder={t('join.app.invitePh')} disabled={busy}
+            <input data-testid="join-app-invite" autoFocus spellCheck={false} value={invite} placeholder={t('join.app.invitePh')} disabled={busy}
               onChange={(e) => (setInvite(e.target.value), setErr(null))} />
-          </label>
+          </label>}
+          {inviteHost(invite) && <p className="muted join-hint" data-testid="join-app-at">{t('join.app.at', { host: inviteHost(invite) })}</p>}
           <label className="field">
             <span className="row-title">{t('join.name')}</span>
             <input data-testid="join-app-name" autoFocus={!!initial} maxLength={GUEST_NAME_MAX} value={name} placeholder={t('join.namePh')} disabled={busy}

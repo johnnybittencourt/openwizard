@@ -104,7 +104,7 @@ Rodar no computador não quer dizer funcionar sem internet. Isto é o que sai do
 | Suas mensagens, e os arquivos e páginas que a IA lê para responder. Também pedidos curtos, como escrever o título de um chat | A empresa daquela IA, pela sua conta e com as regras dela |
 | O que você faz em um site ou em um serviço que conectar, como Notion ou GitHub | Esse site ou serviço |
 | Consultas de versão nova do app e das ferramentas de IA, e de quanto resta do seu plano | Nosso servidor de downloads, o registro do npm e as empresas das IAs |
-| Um projeto que você decidir compartilhar | A pessoa convidada. Pela internet, ele passa pela nossa retransmissão, criptografado de ponta a ponta: ela não consegue ler o conteúdo |
+| Um projeto que você decidir compartilhar | A pessoa convidada, direto do seu computador ou do seu servidor. Nada passa por um servidor nosso |
 
 ## Como contribuir
 

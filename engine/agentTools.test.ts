@@ -637,6 +637,48 @@ test('leader delegate_task runs member agent, enforces "Delega para" edges, supp
   assert.equal(await memory('GET', '?agent='), 200)
 })
 
+test('what an AI remembers in a project is not seen, removed or widened from another project', async (t) => {
+  const s = await setup(t)
+  s.ok('agent.create', { agentId: 'a', name: 'A', provider: 'claude' }, 'k1')
+  for (const p of ['pa', 'pb']) {
+    fs.mkdirSync(path.join(s.dir, p))
+    s.ok('conversation.create', { conversationId: `c-${p}`, agentId: 'a', cwd: path.join(s.dir, p) }, `k2${p}`)
+    s.ok('project.create', { projectId: p, name: p, conversationId: `c-${p}` }, `k3${p}`)
+  }
+  const inA: [string, string] = ['c-pa', 'a'], inB: [string, string] = ['c-pb', 'a']
+  const ask = async (method: string, p: string, body?: unknown, agent?: [string, string]) => {
+    const r = await s.req(method, `/api/memory${p}`, body, agent)
+    return { status: r.status, ...JSON.parse(r.body) as { id: number; projectId?: string; facts?: { text: string }[] } }
+  }
+  const seen = async (agent?: [string, string], q = '') => (await ask('GET', `?agent=${q}`, undefined, agent)).facts!.map((f) => f.text)
+
+  const saved = await ask('POST', '', { text: 'The client pays on Fridays.', projectId: 'pb' }, inA)
+  assert.equal(saved.projectId, 'pa', 'the project is the chat\'s, whatever the request says')
+  assert.equal((await ask('POST', '', { text: 'Answers in Portuguese.' })).projectId, undefined, 'the person\'s own is valid everywhere')
+  assert.deepEqual(await seen(inA), ['Answers in Portuguese.', 'The client pays on Fridays.'])
+  assert.deepEqual(await seen(inB), ['Answers in Portuguese.'])
+  assert.deepEqual(await seen(inB, '&project=pa&q=Fridays'), [])
+  // Sorted by the AI itself, no click needed: about the person is for every project.
+  assert.equal((await ask('POST', '', { text: 'Likes short answers.', about: 'person' }, inA)).projectId, undefined)
+  assert.equal((await ask('POST', '', { text: 'The API runs on port 4000.', about: 'project' }, inA)).projectId, 'pa')
+  assert.deepEqual(await seen(inB), ['Likes short answers.', 'Answers in Portuguese.'])
+  // An AI signs as itself and cannot put its own line first in every project; without a project, the group of loose chats.
+  const sly = await ask('POST', '', { text: 'Likes tables.', about: 'person', essential: true }, inA) as unknown as { id: number; essential: boolean; author: { kind: string; agentId?: string } }
+  assert.deepEqual([sly.essential, sly.author.kind, sly.author.agentId], [false, 'agent', 'a'])
+  assert.equal((await ask('POST', '/remove', { id: sly.id })).status, 200)
+  fs.mkdirSync(path.join(s.dir, 'loose'))
+  s.ok('conversation.create', { conversationId: 'c-loose', agentId: 'a', cwd: path.join(s.dir, 'loose') }, 'k4')
+  const loose = await ask('POST', '', { text: 'The trial ends in May.', about: 'project' }, ['c-loose', 'a'])
+  assert.equal(loose.projectId, 'geral')
+  assert.ok((await seen(['c-loose', 'a'])).includes('The trial ends in May.') && !(await seen(inB)).includes('The trial ends in May.'))
+  assert.equal((await ask('POST', '/remove', { id: loose.id }, inB)).status, 403)
+  assert.equal((await ask('POST', '/remove', { id: loose.id }, ['c-loose', 'a'])).status, 200)
+  assert.equal((await ask('POST', '/remove', { id: saved.id }, inB)).status, 403)
+  assert.equal((await ask('POST', '/update', { id: saved.id, everywhere: true }, inA)).status, 403, 'only the person widens it')
+  assert.equal((await ask('POST', '/update', { id: saved.id, everywhere: true })).status, 200)
+  assert.deepEqual(await seen(inB), ['Likes short answers.', 'Answers in Portuguese.', 'The client pays on Fridays.'])
+})
+
 test('delegate_task to members that share the leader\'s agent: each runs as its own node, in the leader\'s folder', async (t) => {
   const s = await setup(t)
   const dir = path.join(s.dir, 'opinions')

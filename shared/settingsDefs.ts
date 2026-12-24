@@ -106,6 +106,7 @@ export const DEFS: readonly SettingDef[] = [
   { key: 'browserDefaultViewport', scope: 'client', page: 'navegador', section: 'newpages', kind: 'choice', def: 'fill', opts: ['fill', 'iphone-se', 'iphone-14-pro-max', 'pixel-7', 'ipad-mini', 'ipad-pro', 'surface-pro-7', 'nest-hub'], wired: true, desktop: true },
   { key: 'browserDefaultZoomFactor', scope: 'client', page: 'navegador', section: 'newpages', kind: 'choice', def: '1', opts: ['0.5', '0.75', '0.9', '1', '1.1', '1.25', '1.5', '2'], wired: true, desktop: true },
   { key: 'browserDefaultAppearance', scope: 'client', page: 'navegador', section: 'newpages', kind: 'choice', def: 'system', opts: ['system', 'light', 'dark'], wired: true, desktop: true },
+  { key: 'shareLan', scope: 'env', page: 'compartilhar', section: 'lan', kind: 'bool', def: false, wired: true },
   // Sharing over the internet (relay/README.md): empty turns the relay off; an address that is not ws(s) counts as off too.
   { key: 'relayUrl', scope: 'env', page: 'compartilhar', section: 'relay', kind: 'text', def: DEFAULT_RELAY_URL, wired: true },
   { key: 'backgroundActivityProfile', scope: 'env', page: 'diagnostico', section: 'background', kind: 'choice', def: 'balanced', opts: ['balanced', 'performance', 'battery-saver'], wired: true, bare: true },
@@ -123,7 +124,7 @@ export const SECTIONS: Readonly<Record<string, { main: readonly string[]; more?:
   worktrees: { main: ['wtnew', 'wtclean'], more: ['wtcreate', 'wtbranch', 'wtkeep'] },
   conectores: { main: [], more: ['m365'] },
   navegador: { main: ['agentacc', 'browsing'], more: ['newpages'] },
-  compartilhar: { main: [], more: ['relay'] },
+  compartilhar: { main: ['lan'], more: ['relay'] },
   diagnostico: { main: ['background'] },
 }
 

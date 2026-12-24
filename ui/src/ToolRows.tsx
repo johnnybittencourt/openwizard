@@ -1,4 +1,5 @@
 // Agent activity inside a turn card: tool lines, groups, shell/diff blocks, steers, questions, fold, turn summary card, loop notice, active turn header and the end line.
+import { guestMessage } from '../../shared/guestMessage.js'
 import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { kindCounts, loopOf } from '../../shared/chat/activity.js'
 import { clock, hhmm, toolDur, type Item, type TurnRow } from '../../shared/chat/rows.js'
@@ -168,7 +169,7 @@ function ItemView({ i, row, x, now }: { i: Item; row: TurnRow; x: Ctx; now?: num
   if (i.k === 'steer') return (
     <div className="tl-steer" data-testid="msg-steer">
       {x.renderAuthor?.(i.m)}
-      <div className="tl-bubble" data-find={`n:${i.m.n}`}>{i.m.text}</div>
+      <div className="tl-bubble" data-find={`n:${i.m.n}`}>{guestMessage(i.m.text)?.text ?? i.m.text}</div>
       <p className="tl-sub">{t('tl.steerNative', { agent: x.agent?.name ?? '' })}</p>
     </div>
   )

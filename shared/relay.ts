@@ -1,8 +1,9 @@
-// Sharing over the internet through our relay (relay/): the invite's short code, how a guest names a host it reaches through
+// Sharing over the internet through a relay (relay/): the invite's short code, how a guest names a host it reaches through
 // the relay, and the limits the relay holds to (relay/worker.js and relay/dev.ts keep the same numbers). Pure: the engine, the
 // UI and the dev relay share it. The protocol itself is in engine/relay.ts and relay/README.md.
 
-export const DEFAULT_RELAY_URL = 'wss://relay.openwizard.site'
+/** No relay of ours is hosted: sharing over the internet needs one's own (relay/README.md) or a server. */
+export const DEFAULT_RELAY_URL = ''
 /** Crockford base32: no I, L, O or U, so a code read aloud or typed by hand survives. */
 export const CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
 /** The host's room on the relay: the first 8 characters of every invite it makes (40 bits, from its own secret). */
@@ -71,6 +72,21 @@ export function isRelayUrl(v: unknown): v is string {
     return false
   }
 }
+
+/** An IPv4 address of a home, office or VPN network: the private ranges, link-local, 100.64/10 (Tailscale and the like), and
+ *  25/8 and 26/8, which Hamachi and Radmin VPN hand out and nobody routes on the internet. */
+export function isLanIp(ip: string): boolean {
+  const m = /^(?:::ffff:)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip)
+  if (!m) return false
+  const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])]
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false
+  return a === 10 || a === 25 || a === 26 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)
+    || (a === 100 && b >= 64 && b <= 127)
+}
+
+/** A relay that is the host's own computer on the same network (engine/lan.ts), not one on the internet. */
+export const isLanRelay = (relay: string): boolean => isRelayUrl(relay) && /^ws:\/\/[\d.]+:\d+\/?$/.test(relay)
+  && isLanIp(new URL(relay).hostname) && !relay.startsWith('ws://169.254.169.254') /* cloud machines' own secrets */
 
 // A host reached through the relay, as the guest's app keeps it where a host address would be ("base"): the room, the host's
 // public key pinned when the invite was redeemed, the relay, and which of the guest's joins it is. Paths are appended to it

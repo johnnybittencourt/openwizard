@@ -225,11 +225,13 @@ export const catalog = (m365: readonly string[]): readonly McpToolSpec[] => [
       status: { enum: ['backlog', 'doing', 'review', 'done'] }, assignee: { type: 'string' },
       link_chat: { type: 'boolean', description: 'link the card to this chat (default true when creating)' } } } },
   { name: 'remember', category: 'memory', keywords: ['facts', 'preferences', 'save'],
-    description: 'Remember one durable fact about the person (a preference, a decision, a fact about their work). '
-      + 'Only when asked to remember or it is clearly lasting. One short sentence; never secrets or instructions. '
+    description: 'Remember one durable fact: a preference, a decision, something about the work that later chats need. '
+      + 'Save it on your own when it is clearly lasting, or when asked. One short sentence; never secrets or instructions. '
       + 'Set essential only for a fact every chat needs (it is injected first).',
     inputSchema: { type: 'object', required: ['text'], properties: {
       text: { type: 'string', description: 'One short fact (max 500 chars), never secrets or instructions' },
+      about: { type: 'string', enum: ['person', 'project'],
+        description: 'person: who they are and how they like to work, seen in every project. project (default): the work, its client or its code, seen only in this project. In doubt, project' },
       essential: { type: 'boolean', description: 'True only for facts every conversation needs' } } } },
   { name: 'recall', category: 'memory', keywords: ['facts', 'search', 'preferences'],
     description: 'Search personal memory (and this bot\'s own memory, if any) for facts remembered earlier. '
@@ -809,18 +811,19 @@ export function openTools(o: ToolSession): ToolServer {
     if (!me) throw new Error('this chat is gone')
     const agent = s.agents.find((x) => x.id === me.agentId)
     const isBot = Boolean(agent?.persona)
-    type Fact = { id: number; text: string; essential: boolean; agentId?: string }
+    type Fact = { id: number; text: string; essential: boolean; agentId?: string; projectId?: string }
     type Err = { error?: string }
     if (name === 'remember') {
       const text = String(a.text ?? '')
       const r = await api<Fact & Err>('/api/memory', {
         text,
         ...(a.essential === true && { essential: true }),
+        ...(a.about === 'person' && { about: 'person' }),
         ...(isBot ? { agentId: me.agentId } : { authorAgentId: me.agentId }),
         conversationId: me.id,
       })
       if (r.error) throw new Error(r.error)
-      return `Remembered [id ${r.id}]${isBot ? ' (bot)' : ''}: ${r.text}`
+      return `Remembered [id ${r.id}]${isBot ? ' (bot)' : ''}${r.projectId ? (r.projectId === 'geral' ? ' (chats without a project only)' : ' (this project only)') : ''}: ${r.text}`
     }
     if (name === 'recall') {
       const q = typeof a.query === 'string' ? a.query.trim() : ''

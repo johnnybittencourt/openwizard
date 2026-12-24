@@ -63,7 +63,7 @@ export function pump(db: Db, clock: Clock, o: { closing?: boolean; fallback?: Ta
   const edited = new Set(rows.filter(editing).map((d) => d.lane))
   // A folder being rewound: nothing starts in it, or around it, until the rewind is over.
   const roots = all<{ root: string }>(`SELECT root FROM rewinds WHERE state IN ${OPEN_REWIND} AND root IS NOT NULL`).map((r) => r.root)
-  const rests = all<Rest>('SELECT * FROM rests')
+  const allRests = all<Rest>('SELECT * FROM rests')
   const superseded = db.prepare(`SELECT 1 FROM turns t WHERE t.lane = ? AND t.delivery_id <> ?
       AND t.rowid > (SELECT c.rowid FROM deliveries p JOIN turns c ON c.id = p.turn_id WHERE p.id = ?) LIMIT 1`)
   const pinned = db.prepare('SELECT provider, model FROM sessions WHERE id = ?')
@@ -110,7 +110,8 @@ export function pump(db: Db, clock: Clock, o: { closing?: boolean; fallback?: Ta
     const primaryEnabled = Boolean(d.peer_person_id) || (primary.accountId
       ? !disabledLogins.has(primary.accountId)
       : !disabledLogins.has(`default:${primary.provider}`))
-    const allowFallbacks = (autoFallback || !primaryEnabled) && !explicitStep
+    const allowFallbacks = (autoFallback || !primaryEnabled) && !explicitStep && !d.peer_person_id
+    const rests = d.peer_person_id ? [] : allRests // a guest's AI has its own login: the owner's limits are not its limits
     const own: Target[] = allowFallbacks
       ? [primaryTarget, ...(JSON.parse(d.fallbacks) as Target[])]
       : [primaryTarget]

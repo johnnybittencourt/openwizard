@@ -135,7 +135,8 @@ export type Command = { id: string } & (
   | { type: 'message.send'; payload: { conversationId: string; messageId: string; text: string; mode?: 'queue' | 'steer'
     attachments?: string[] /* uploaded, not yet sent, same conversation */; plan?: boolean /* needs caps.plan */
     restart?: boolean /* Reiniciar turno: mode steer, stops the running turn now, never native; the queue is not held */
-    mentions?: string[] /* bot ids bound by the @ picker; plus a leading @Name address */ } }
+    mentions?: string[] /* bot ids bound by the @ picker; plus a leading @Name address */
+    again?: string /* the message this one repeats: a guest's stays the guest's, with their limits */ } }
   | { type: 'message.delete'; payload: { conversationId: string; messageId: string; batchId: string } }
   | { type: 'conversation.clear'; payload: { conversationId: string; batchId: string } }
   | { type: 'message.restore'; payload: { batchId: string } } // undo of a delete or a clear

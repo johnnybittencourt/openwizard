@@ -607,6 +607,8 @@ const MIGRATIONS: (string | ((db: Db) => void))[] = [
   `ALTER TABLE attention ADD COLUMN granted TEXT CHECK (granted IS NULL OR json_valid(granted));
    CREATE INDEX attention_granted ON attention (conversation_id) WHERE granted IS NOT NULL;
    UPDATE kv SET value = json_remove(value, '$.attentionTtlMs') WHERE key = 'settings' AND json_extract(value, '$.attentionTtlMs') = 600000;`,
+  // The bots a guest called with @ in a message that waits for the owner (ids, JSON).
+  `ALTER TABLE share_requests ADD COLUMN mentions TEXT;`,
 ]
 
 export const SCHEMA_VERSION = MIGRATIONS.length

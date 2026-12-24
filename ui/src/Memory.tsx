@@ -1,4 +1,4 @@
-// Configurações → Dados → Memória: personal memory facts shared by every chat.
+// Configurações → Dados → Memória: personal memory facts, valid in every project or only in the one they were learned in.
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { EmptyState } from './EmptyState.js'
 import { getJson, postJson, useEngineState } from './engine.js'
@@ -13,6 +13,7 @@ export interface MemoryFactView {
   text: string
   author: { kind: 'user' | 'agent'; agentId?: string; conversationId?: string }
   agentId?: string
+  projectId?: string
   createdAt: number
   essential: boolean
   updatedAt?: number
@@ -50,15 +51,32 @@ export function useMemoryFacts(agentId = ''): MemoryListResponse & { reload(): P
   return { ...list, reload }
 }
 
+/** Where a fact counts: its project's name and the way to make it count in all of them; nothing for one that already does. */
+export function MemoryScope({ fact, onError }: { fact: MemoryFactView; onError(code: string): void }) {
+  const t = useT()
+  const project = useEngineState()?.projects.find((p) => p.id === fact.projectId)
+  if (!fact.projectId) return null
+  const everywhere = async () => {
+    const r = await postJson<MemoryFactView>('/api/memory/update', { id: fact.id, everywhere: true }) // the open lists reload by themselves
+    if (!r.body) onError(r.code ?? 'error')
+  }
+  return (
+    <span className="mem-scope" data-testid="memory-project">
+      <span>{project ? t('memory.onlyIn', { name: project.name }) : fact.projectId === 'geral' ? t('memory.onlyLoose') : t('memory.onlyInGone')}</span>
+      <button type="button" className="link-btn" data-testid="memory-everywhere" onClick={() => void everywhere()}>{t('memory.everywhere')}</button>
+    </span>
+  )
+}
+
 export function Memory() {
   const t = useT()
   const { lang } = usePrefs()
   const engine = useEngineState()
-  const { facts, cap, reload } = useMemoryFacts()
+  const { facts, reload } = useMemoryFacts()
   const [draft, setDraft] = useState('')
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<MemoryFilter>('all')
-  const [lastForgot, setLastForgot] = useState<{ text: string; essential: boolean } | null>(null)
+  const [lastForgot, setLastForgot] = useState<{ text: string; essential: boolean; projectId?: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [tidying, setTidying] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -96,7 +114,7 @@ export function Memory() {
     const r = await postJson<{ ok: boolean }>('/api/memory/remove', { id: fact.id })
     if (r.code) setErr(r.code)
     else {
-      setLastForgot({ text: fact.text, essential: fact.essential })
+      setLastForgot({ text: fact.text, essential: fact.essential, ...(fact.projectId && { projectId: fact.projectId }) })
       await reload()
     }
     setBusy(false)
@@ -168,7 +186,7 @@ export function Memory() {
     <section className="card mem-panel">
       <header className="mem-head">
         <div className="mem-head-left">
-          <span className="mem-count-pill">{t('memory.count', { n: facts.length, max: cap })}</span>
+          <span className="mem-count-pill">{facts.length}</span>
         </div>
         <button
           className="btn mem-tidy-btn"
@@ -233,6 +251,8 @@ export function Memory() {
                   <span aria-hidden="true">·</span>
                   <span>{dateOf(f.createdAt)}</span>
                   {f.essential && <span className="mem-badge">{t('memory.essentialBadge')}</span>}
+                  {f.projectId && <span aria-hidden="true">·</span>}
+                  <MemoryScope fact={f} onError={setErr} />
                 </div>
               </div>
               <button

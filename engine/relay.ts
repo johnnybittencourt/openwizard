@@ -1,5 +1,5 @@
-// Sharing over the internet with no server of the person's own: both engines keep a WebSocket to a relay we run (relay/), which
-// only pipes frames between them. Everything that goes through is end-to-end encrypted here (X25519 + AES-256-GCM): the relay
+// Sharing a project with another computer: both engines keep a WebSocket to a relay (relay/: this computer's own on the same
+// network, engine/lan.ts, or one the person runs on the internet), which only pipes frames between them. Everything that goes through is end-to-end encrypted here (X25519 + AES-256-GCM): the relay
 // sees bytes, never a request, a cookie or a reply.
 //
 // Host: one outbound socket while it has live shares; each guest arrives on it as a channel. A channel says hello, gets a
@@ -16,6 +16,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivate
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { BRAND } from '../shared/brand.js'
+import { createLan } from './lan.js'
 import { base32, isRelayUrl, parseRelayBase, RELAY_CLOSE, type RelayBase, ROOM_LEN, roomOfCode } from '../shared/relay.js'
 import { pick, type Values } from '../shared/settings.js'
 import type { Clock } from './clock.js'
@@ -43,6 +44,7 @@ const M = { req: 1, reqBody: 2, reqEnd: 3, res: 4, resBody: 5, resEnd: 6, abort:
 const EMPTY = Buffer.alloc(0)
 const CHUNK = 64 * 1024 // well under the relay's frame limit once sealed
 const DIAL_MS = 10_000
+const PICK_MS = 4_000
 const IDLE_MS = 60_000 // a guest tunnel with nothing in flight closes after this
 const MAX_STREAMS = 64
 const MAX_CHANNELS = 64
@@ -140,26 +142,31 @@ export type RelayHost = {
   /** Connects while there are live shares and a relay is set, disconnects otherwise. Called when shares change. */
   sync(): void
   state(): 'off' | 'connecting' | 'online'
+  /** Something is shared (or ended so recently that its people may still need to hear it). */
+  live(): boolean
   close(): void
 }
 type HostChan = { ch: number; pipe: Pipe | null; mode: 'invite' | 'session'; streams: Map<number, http.ClientRequest> }
 export type RelayOpts = { db: Db; clock: Clock; url(): string /* '' = off */; target(): string | null /* this engine's own API */
+  lan?(): boolean /* the owner allows people on the same network (engine/lan.ts), used while url() is off */
   onChange?(): void /* the host's state() changed (the Compartilhamento page follows it) */ }
 
 function createHost(o: RelayOpts): RelayHost {
   let id: Identity | null = null
   const me = () => (id ??= identity(o.db))
   let ws: WebSocket | null = null
+  let at = '' // the relay ws is on
   let ready = false
   let tries = 0
   let retry: NodeJS.Timeout | undefined
   let closed = false
   const chans = new Map<number, HostChan>()
 
-  const want = () => !closed && isRelayUrl(o.url()) && !!o.target()
+  const live = () => !closed && !!o.target()
     // A share that ended keeps the host here for a while: only it can tell the people who were in it that it ended.
     && !!one(o.db, `SELECT 1 FROM shares s WHERE kind = 'project' AND (revoked_at IS NULL OR (revoked_at > ?
       AND EXISTS (SELECT 1 FROM share_people p WHERE p.share_id = s.id AND p.device_id IS NOT NULL))) LIMIT 1`, o.clock.now() - ENDED_MS)
+  const want = () => isRelayUrl(o.url()) && live()
   const toRelay = (ch: number, payload: Buffer) => {
     const s = ws
     if (!s || s.readyState !== WebSocket.OPEN) return
@@ -230,7 +237,7 @@ function createHost(o: RelayOpts): RelayHost {
       || u.origin !== new URL(target).origin || CLOSED_PATHS.test(p)) return null
     // An invite channel only redeems the invite; everything else waits for the session it gets.
     if (mode === 'invite' && (method !== 'POST' || `${p}${u.search}` !== '/api/share/join')) return null
-    const headers: http.OutgoingHttpHeaders = { host: u.host, 'x-openwizard-via': 'relay' }
+    const headers: http.OutgoingHttpHeaders = { host: u.host, 'x-openwizard-via': o.lan?.() ? 'direct' : 'relay' }
     for (const [k, v] of Object.entries(head.headers)) if (PASS.has(k.toLowerCase()) && typeof v === 'string') headers[k.toLowerCase()] = v
     if (headers.origin !== undefined) headers.origin = u.origin
     return { url: u.href, method, headers }
@@ -253,7 +260,13 @@ function createHost(o: RelayOpts): RelayHost {
         send(M.resBody, Buffer.from('{"error":"forbidden"}'))
         return void send(M.resEnd)
       }
-      const req = http.request(f.url, { method: f.method, headers: f.headers })
+      let req: http.ClientRequest
+      try {
+        // A connection of its own: bytes past this request's end must never be read as the start of another, unchecked one.
+        req = http.request(f.url, { agent: false, method: f.method, headers: f.headers })
+      } catch { // a header Node refuses to send
+        return void send(M.abort)
+      }
       c.streams.set(sid, req)
       req.on('response', (res) => {
         const headers: Record<string, string | string[]> = {}
@@ -315,7 +328,8 @@ function createHost(o: RelayOpts): RelayHost {
     if (ws || !want()) return
     let sock: WebSocket
     try {
-      sock = new WebSocket(`${o.url().replace(/\/+$/, '')}/host/${me().room}`)
+      at = o.url()
+      sock = new WebSocket(`${at.replace(/\/+$/, '')}/host/${me().room}`)
     } catch {
       return later()
     }
@@ -377,10 +391,12 @@ function createHost(o: RelayOpts): RelayHost {
     },
     sync() {
       if (!want()) return stop()
+      if (ws && at !== o.url()) stop() // the owner changed how people get here
       if (ws) return
       tries = 0
       connect()
     },
+    live,
     state: () => (ws && ready ? 'online' : ws ? 'connecting' : 'off'),
     close() {
       closed = true
@@ -441,7 +457,7 @@ function makeTunnel(sock: WebSocket, p: Pipe, onDrop: () => void): LiveTunnel {
         } catch {
           head = null
         }
-        if (!isObj(head) || typeof head.status !== 'number' || !isObj(head.headers)) {
+        if (!isObj(head) || !Number.isInteger(head.status) || Number(head.status) < 200 || Number(head.status) > 599 || !isObj(head.headers)) {
           finish(sid)
           send(M.abort, sid)
           return h.onAbort()
@@ -449,7 +465,13 @@ function makeTunnel(sock: WebSocket, p: Pipe, onDrop: () => void): LiveTunnel {
         const headers: Record<string, string | string[]> = {}
         for (const [k, v] of Object.entries(head.headers))
           if (typeof v === 'string' || (Array.isArray(v) && v.every((x) => typeof x === 'string'))) headers[k] = v as string | string[]
-        h.onHead(head.status, headers)
+        try {
+          h.onHead(Number(head.status), headers)
+        } catch { // a header that cannot be one
+          finish(sid)
+          send(M.abort, sid)
+          h.onAbort()
+        }
       } else if (kind === M.resBody) h.onBody(Buffer.from(body))
       else if (kind === M.resEnd) {
         finish(sid)
@@ -560,6 +582,9 @@ function dial(o: DialOpts): Promise<{ t: Tunnel; hostKey: string }> {
 }
 
 /** A fetch through a tunnel: string or bytes bodies (what the engine sends), a streamed answer, the signal honoured. */
+/** The name a share's window opens it by. Browsers take any *.localhost to this computer. */
+const shareHost = (base: string): string => `s-${sha256Hex(base).slice(0, 12)}.localhost`
+
 function request(t: Tunnel, path: string, init: RequestInit = {}): Promise<Response> {
   const raw = init.body
   const body = raw == null ? null : typeof raw === 'string' ? Buffer.from(raw, 'utf8') : raw instanceof Uint8Array ? Buffer.from(raw) : undefined
@@ -624,6 +649,8 @@ export type RelayClient = {
   proxy(base: string): Promise<string>
   /** Redeems a short code through the relay: the host's answer to POST /api/share/join, and its key to pin. */
   join(relay: string, code: string, body: string): Promise<{ status: number; body: unknown; hostKey: string }>
+  /** The first of these relays that answers (an invite may carry one address per network of its host); null when none does. */
+  pick(relays: readonly string[]): Promise<string | null>
   /** Drops a joined share's tunnel and proxy (it left, or was removed). */
   forget(base: string): void
   close(): void
@@ -669,9 +696,10 @@ function createClient(o: Pick<RelayOpts, 'db'>): RelayClient {
   }
 
   async function serve(p: RelayBase, port: number, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    // Only this window's own address: a page elsewhere that resolves to loopback sends its own Host.
+    // Only this share's own address: a page elsewhere that resolves to loopback sends its own Host, and at 127.0.0.1 this page
+    // would share cookies with the local app and the other shares.
     const host = String(req.headers.host ?? '').toLowerCase()
-    if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return void (req.resume(), res.writeHead(403).end())
+    if (host !== `${shareHost(p.base)}:${port}`) return void (req.resume(), res.writeHead(403).end())
     let t: Tunnel
     try {
       t = await tunnelFor(p)
@@ -703,13 +731,19 @@ function createClient(o: Pick<RelayOpts, 'db'>): RelayClient {
         const made = new Promise<{ server: http.Server; url: string }>((resolve, reject) => {
           const server = http.createServer((req, res) => void serve(p, (server.address() as AddressInfo).port, req, res))
           server.once('error', reject)
-          server.listen(0, '127.0.0.1', () => resolve({ server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` }))
+          server.listen(0, '127.0.0.1', () => resolve({ server, url: `http://${shareHost(p.base)}:${(server.address() as AddressInfo).port}` }))
         })
         proxies.set(p.base, (have = made))
         made.catch(() => void (proxies.get(p.base) === made && proxies.delete(p.base)))
       }
       return have.then((x) => x.url)
     },
+    pick: (relays) => Promise.any(relays.map(async (r) => {
+      const res = await fetch(r.replace(/^ws/, 'http'), { redirect: 'manual', signal: AbortSignal.timeout(PICK_MS) })
+      await res.body?.cancel()
+      if (res.headers.get('x-openwizard') !== 'relay') throw new Error('something else answers there')
+      return r
+    })).catch(() => null),
     async join(relay, code, body) {
       const k = await inviteKey(code)
       const d = await dial({ relay, room: roomOfCode(code), hostKey: null, psk: k, onDrop: () => {},
@@ -738,11 +772,28 @@ function createClient(o: Pick<RelayOpts, 'db'>): RelayClient {
 
 // --- both sides ---------------------------------------------------------------------------------------------------------
 
-export type Relay = { host: RelayHost; client: RelayClient; url(): string; close(): void }
+export type Relay = { host: RelayHost; client: RelayClient; url(): string; close(): void
+  /** How invites reach this host: a relay on the internet, this computer on its own network, or neither. */
+  via(): 'relay' | 'lan' | null
+  /** The relay addresses an invite carries (after sync, when it is this computer). */
+  addresses(): Promise<string[]> }
 export function createRelay(o: RelayOpts): Relay {
-  const host = createHost(o)
+  const via = () => (o.url() ? 'relay' as const : o.lan?.() ? 'lan' as const : null)
+  const url = () => o.url() || (via() === 'lan' ? lan.url() : '')
+  const base = createHost({ ...o, url, lan: () => via() === 'lan' })
+  const lan = createLan({ db: o.db, room: base.room, want: () => via() === 'lan' && base.live() })
+  const sync = async () => {
+    if (o.lan) await lan.sync() // always: it may still be opening when it is turned off
+    base.sync()
+  }
+  const host: RelayHost = { ...base, sync: () => void sync() }
   const client = createClient(o)
-  return { host, client, url: o.url, close: () => (host.close(), client.close()) }
+  return { host, client, url, via,
+    async addresses() {
+      await sync()
+      return via() === 'lan' ? lan.addresses() : [url()].filter(Boolean)
+    },
+    close: () => (base.close(), client.close(), void lan.close()) }
 }
 
 /** The relay this engine uses: OPENWIZARD_RELAY_URL (a dev relay, tests, tours), else the setting; '' when off or not a ws(s) address. */

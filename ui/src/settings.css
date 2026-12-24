@@ -557,6 +557,7 @@
 .set-fold-what { font-weight: 400; }
 .set-adv > .set-fold-head { border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--surface); }
 .set-adv[open] > .set-fold-head { margin-bottom: var(--space-24); }
+.set-adv + .card { margin-top: var(--space-24); }
 :is(.set-fold, .set-adv)[open] > .set-fold-head > svg { transform: rotate(90deg); }
 .set-fold-body { position: relative; }
 .set-fold-body::before { content: ""; position: absolute; top: 0; inset-inline: var(--space-16); border-top: 1px solid var(--border); }

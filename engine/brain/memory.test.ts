@@ -219,6 +219,14 @@ describe('MemoryStore', () => {
     }
   })
 
+  it("the person's own pins come before what an AI marked essential", () => {
+    const s = store()
+    s.add({ text: 'pinned by the person', author: user, essential: true }, 100)
+    s.add({ text: 'marked by an AI', author: { kind: 'agent', agentId: 'a1' }, essential: true, projectId: 'p1' }, 200)
+    const block = s.turnContext(undefined, 'p1')
+    assert.ok(block.indexOf('pinned by') < block.indexOf('marked by an AI'), block)
+  })
+
   it('turn context puts essential facts first, then the newest, within the budget', () => {
     const s = store()
     s.add({ text: 'Old essential fact', author: user, essential: true }, 100)
@@ -294,5 +302,59 @@ describe('memory consolidation', () => {
     const mm = s.consolidate(true).merged
     assert.equal(mm, 1)
     assert.equal(s.list().length, 7)
+  })
+})
+
+describe('memory of one project', () => {
+  const agent = { kind: 'agent', agentId: 'a1' } as const
+
+  it('stays in that project until the person makes it valid everywhere', () => {
+    const m = store()
+    m.add({ text: 'Answers in Portuguese.', author: user })
+    const a = m.add({ text: 'The client pays on Fridays.', author: agent, projectId: 'pa' })
+    assert.equal(a.projectId, 'pa')
+    m.add({ text: 'Rex reviews tests first.', author: agent, agentId: 'rex', projectId: 'pa' })
+    const texts = (project?: string | null, bot?: string) => m.list(bot, project).map((f) => f.text)
+    assert.deepEqual(texts('pa'), ['The client pays on Fridays.', 'Answers in Portuguese.'])
+    assert.deepEqual(texts('pb'), ['Answers in Portuguese.'])
+    assert.deepEqual(texts(null), ['Answers in Portuguese.'])
+    assert.equal(texts().length, 2, 'the person sees everything')
+    assert.deepEqual(texts('pb', 'rex'), [])
+    assert.deepEqual(m.search('fridays', undefined, 20, 'pb'), [])
+    assert.match(m.turnContext('rex', 'pa'), /Fridays[\s\S]*Rex reviews/)
+    assert.doesNotMatch(m.turnContext('rex', 'pb'), /Fridays|Rex reviews/)
+    assert.doesNotMatch(m.turnContext(), /Fridays/)
+
+    assert.equal(m.update(a.id, { everywhere: true })?.projectId, undefined)
+    assert.match(m.turnContext(undefined, 'pb'), /Fridays/)
+  })
+
+  it('what AIs save in one place never fills, hides or crowds out the rest', () => {
+    const m = store()
+    m.add({ text: 'Codename is Ararat.', author: agent, projectId: 'pa' }, 1)
+    assert.equal(status(() => m.add({ text: 'Codename changed.', author: agent, projectId: 'pa' }, 1)), 409)
+    m.add({ text: 'Codename is Bora.', author: agent, projectId: 'pb' }, 1)
+    m.add({ text: 'Prefers tea.', author: agent }, 1)
+    m.add({ text: 'Answers in Portuguese.', author: user }, 1)
+    const filler = 'x y '.repeat(120)
+    for (let i = 0; i < 6; i++) m.add({ text: `${filler}${i}`, author: agent })
+    assert.match(m.turnContext(undefined, 'pa'), /^[^\n]*\n- Answers in Portuguese\.\n- Codename is Ararat\./)
+    m.add({ text: 'Loose chats use the sandbox.', author: agent, projectId: 'geral' })
+    assert.match(m.turnContext(), /sandbox/)
+    assert.doesNotMatch(m.turnContext(undefined, 'pa'), /sandbox/)
+  })
+
+  it('never reveals or merges the same fact of another project', () => {
+    const m = store()
+    const text = 'The server is in Virginia.'
+    const a = m.add({ text, author: agent, projectId: 'pa', essential: true })
+    m.add({ text, author: agent, projectId: 'pb' })
+    assert.equal(status(() => m.add({ text, author: agent, projectId: 'pa' })), 409)
+    assert.equal(m.consolidate(true).merged, 0)
+    // Valid everywhere: one copy is enough, and it keeps the star.
+    const all = m.update(m.list(undefined, 'pb')[0]!.id, { everywhere: true })!
+    assert.equal(m.get(a.id), undefined)
+    assert.deepEqual([m.list().length, all.essential], [1, true])
+    assert.equal(status(() => m.add({ text, author: agent, projectId: 'pa' })), 409, 'already known there')
   })
 })

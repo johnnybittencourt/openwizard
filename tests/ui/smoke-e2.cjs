@@ -2851,7 +2851,7 @@ app.whenReady().then(async () => {
       ok(['online', 'connecting', 'off'].includes(relayState), `retransmissão ligada no Compartilhamento: ${relayState}`)
       await js(`${tid('share-invite-link')}.scrollIntoView({ block: 'center' })`)
       await shot('convite-projeto')
-      ok(await js(`!${tid('share-invite-link-url')} && !!${tid('share-invite-link-local')}`), 'o endereço deste computador não abre em outro aparelho: sem link da web')
+      ok(await js(`!${tid('share-invite-link-url')} && !${tid('share-invite-link-local')}`), 'pela retransmissão: sem o link da web, que só abre neste computador, e sem aviso')
 
       // Maria opens it in her own browser (no cookie lands in this window) and leaves a message: without "Usar minhas IAs"
       // it waits for the owner.
@@ -3111,6 +3111,13 @@ app.whenReady().then(async () => {
       await until(shows('Anotado por fora.'), 'fato de fora na página aberta', 3000)
       await api('/api/memory/remove', { method: 'POST', body: JSON.stringify({ id: other.id }) })
       await until(`!${shows('Anotado por fora.')}`, 'fato removido por fora saiu da página aberta', 3000)
+      // Learned in one project: the row says which, and one click makes it valid in all of them.
+      const home = (await api('/api/state')).body.projects[0]
+      await api('/api/memory', { method: 'POST', body: JSON.stringify({ text: 'O cliente paga às sextas.', projectId: home.id }) })
+      await until(`${tid('memory-project')}?.innerText.includes(${JSON.stringify(home.name)})`, 'o projeto do fato aparece na linha')
+      await shot('memoria-projeto')
+      await click('memory-everywhere')
+      await until(`!${tid('memory-project')} && ${shows('O cliente paga às sextas.')}`, 'fato valendo em todos os projetos')
     })
 
     await step('conectores', async () => {

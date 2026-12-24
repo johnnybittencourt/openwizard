@@ -47,9 +47,10 @@ import { HEADERS, json } from './server.js'
 import { checkGuestCommand, guestEvent, guestPaths, guestSnapshot, guestState } from './shareApi.js'
 import { createJoined } from './joined.js'
 import { audit, auditOf, createInvite, createPeerCode, createShare, type Guest, guestOf, guestSeesConv, holdMessage, joinShare, leaveShare, listShares,
-  cancelInvites, pendingOf, pendingRequest, personPeer, redeemPeerCode, resolveRequest, revokePerson, revokeShare, setScopes, shareOwnerName, sharePeople,
+  cancelInvites, pendingOf, pendingRequest, personPeer, redeemPeerCode, resolveRequest, revokePerson, revokeShare, setOwnerName, setScopes, shareOwnerName, sharePeople,
   sharedSince, wasGuestDevice } from './shares.js'
-import { DEFAULT_INVITE_TTL, guestMessageText, inviteAppLink, isInviteTtl, normalizeScopes, peerAllowed, relayAppLink } from '../shared/share.js'
+import { DEFAULT_INVITE_TTL, inviteAppLink, isInviteTtl, lanInviteLink, normalizeScopes, peerAllowed, relayAppLink } from '../shared/share.js'
+import { guestMessageText } from '../shared/guestMessage.js'
 import type { Relay } from './relay.js'
 import { guestOfAgent } from './store.js'
 import type { AnyEvent, ShareScope, StateView } from '../shared/views.js'
@@ -286,8 +287,8 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
   const clock = engine.clock ?? systemClock
   const peersOf = () => opts.peers ?? engine.kit?.peers
   const relay = opts.relay ?? engine.kit?.relay
-  /** The relay when one is set: invites get its short code and app link, and this host keeps its socket while shares live. */
-  const relayOn = () => (relay && relay.url() ? relay : null)
+  /** The relay when invites go through one (on the internet, or this computer's own on its network). */
+  const relayOn = () => (relay?.via() ? relay : null)
   const online = (personId: string) => peersOf()?.hub.online(personId) ?? false
   /** New scopes for a share: without 'chat' its people's AIs are no longer part of it, so their links close now. */
   const dropPeers = (shareId: string, scopes: readonly ShareScope[]) => {
@@ -377,18 +378,19 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
         status: 'rejected', result, error: { code, message: '' }, seq: 0, at } })
       if (c.kind === 'deny') return (c.status === 403 ? refused(c.error) : json(req, res, c.status, { error: c.error })), true
       if (c.kind === 'hold') {
-        const h = holdMessage(db, clock, g, c.conversationId, c.messageId, c.text)
+        const h = holdMessage(db, clock, g, c.conversationId, c.messageId, c.text, c.mentions)
         return (h.ok ? refused('held_for_owner', { requestId: h.requestId }) : refused(`guest_${h.error}`)), true
       }
       const r = engine.command(c.body, caller)
       if ('error' in r) return json(req, res, r.error === 'command_id_reused' ? 409 : r.error === 'closing' ? 503 : 400, r), true
       if (c.audit && !r.replayed && r.receipt.status === 'accepted') tx(db, () => audit(db, g.shareId, at, g.name, c.audit === 'team' ? 'team' : 'ran',
         c.audit === 'ran' ? String(c.body.payload.conversationId ?? '') : ''))
-      return json(req, res, 200, r), true
+      const { cwd: _folder, ...result } = r.receipt.result ?? {} // where the owner keeps the project is not a guest's business
+      return json(req, res, 200, { ...r, receipt: { ...r.receipt, result: r.receipt.result && result } }), true
     }
     if (p === '/api/share/me') {
       if (!only(req, res, 'GET')) return true
-      return json(req, res, 200, { guest: { ...g, deviceId: undefined }, peer: personPeer(db, g.personId, online) }, { 'Cache-Control': 'no-store' }), true
+      return json(req, res, 200, { guest: { ...g, deviceId: undefined, owner: shareOwnerName(db, g.shareId) }, peer: personPeer(db, g.personId, online) }, { 'Cache-Control': 'no-store' }), true
     }
     if (p === '/api/share/peer-code') {
       if (!only(req, res, 'POST')) return true
@@ -461,7 +463,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
     if (await joinedRoutes(req, res, p)) return true
     const { db } = engine
     const peers = peersOf()
-    const m = /^\/api\/shares\/([^/]+)\/(scopes|revoke|invite|cancel-invites|audit)$/.exec(p)
+    const m = /^\/api\/shares\/([^/]+)\/(scopes|revoke|invite|owner|cancel-invites|audit)$/.exec(p)
       ?? /^\/api\/shares\/(people|requests)\/([^/]+)\/(revoke|send|dismiss)$/.exec(p)
       ?? /^\/api\/peer-links\/([^/]+)\/(connect|remove)$/.exec(p)
     if (p === '/api/shares') {
@@ -469,7 +471,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
         const base = baseOf(req)
         relay?.host.sync() // the owner looking is a fine moment to get back on the relay after it gave up retrying
         return json(req, res, 200, { shares: listShares(db, clock, online), mode: publicBase ? 'host' : 'peer', base: base ?? null,
-          relay: relayOn()?.host.state() ?? 'disabled' }, { 'Cache-Control': 'no-store' }), true
+          relay: relay?.via() === 'relay' ? relay.host.state() : 'disabled' }, { 'Cache-Control': 'no-store' }), true
       }
       if (!only(req, res, 'POST')) return true
       const b = await bodyOf(req, res)
@@ -529,6 +531,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
         if (done) relay?.host.sync() // the last share gone: off the relay, now or once its people had time to hear it ended
         return ok(done)
       }
+      if (b2 === 'owner') return ok(setOwnerName(db, clock, a, isObj(b.v) ? b.v.name : ''))
       if (b2 === 'cancel-invites') return ok(cancelInvites(db, clock, a))
       const ttl = isObj(b.v) && isInviteTtl(b.v.ttl) ? b.v.ttl : DEFAULT_INVITE_TTL
       const viaRelay = relayOn()
@@ -536,14 +539,13 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
       const base = baseOf(req)
       if (!out) return json(req, res, 404, { error: 'not_found' }), true
       if (!base) return json(req, res, 503, { error: 'unavailable' }), true
-      if (viaRelay) {
-        await viaRelay.host.register(out.code, out.expiresAt)
-        viaRelay.host.sync()
-      }
+      if (viaRelay) await viaRelay.host.register(out.code, out.expiresAt)
+      const at = (await viaRelay?.addresses()) ?? []
+      const lan = at.length > 0 && viaRelay?.via() === 'lan'
       // One code, three forms: the short code people type or paste, the app link (through the relay when one is set, so it
       // works over the internet), and the web page at this host's own address for people without the app on the same network.
       return json(req, res, 200, { code: out.code, url: `${base.replace(/\/+$/, '')}/join#${out.code}`,
-        app: viaRelay ? relayAppLink(out.code, viaRelay.url()) : inviteAppLink(base, out.code), relay: !!viaRelay, expiresAt: out.expiresAt },
+        app: at.length ? relayAppLink(out.code, at) : inviteAppLink(base, out.code), relay: at.length > 0, ...(lan && { lan: lanInviteLink(out.code, at) }), expiresAt: out.expiresAt },
       { 'Cache-Control': 'no-store' }), true
     }
     if (a === 'people') {
@@ -558,7 +560,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
     const h = pendingRequest(db, b2)
     if (!h) return json(req, res, 404, { error: 'not_found' }), true
     const r = engine.command({ id: randomUUID(), type: 'message.send', payload: { conversationId: h.conversationId, messageId: h.messageId,
-      text: guestMessageText(engine.state().settings.lang, h.personName, h.text, true) } },
+      text: guestMessageText(engine.state().settings.lang, h.personName, h.text, true), ...(h.mentions.length && { mentions: h.mentions }) } },
     h.deviceId ? { kind: 'cookie', role: 'member', deviceId: h.deviceId } : undefined)
     if ('error' in r) return json(req, res, 400, r), true
     if (r.receipt.status !== 'accepted') return json(req, res, 409, { error: r.receipt.error?.code ?? 'rejected' }), true

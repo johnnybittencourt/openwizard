@@ -1,4 +1,5 @@
 // Messages + turns + tools -> timeline rows. Pure: the UI renders these, tests check them.
+import { guestMessage } from '../guestMessage.js'
 import { format, type Key, type Lang, type Vars } from '../i18n/index.js'
 import { ptBR } from '../i18n/pt-BR.js'
 import type { pt } from '../i18n/e2/timeline.js'
@@ -280,7 +281,7 @@ export function rows<P extends { messageId: string; at: number }>(c: RowsIn<P>, 
     if (d !== day) out.push({ k: 'day', key: `d:${e.at}`, label: dayLabel(e.at, o.now, o.lang) }), (day = d), (prev = null)
     const turnAgent = e.turn ? (reply.get(e.turn)?.agentId ?? c.turns[e.turn]?.agentId ?? (c.turn?.id === e.turn ? c.turn.agentId : '') ?? '') : ''
     const turnProv = e.turn ? (c.turns[e.turn]?.provider ?? (c.turn?.id === e.turn ? c.turn.provider : '') ?? '') : ''
-    const who = e.turn ? `a:${turnAgent}:${turnProv}` : e.p ? 'person:' : e.m?.author === 'person' ? `person:${e.m.authorDevice?.id ?? ''}` : ''
+    const who = e.turn ? `a:${turnAgent}:${turnProv}` : e.p ? 'person:' : e.m?.author === 'person' ? `person:${guestMessage(e.m.text)?.name ?? ''}:${e.m.authorDevice?.id ?? ''}` : ''
     const cont = !!who && !!prev && prev.who === who && e.at - prev.at < BLOCK_MS
     prev = who ? { who, at: e.at } : null
     const um = e.turn ? reply.get(e.turn) : e.m

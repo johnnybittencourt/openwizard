@@ -282,8 +282,9 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
       tx(db, () => emit({ db, clock, now: clock.now() }, 'engine', 'share.changed', { shareId: '' }))
     } catch { /* a closing or crashed engine writes nothing */ }
   }
-  // Sharing over the internet: this host on the relay while it has live shares (once the API listens), tunnels to hosts joined.
-  const relay = createRelay({ db, clock, url: () => relayUrlOf(env, settings().prefs), target: () => self?.url ?? null, onChange: shareChanged })
+  // Sharing: this host on a relay (one's own on the internet, or this computer's on its network) while it has live shares (once the API listens), tunnels to hosts joined.
+  const relay = createRelay({ db, clock, url: () => relayUrlOf(env, settings().prefs), lan: () => pick(settings().prefs, 'shareLan') === true,
+    target: () => self?.url ?? null, onChange: shareChanged })
   // Sharing: guests' AIs run on their machines through the hub; this machine's AIs answer other people's shares through the client.
   const peers = {
     hub: createPeerHub({ db, clock, caps: (p) => adapters[p]?.caps }),
@@ -718,6 +719,7 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
       const movedId = upd?.type === 'agent.update' && upd.payload?.endpoint !== undefined ? String(upd.payload.agentId) : ''
       const oldSite = movedId && siteOf(getAgent(db, movedId)?.endpoint)
       const r = command(ctx, raw, auth)
+      if (!('error' in r) && r.receipt.type === 'settings.update') relay.host.sync() // people let in, or shut out, right away
       // An API connection pointed at another site: the key saved for the old one is not sent there.
       if (movedId && keys[movedId] && siteOf(getAgent(db, movedId)?.endpoint) !== oldSite) setKey(movedId, null)
       if ('receipt' in r && !r.replayed && r.receipt.status === 'accepted' && r.receipt.type === 'login.update') {

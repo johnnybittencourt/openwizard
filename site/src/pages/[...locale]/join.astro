@@ -1,0 +1,46 @@
+---
+import { messagesFor } from "../../i18n";
+import { localeStaticPaths, localizedHref } from "../../i18n/locales";
+import Layout from "../../layouts/Layout.astro";
+
+export const getStaticPaths = localeStaticPaths;
+
+const { locale } = Astro.props;
+const { join: t } = messagesFor(locale);
+---
+
+<Layout title={t.title} description={t.sub} locale={locale}>
+  <div class="wrap join">
+    <h1>{t.heading}</h1>
+    <div id="ok">
+      <p class="soft">{t.sub}</p>
+      <p><a class="btn" id="open" href={localizedHref(locale, "/download")}>{t.open}</a></p>
+      <p class="soft">{t.noApp} <a href={localizedHref(locale, "/download")}>{t.install}</a> {t.again}</p>
+    </div>
+    <p id="bad" hidden>{t.bad}</p>
+  </div>
+</Layout>
+
+<script>
+  // The invite is only in the part after the #, which the browser never sends: this page turns it into the app's link and opens
+  // it. Links are always /join, so a Portuguese reader moves to their page first.
+  if (location.pathname === "/join" && /^pt\b/i.test(navigator.language)) location.replace(`/pt-BR/join${location.hash}`);
+  else {
+    const m = /^#(OW(?:-[0-9A-Z]{4}){4})@((?:\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})(?:,\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}){0,5})$/.exec(location.hash);
+    // Home, office and VPN addresses only (isLanIp in shared/relay.ts): this page never points the app at the internet.
+    const LAN = /^(10|25|26|192\.168|169\.254|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./;
+    if (m && m[2].split(",").every((h) => LAN.test(h))) {
+      const link = `openwizard://join?code=${m[1]}${m[2].split(",").map((h) => `&relay=${encodeURIComponent(`ws://${h}`)}`).join("")}`;
+      document.querySelector<HTMLAnchorElement>("#open")!.href = link;
+      location.href = link;
+    } else {
+      document.querySelector<HTMLElement>("#ok")!.hidden = true;
+      document.querySelector<HTMLElement>("#bad")!.hidden = false;
+    }
+  }
+</script>
+
+<style>
+  .join { padding-block: 120px 40px; }
+  .join p { margin-top: 24px; max-width: 56ch; }
+</style>
