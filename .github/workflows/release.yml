@@ -50,7 +50,7 @@ jobs:
       - run: npm test
       - run: npm run build
       # identity '-' in shared/packaging.ts signs the Mac app ad hoc: no developer account, no keychain.
-      - run: npx --no electron-builder --config electron-builder.config.cjs ${{ matrix.args }} --publish never
+      - run: npx --no -- electron-builder --config electron-builder.config.cjs ${{ matrix.args }} --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 

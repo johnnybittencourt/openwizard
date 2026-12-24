@@ -40,12 +40,12 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test
-      - run: npx --no vite build
+      - run: npx --no -- vite build
       # UI tours on the systems the app ships for, on the dist/ built above. Install scripts were skipped, so fetch the Electron binary here.
       - if: matrix.node == 24 && runner.os != 'Linux'
         run: node node_modules/electron/install.js
       - if: matrix.node == 24 && runner.os != 'Linux'
-        run: npx --no electron tests/ui/look-redirect.cjs desktop/look.cjs
+        run: npx --no -- electron tests/ui/look-redirect.cjs desktop/look.cjs
       - if: matrix.node == 24 && runner.os != 'Linux'
         run: node tests/ui/smoke.cjs
       - if: matrix.node == 24 && runner.os != 'Linux'
