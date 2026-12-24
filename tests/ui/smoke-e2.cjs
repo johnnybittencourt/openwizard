@@ -11,6 +11,8 @@ const fs = require('node:fs')
 const os = require('node:os')
 const { spawn } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
+// Twelve hours from now: a routine these steps leave on must not start by itself in the middle of another one.
+const FAR_CRON = `30 ${(new Date().getHours() + 12) % 24} * * *`
 
 process.env.OW_ONLY_FAKE_CLIS = '1' // never run, install or sign in to a real AI on the machine that runs the tour
 const root = path.join(__dirname, '..', '..')
@@ -2373,7 +2375,7 @@ app.whenReady().then(async () => {
       await until(`!!${tid('routine-cron')}`, 'campo de cron')
       await js(`${tid('routine-cron')}.select()`), await wc.insertText('banana')
       await until(`${tid('routine-save')}.disabled && document.body.innerText.includes(${JSON.stringify(T('error.bad_schedule'))})`, 'cron inválido recusado na hora')
-      await js(`${tid('routine-cron')}.select()`), await wc.insertText('*/30 9-18 * * 1-5')
+      await js(`${tid('routine-cron')}.select()`), await wc.insertText(FAR_CRON)
       await until(`!${tid('routine-save')}.disabled`, 'cron válido')
       await shot('rotinas-form')
       await js(`${tid('routine-save')}.click(); ${tid('routine-save')}.click()`) // a double click makes one
@@ -3572,7 +3574,7 @@ app.whenReady().then(async () => {
         routineId: rtId,
         name: 'Rotina Multi-IA',
         agentId: 'claude',
-        schedule: '0 9 * * *',
+        schedule: FAR_CRON,
         steps: [
           { id: 's1', kind: 'agent', prompt: 'Passo 1 no Claude' },
           { id: 's2', kind: 'agent', prompt: 'Passo 2 no Codex', provider: 'codex' },
