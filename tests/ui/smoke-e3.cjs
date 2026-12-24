@@ -146,6 +146,9 @@ process.exit(0)
     fs.writeFileSync(path.join(BIN, `${name}.cmd`), `@"%~dp0\\${js}" %*\r\n`)
     fs.writeFileSync(path.join(BIN, name), `#!/bin/sh\nexec "${node}" "${path.join(BIN, js)}" "$@"\n`, { mode: 0o755 })
   }
+  // Project actions run the real npm. Only tools under the temp folder are found here, so it gets a door that never installs globally.
+  if (process.platform !== 'win32' && path.isAbsolute(node))
+    fs.writeFileSync(path.join(BIN, 'npm'), `#!/bin/sh\ncase " $* " in *" -g "*|*" --global "*) exit 1;; esac\nexec "${path.join(path.dirname(node), 'npm')}" "$@"\n`, { mode: 0o755 })
   scenario('claude-turn')
 }
 /** The recordings the next spawns replay, in order (the last one repeats). */
