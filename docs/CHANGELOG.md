@@ -13,6 +13,7 @@ Formato inspirado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)
 - Segurança: com o navegador desligado para as IAs, elas também não o abrem pelo painel. A pergunta de confiança da pasta mostra os comandos de `statusLine` e `fileSuggestion`.
 - Segurança: atrás de um proxy, o limite de tentativas conta o endereço que o proxy viu. A sala de compartilhamento pertence à primeira chave que a abriu.
 - O chat mantém a própria IA e o modelo ao reabrir o app, mesmo quando um bot respondeu primeiro.
+- Trocar a conta ou o modelo de uma conversa, ou o fim de um turno, aparece sempre na hora. Às vezes a tela continuava mostrando o estado anterior.
 - Permitir um site no navegador não trava mais o app.
 - Sair de uma rotina logo depois de editar não perde a última mudança, e Rodar agora usa sempre o que você acabou de escrever.
 - Rodar agora avisa quando a rotina ainda está ocupada, em vez de não fazer nada.

@@ -81,6 +81,8 @@ function withEntry(s: AppState, id: string, fn: (c: ConversationEntry) => Conver
   if (!s.state || next === c) return s
   return { ...s, state: { ...s.state, conversations: s.state.conversations.map((x) => (x === c ? next! : x)) } }
 }
+/** The list now holds this event: an /api/state read before it must not replace it (the store reads again). */
+const upTo = (s: AppState, seq: number): AppState => (s.state ? { ...s, state: { ...s.state, seq } } : s)
 const unreadOf = (c: Conv, readN: number) => c.messages.filter((m) => countsAsUnread(m) && m.n > readN).length
 /** The loaded page reaches back to everything unread; past it, only the engine's count (plus what arrived since) is right. */
 const countable = (c: Conv | undefined, readN: number): c is Conv => !!c?.loaded && (!c.hasMore || (c.messages[0]?.n ?? Infinity) <= readN + 1)
@@ -290,7 +292,7 @@ function event(s0: AppState, e: AnyEvent): AppState {
       const next = [...(c.prior ?? []).filter((x) => x !== left && x !== now), ...(left && left !== now ? [left] : [])]
       return next.length ? next : undefined
     }
-    return withEntry(s, v.id, (c) => ({ ...c, ...v, prior: prior(c), unread: countable(loaded, v.readN) ? unreadOf(loaded, v.readN) : v.readN > c.readN ? 0 : v.readN < c.readN ? Math.max(1, c.unread) : c.unread }))
+    return upTo(withEntry(s, v.id, (c) => ({ ...c, ...v, prior: prior(c), unread: countable(loaded, v.readN) ? unreadOf(loaded, v.readN) : v.readN > c.readN ? 0 : v.readN < c.readN ? Math.max(1, c.unread) : c.unread })), e.seq)
   }
   if (!convId) return s // engine-level events: the store refetches /api/state
   if (e.type === 'action.changed') { // kept loaded or not: the Terminal tab shows once an action ran this session
@@ -298,6 +300,8 @@ function event(s0: AppState, e: AnyEvent): AppState {
     return { ...s, convs: { ...s.convs, [convId]: { ...c, actions: { ...c.actions, [e.data.action.name]: e.data.action } } } }
   }
   let out = fresh ? sidebar(s, convId, e) : s
+  // Not for text chunks and tool steps: they come so often that a list read during a turn would never be recent enough.
+  if (out.state !== s.state && e.type !== 'message.delta' && e.type !== 'tool.changed') out = upTo(out, e.seq)
   // Keep lightweight live turn/tool hints updated for unloaded conversations too (used by channel activity lanes and execution tree).
   if (fresh && (e.type === 'turn.changed' || e.type === 'tool.changed')) {
     const base = out.convs[convId] ?? emptyConv(convId)
