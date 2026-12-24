@@ -34,7 +34,7 @@ import { covered, grantFor } from '../shared/chat/grants.js'
 import { isLogEntryTool } from '../shared/chat/logNudge.js'
 import { handoffMentions, openingCalls } from '../shared/chat/mentions.js'
 import { onlyReads } from '../shared/chat/risky.js'
-import { editStats, isNeutralTool, stepLabel, toolInput, toolTarget, toolVerb } from '../shared/chat/tools.js'
+import { editStats, isNeutralTool, relative, stepLabel, toolInput, toolTarget, toolVerb } from '../shared/chat/tools.js'
 import { isSet, parseModelSelection, validEnvPrefs } from '../shared/settings.js'
 import { channelNode, channelPeerNodeId, childrenOf, getTeamLeaderMember, hasDelegates, isTeamLeader, memberId, migrateTeam, normalizeTeam, parseTeam, resolveAgentInTeam, resolveTeam } from '../shared/team.js'
 import { ANSWER_MAX_CHARS, appendNotesText, DELEGATE_WAIT_MS } from '../shared/agentTools.js'
@@ -1920,7 +1920,8 @@ export function advanceRuns(ctx: StoreCtx): void {
 /** One command = one BEGIN IMMEDIATE transaction. The same id returns the same receipt; refusals are receipts too. */
 export function command(ctx: StoreCtx, raw: unknown, auth?: AuthContext): CommandResult {
   const cmd = parseCommand(raw)
-  if (!cmd) return { error: 'bad_command' }
+  // worker:<turn> is the app's own message, a task's result: no one outside may write one, or take its place.
+  if (!cmd || ('messageId' in cmd.payload && (cmd.type === 'message.send' || cmd.type === 'delivery.resend') && cmd.payload.messageId.startsWith('worker:'))) return { error: 'bad_command' }
   const hash = createHash('sha256').update(cmd.type + canon(cmd.payload)).digest('hex')
   const prior = one<{ payload_hash: string; receipt: string }>(ctx.db, 'SELECT payload_hash, receipt FROM receipts WHERE command_id = ?', cmd.id)
   if (prior) return prior.payload_hash === hash ? { receipt: JSON.parse(prior.receipt), replayed: true } : { error: 'command_id_reused' }
@@ -2171,7 +2172,7 @@ function finishTurn(w: W, t: Turn): void {
 }
 
 /** A worker sub-chat's parent reference from conversations.channel, or null for regular/channel chats. */
-function workerOf(channel: string | null): { worker_of: string; task: string; waited?: string; asked?: string } | null {
+function workerOf(channel: string | null): { worker_of: string; task: string; waited?: string; asked?: string; copy?: { sub?: string; deps?: boolean } } | null {
   if (!channel) return null
   let raw: unknown
   try {
@@ -2181,11 +2182,12 @@ function workerOf(channel: string | null): { worker_of: string; task: string; wa
   }
   if (!isObj(raw) || typeof raw.worker_of !== 'string' || !raw.worker_of) return null
   return { worker_of: raw.worker_of, task: typeof raw.task === 'string' ? raw.task : '',
-    ...(typeof raw.waited === 'string' && { waited: raw.waited }), ...(typeof raw.asked === 'string' && { asked: raw.asked }) }
+    ...(typeof raw.waited === 'string' && { waited: raw.waited }), ...(typeof raw.asked === 'string' && { asked: raw.asked }),
+    ...(isObj(raw.copy) && { copy: raw.copy as { sub?: string; deps?: boolean } }) }
 }
 /** delegate_task is still waiting, in the turn that called it, for how this very turn of the sub-chat ends: it hands that over
  *  itself (it polls, so the last seconds are not trusted). Every other turn of the sub-chat is delivered. */
-function handedOver(w: W, t: Turn, child: Conversation, meta: { waited?: string; asked?: string }): boolean {
+function handedOver(w: { db: Db; now: number }, t: Pick<Turn, 'id'>, child: Conversation, meta: { waited?: string; asked?: string }): boolean {
   return !!meta.waited && !!meta.asked && ACTIVE_TURN.has(getTurn(w.db, meta.waited)?.state ?? 'completed') && w.now - child.created_at < DELEGATE_WAIT_MS - 10_000
     && !!one(w.db, `SELECT 1 FROM deliveries d WHERE d.turn_id = ? AND (d.message_id = ?
       OR d.kind = 'continue' AND d.parent_id IN (SELECT id FROM deliveries WHERE message_id = ?))`, t.id, meta.asked, meta.asked)
@@ -2289,6 +2291,84 @@ function shrunkNote(w: W, ln: string, c: Conversation): { text: string; skip: Se
 }
 
 /** When a worker sub-chat's turn settles, delivers its final result back to the parent conversation once per turn. */
+type Neighbour = { id: string; conversation_id: string; title: string; name: string; cwd: string; created_at: number; ended_at: number | null }
+const editedBy = (db: Db, turnId: string, cwd: string): Map<string, string> => new Map(many<{ target: string }>(db, `SELECT DISTINCT target FROM tool_calls
+  WHERE turn_id = ? AND target IS NOT NULL AND verb IN ('edit','create') AND state = 'ok'`, turnId)
+  .flatMap((r) => r.target.split(', ')).map((f) => [folderKey(path.resolve(cwd, f)), path.resolve(cwd, f)]))
+/** The turns stopped inside delegate_task until this one answers (or answered, by `now`), all the way up. */
+function waitingFor(db: Db, turn: { id: string; conversation_id: string }, now: number): Set<string> {
+  const ids = new Set<string>()
+  for (let t: typeof turn | undefined = turn; t;) {
+    const child = getConv(db, t.conversation_id), m = workerOf(child?.channel ?? null)
+    if (!child || !m?.waited || ids.has(m.waited) || !handedOver({ db, now }, t, child, m)) break
+    ids.add(m.waited)
+    t = getTurn(db, m.waited)
+  }
+  return ids
+}
+/** Other turns at work in t's folder (or one around it) since it began; another copy of the project is another folder.
+ *  One that waits for the other's answer is not at the same time. */
+function neighbours({ db, now }: W, t: Turn, c: Conversation): Neighbour[] {
+  const from = `SELECT t.id, t.conversation_id, c.title, a.name, c.cwd, t.created_at, t.ended_at
+    FROM turns t JOIN conversations c ON c.id = t.conversation_id JOIN agents a ON a.id = t.agent_id
+    WHERE t.id <> ? AND c.project_id IS ? AND a.peer_person_id IS NULL AND t.kind <> 'compact' AND`
+  const found = many<Neighbour>(db, `${from} t.state IN ${ACTIVE} UNION ALL ${from} t.ended_at > ?`, t.id, c.project_id, t.id, c.project_id, t.created_at)
+  const above = waitingFor(db, t, now)
+  return found.filter((n) => overlaps(n.cwd, c.cwd) && !above.has(n.id) && !waitingFor(db, n, n.ended_at ?? now).has(t.id)).sort((x, y) => x.created_at - y.created_at)
+}
+/** Quoted: a file's name is data in a note the AI reads as the app's own words. */
+const fileList = (cwd: string, files: Iterable<string>): string => {
+  const all = [...files].map((f) => JSON.stringify(relative(f, cwd).slice(0, 160)))
+  return all.slice(0, 8).join(', ') + (all.length > 8 ? ` +${all.length - 8}` : '')
+}
+/** Who else is at work in this folder and what they changed so far, for the AI that starts now; '' when it is alone.
+ *  Never the other chat's title: a guest may have written it. */
+function alongside(w: W, t: Turn, c: Conversation): string {
+  const lang = w.ctx.settings().lang
+  const boss = workerOf(c.channel)?.worker_of
+  const list = neighbours(w, t, c).filter((n) => n.ended_at === null).flatMap((n) => {
+    const files = editedBy(w.db, n.id, n.cwd)
+    if (!files.size && n.conversation_id === boss) return [] // the chat that asked, waiting for this one
+    return [`${n.name}${files.size ? `, ${format(lang, 'worker.changed', { files: fileList(c.cwd, files.values()) })}` : ''}`]
+  })
+  return list.length ? format(lang, 'worker.alongside', { list: list.slice(0, 6).join('; ') }) : ''
+}
+/** The file this step just changed was changed by another AI meanwhile: said once per file, in the chat of whoever came second. */
+function sameFile(w: W, t: Turn, toolId: string): void {
+  const call = one<ToolCall>(w.db, `SELECT * FROM tool_calls WHERE turn_id = ? AND id = ? AND state = 'ok' AND verb IN ('edit','create') AND target IS NOT NULL`, t.id, toolId)
+  if (!call) return
+  const c = getConv(w.db, t.conversation_id)!
+  const before = new Set(many<{ target: string }>(w.db, `SELECT target FROM tool_calls WHERE turn_id = ? AND id <> ? AND state = 'ok' AND verb IN ('edit','create') AND target IS NOT NULL`,
+    t.id, toolId).flatMap((r) => r.target.split(', ')))
+  const files = call.target!.split(', ').filter((f) => !before.has(f))
+  if (!files.length) return
+  const others = neighbours(w, t, c).map((n) => ({ ...n, files: editedBy(w.db, n.id, n.cwd) }))
+  for (const file of files) {
+    const n = others.find((x) => x.files.has(folderKey(path.resolve(c.cwd, file))))
+    if (n) notice(w, c.id, { code: 'same_file', params: { file, name: n.name, chat: n.title || '…' } })
+  }
+}
+
+const branchOf = (c: Conversation): string => (c.worktree ? (JSON.parse(c.worktree) as { branch: string }).branch : '')
+/** The branch with the work behind a task's result (worker:<turn>) that came back to this chat; null when it has none or changed nothing. */
+function taskBranch(db: Db, messageId: string, chat: string): string | null {
+  const t = messageId.startsWith('worker:') && getTurn(db, messageId.slice(7)), child = t && getConv(db, t.conversation_id)
+  return child && child.worktree && workerOf(child.channel)?.worker_of === chat && one(db, `SELECT 1 FROM tool_calls x JOIN turns t ON t.id = x.turn_id
+    WHERE t.conversation_id = ? AND x.state = 'ok' AND x.verb NOT IN ('read','search') LIMIT 1`, child.id) ? branchOf(child) : null
+}
+/** What an AI needs to know about a task's own copy, never shown in the chat: where it works (the task's first turn), and
+ *  which branch to bring over (whoever gets the result; nothing when the task changed nothing). */
+function copyNotes(w: W, c: Conversation, first: boolean, messageIds: string[]): string {
+  const lang = w.ctx.settings().lang
+  const mine = first && c.worktree ? workerOf(c.channel)?.copy : undefined
+  const back = messageIds.flatMap((id) => taskBranch(w.db, id, c.id) ?? [])
+  return [mine && format(lang, 'worker.copyTask', { branch: branchOf(c) }), mine?.sub && format(lang, 'worker.copySub', { folder: mine.sub }), mine?.deps && format(lang, 'worker.copyDeps'),
+    ...[...new Set(back)].map((b) => format(lang, 'worker.copyDone', { branch: b }))].filter(Boolean).join('\n')
+}
+
+const clashes = (db: Db, t: Turn): string[] => many<{ file: string }>(db, `SELECT DISTINCT json_extract(meta, '$.params.file') file FROM messages
+  WHERE conversation_id = ? AND kind = 'notice' AND created_at >= ? AND json_extract(meta, '$.code') = 'same_file'`, t.conversation_id, t.created_at).map((r) => r.file)
+
 function deliverWorkerResult(w: W, t: Turn, outcome: 'completed' | 'failed' | 'stopped', reason?: string): void {
   if (t.kind === 'compact' || memoSession(w.db, t)) return
   const child = getConv(w.db, t.conversation_id)
@@ -2306,18 +2386,21 @@ function deliverWorkerResult(w: W, t: Turn, outcome: 'completed' | 'failed' | 's
   const lang = w.ctx.settings().lang
   const handed = handedOver(w, t, child, meta)
   if (handed && outcome !== 'completed') return
+  const clash = clashes(w.db, t)
   let body: string
   if (outcome === 'completed') {
     const reply = one<{ text: string }>(w.db, `SELECT text FROM messages WHERE turn_id = ? AND author = 'agent' AND deleted_batch IS NULL
       ORDER BY n DESC LIMIT 1`, t.id)
     const answer = reply?.text.trim() ?? ''
-    if (handed && answer && answer.length <= ANSWER_MAX_CHARS) return
-    body = answer ? `${format(lang, 'worker.done', { title })}:\n\n${answer}` : `${format(lang, 'worker.done', { title })}.`
+    const given = handed && !!answer && answer.length <= ANSWER_MAX_CHARS // the tool call already brought it back
+    if (given && !clash.length) return
+    body = answer && !given ? `${format(lang, 'worker.done', { title })}:\n\n${answer}` : `${format(lang, 'worker.done', { title })}.`
   } else if (outcome === 'failed') {
     body = `${format(lang, 'worker.failed', { title })}: ${reason || format(lang, 'worker.error')}`
   } else {
     body = `${format(lang, 'worker.stopped', { title })}.`
   }
+  if (clash.length) body += `\n\n${format(lang, 'worker.sameFile', { files: fileList(child.cwd, clash) })}`
   let text = `[Do chat "${title}"]\n${body}`
   if (Buffer.byteLength(text) > MAX.textBytes) {
     let cut = text.slice(0, MAX.textBytes)
@@ -2636,7 +2719,10 @@ export function facts(ctx: StoreCtx): Facts {
       for (const a of many<Attachment>(db, 'SELECT * FROM attachments WHERE conversation_id = ? AND message_id IS NOT NULL ORDER BY rowid', c.id))
         files.set(a.message_id!, [...(files.get(a.message_id!) ?? []), a])
       // The stored header of work from another chat is Portuguese (an index and the UI read it): "[Do chat" is an order in English.
-      const msg = (m: MsgRow): Msg => ({ ...toMsg(m), ...(lang === 'en' && { text: m.text.replace(/^\[Do chat "/, '[From chat "') }), ...(files.has(m.id) && { files: files.get(m.id)! }) })
+      const msg = (m: MsgRow): Msg => {
+        const branch = taskBranch(db, m.id, c.id) // said with the result itself: another AI may be the one that reads it later
+        return { ...toMsg(m), text: `${lang === 'en' ? m.text.replace(/^\[Do chat "/, '[From chat "') : m.text}${branch ? `\n${format(lang, 'worker.copyBranch', { branch })}` : ''}`, ...(files.has(m.id) && { files: files.get(m.id)! }) }
+      }
       const fromBot = new Map(ds.filter((d) => d.sender_kind === 'agent').map((d) => [d.message_id, isAnswer(db, d) ? 'bot.answered' : 'bot.fromBot'] as const))
       const request = ids.length ? many<MsgRow>(db, `${MSG_SQL} WHERE m.id IN (${ids.map(() => '?').join(',')})`, ...ids)
         .sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id)).map((m) => {
@@ -2668,7 +2754,8 @@ export function facts(ctx: StoreCtx): Facts {
         FROM conversations c JOIN agents a ON a.id = c.agent_id WHERE c.project_id = ? AND c.id <> ? AND c.archived_at IS NULL
         ORDER BY at DESC LIMIT 20`, c.project_id, c.id), lang, { id: c.id, title: c.title }) : ''
       const note = [rulesUpdate || (!bot && agent.instructions !== s.instructions_seen ? format(lang, 'handoff.instructions', { text: agent.instructions }) : ''),
-        memo, shrunk?.text ?? '', others.length ? format(lang, 'bot.othersAsked', { names: others.join(', ') }) : '', index, ...ds.map((d) => d.note ?? '')]
+        memo, shrunk?.text ?? '', others.length ? format(lang, 'bot.othersAsked', { names: others.join(', ') }) : '', index,
+        agent.peer_person_id || request.some((m) => m.text.trimStart().startsWith('/')) ? '' : alongside(w, getTurn(db, turnId)!, c), copyNotes(w, c, firstTurn, ids), ...ds.map((d) => d.note ?? '')]
         .filter(Boolean).join('\n')
       const untrustedDir = pay.provider === 'claude' && !agent.peer_person_id && untrusted(db, { projectId: c.project_id, cwd: c.cwd }) && { untrusted: true as const }
       const stateless = caps?.process === 'none' && !caps?.resume
@@ -2859,6 +2946,7 @@ export function facts(ctx: StoreCtx): Facts {
       patch(db, 'turns', t.id, { open_tools: JSON.stringify(open), ...(e.phase === 'start' && { acted: 1,
         acted_outward: t.acted_outward || OUTWARD.has(e.kind), first_output_at: t.first_output_at ?? w.now }), ...(e.undoOutward && { acted_outward: 0 }) })
       const view = toolFact(w, t, e)
+      if (e.phase === 'end') sameFile(w, t, e.id)
       // Built field by field: the event never carries the tool's input or output (ADR-042).
       emit(w, conv(t.conversation_id), 'tool.changed', { turnId: t.id, tool: { phase: e.phase, id: e.id, name: e.name, kind: e.kind,
         ...(e.summary && { summary: redact(e.summary) }), ...(e.ok !== undefined && { ok: e.ok }),

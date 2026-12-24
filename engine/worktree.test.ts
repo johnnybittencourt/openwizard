@@ -51,7 +51,7 @@ test('a worktree: folder computed by the engine, new branch from HEAD, project u
     const r = await k.post({ projectId: p.id, conversationId: 'conv-abcdef99', text: 'Corrige o login: ação já!' })
     assert.equal(r.status, 200, JSON.stringify(r.body))
     const dir = worktreeDir(k.h.dirs.worktrees, p, 'conv-abcdef99')
-    assert.deepEqual(r.body, { cwd: dir, branch: 'openwizard/corrige-o-login-acao-ja', base: `main@${head.slice(0, 7)}`, deps: true })
+    assert.deepEqual(r.body, { cwd: dir, branch: 'openwizard/corrige-o-login-acao-ja', made: head, base: `main@${head.slice(0, 7)}`, deps: true })
     assert.equal(path.basename(dir), 'conv-abcdef99', 'the whole conversation id')
     assert.equal(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8').replace(/\r\n/g, '\n'), 'a\n', 'from HEAD, not the dirty file')
     assert.equal(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'openwizard/corrige-o-login-acao-ja')
@@ -60,7 +60,7 @@ test('a worktree: folder computed by the engine, new branch from HEAD, project u
     assert.equal(git(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
 
     const again = await k.post({ projectId: p.id, conversationId: 'conv-abcdef99', text: 'outro texto' })
-    assert.deepEqual(again.body, r.body, 'idempotent by folder ("Tentar de novo")')
+    assert.deepEqual({ ...(again.body as object), made: head }, r.body, 'idempotent by folder ("Tentar de novo")')
     assert.equal(git(repo, 'for-each-ref', '--format=%(refname)', 'refs/heads/openwizard/').split('\n').length, 1)
 
     const second = await k.post({ projectId: p.id, conversationId: 'conv-22222222', text: 'Corrige o login: ação já!' })

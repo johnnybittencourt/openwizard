@@ -185,7 +185,7 @@ export function checkGuestCommand(db: Db, g: Guest, raw: unknown, lang: string):
   const runs = guestRunsNow(g.scopes, agentPeer(db, conversationId), g.personId)
   if (!g.scopes.includes('chat')) return deny('guest_forbidden')
   if (Array.isArray(p.attachments) && p.attachments.length) return deny('guest_no_files')
-  if (typeof p.messageId !== 'string' || typeof p.text !== 'string') return deny('bad_command', 400)
+  if (typeof p.messageId !== 'string' || typeof p.text !== 'string' || p.messageId.startsWith('worker:')) return deny('bad_command', 400)
   // A bot called with @ is judged like the chat's own AI: calling one of the owner's from a chat of theirs is no way around 'run'.
   const conv = getConv(db, conversationId)
   const bots = conv ? projectBots(db, conv, conv.agent_id) : []

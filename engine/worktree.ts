@@ -28,7 +28,7 @@ export function listWorktrees(text: string): Map<string, Listed> {
   return out
 }
 
-async function create(c: RouteCtx, body: unknown): Promise<RouteOut> {
+export async function create(c: RouteCtx, body: unknown): Promise<RouteOut> {
   const b = body as { projectId?: unknown; conversationId?: unknown; text?: unknown; base?: unknown; fromOrigin?: unknown } | null
   if (typeof b?.projectId !== 'string' || typeof b.conversationId !== 'string' || !ID.test(b.conversationId) || typeof b.text !== 'string')
     return say(400, { error: 'bad_request' })
@@ -80,8 +80,8 @@ async function create(c: RouteCtx, body: unknown): Promise<RouteOut> {
     const tips = new Map((await gitOut(c, root, ['for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/'])).out.split(/\r?\n/)
       .filter(Boolean).map((l) => [l.slice(11, l.lastIndexOf(' ')), l.slice(l.lastIndexOf(' ') + 1)] as const))
     const out = new Set([...listed.values()].map((w) => w.branch))
-    // A branch at HEAD that no worktree has checked out holds nothing to lose (a cut-off add's): it is taken again.
-    const free = (b: string) => !tips.has(b) || (tips.get(b) === head.out.trim() && !out.has(b))
+    // A branch at the starting commit that no worktree has checked out holds nothing to lose (a cut-off add's): it is taken again.
+    const free = (b: string) => !tips.has(b) || (tips.get(b) === start.out.trim() && !out.has(b))
     const prefix = kvGet<Partial<Settings>>(c.db, KV.settings)?.worktreePrefix ?? DEFAULT_SETTINGS.worktreePrefix
     const prefs = kvGet<Partial<Settings>>(c.db, KV.settings)?.prefs
     const mode = String(pick(prefs, 'branchNamingMode'))
@@ -97,7 +97,17 @@ async function create(c: RouteCtx, body: unknown): Promise<RouteOut> {
     const r = await gitOut(c, root, ['worktree', 'add', ...(tips.has(branch) ? [dir, branch] : ['-b', branch, dir, origin?.sha ?? start.out.trim()])], { timeoutMs: 120_000 })
     if (r.code !== 0) return say(409, { error: 'other', text: tail(r.err) })
     await submodules(c, dir, String(pick(prefs, 'worktreeSubmodules')))
-    return say(200, { cwd: dir, branch, base: `${origin?.ref ?? baseName}@${(tips.get(branch) ?? origin?.sha ?? start.out.trim()).slice(0, 7)}`, deps: deps() })
+    return say(200, { cwd: dir, branch, ...(!tips.has(branch) && { made: origin?.sha ?? start.out.trim() }), base: `${origin?.ref ?? baseName}@${(tips.get(branch) ?? origin?.sha ?? start.out.trim()).slice(0, 7)}`, deps: deps() })
+  })
+}
+
+/** Takes back a copy made a moment ago that no chat came to use. Its branch goes only if it was made with it (`made`: at which
+ *  commit) and is still there: one that already existed is the person's. */
+export async function discard(c: RouteCtx, folder: string, dir: string, branch: string, made?: string): Promise<void> {
+  const repo = await repoAt(c, folder)
+  if (repo && !repo.shadow) await c.git.locked(rootKey(repo.root), async () => {
+    await gitOut(c, repo.root, ['worktree', 'remove', '--force', dir])
+    if (made) await gitOut(c, repo.root, ['update-ref', '-d', `refs/heads/${branch}`, made])
   })
 }
 

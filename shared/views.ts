@@ -40,6 +40,7 @@ export type Failure = { class: FailureClass; message: string /* redacted, <= MAX
 export type NoticeCode = 'fallback' | 'back' | 'rest' | 'exhausted' | 'uncertain' | 'cut_attention'
   | 'cut_off' | 'continue_limit' | 'acted' | 'retry_spent' | 'limit' | 'max_tokens' | 'version_untested' | 'recovered'
   | 'rewound' /* {files 0|1, batchId} */ | 'forked' /* {from, title, n} */ | 'worktree' /* {branch, base, path, deps 0|1} */
+  | 'same_file' /* {file, name, chat}: another AI changed the same file while this one worked */
   | 'botAdded' | 'botRemoved' /* {agentId, name} */
   | 'background' /* {what?}: work left running ended, the agent went on by itself */ | 'backgroundFailed' /* {what} */ | 'backgroundCut' /* the agent got less access */
   | 'compacted' /* {turn, before?, after?, note? + scope? | private? | unsaved?, memo?} */ | 'compact_failed' /* {note?} */ | 'compact_unsaved'

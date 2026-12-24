@@ -173,12 +173,14 @@ export const catalog = (m365: readonly string[]): readonly McpToolSpec[] => [
       message: { type: 'string', description: 'First message to send' },
       title: { type: 'string', description: 'Optional chat title' } } } },
   { name: 'delegate_task', category: 'workers', keywords: ['delegate', 'team', 'member', 'bot', 'task'],
-    description: 'Delegate a task to a team member or bot; it runs its own turn and returns its result. Leaders may only delegate along "Delega para" edges.',
+    description: 'Delegate a task to a team member or bot; it runs its own turn and returns its result. Leaders may only delegate along "Delega para" edges. '
+      + 'For tasks that change code at the same time: give each its own files, or own_copy: true when they would touch the same ones.',
     inputSchema: { type: 'object', required: ['agent', 'task'], properties: {
       agent: { type: 'string', description: 'Team member or bot id or exact name' },
       task: { type: 'string', description: 'Task instructions' },
       title: { type: 'string', description: 'Optional short title for the delegated chat' },
-      wait: { type: 'boolean', description: 'Wait for the answer (default true); false returns taskId immediately' } } } },
+      wait: { type: 'boolean', description: 'Wait for the answer (default true); false returns taskId immediately' },
+      own_copy: { type: 'boolean', description: 'true: work in a separate copy of the project (git worktree, its own branch), to merge afterwards. Default false: this same folder' } } } },
   { name: 'task_status', category: 'workers', keywords: ['delegate', 'status', 'task', 'result'],
     description: 'Check state and latest answer of a delegated task (or list all delegated tasks of this chat).',
     inputSchema: { type: 'object', properties: {
@@ -189,10 +191,12 @@ export const catalog = (m365: readonly string[]): readonly McpToolSpec[] => [
       taskId: { type: 'string', description: 'Delegated task id from delegate_task' } } } },
   { name: 'start_worker', category: 'workers', keywords: ['delegate', 'subagent', 'parallel', 'background'],
     description: 'Start a background worker sub-chat on one task; its final answer is delivered back to this chat automatically when it finishes. '
-      + 'Use it to split independent work (a repro test, a fix, research) that can run in parallel; keep the parent chat for coordinating.',
+      + 'Use it to split independent work (a repro test, a fix, research) that can run in parallel; keep the parent chat for coordinating. '
+      + 'Workers that change code at the same time: give each its own files, or own_copy: true when they would touch the same ones.',
     inputSchema: { type: 'object', required: ['title', 'task'], properties: {
       title: { type: 'string', description: 'Short title for the worker sub-chat' },
-      task: { type: 'string', description: 'Task instructions for the worker' } } } },
+      task: { type: 'string', description: 'Task instructions for the worker' },
+      own_copy: { type: 'boolean', description: 'true: work in a separate copy of the project (git worktree, its own branch), to merge afterwards. Default false: this same folder' } } } },
   { name: 'list_workers', category: 'workers', keywords: ['delegate', 'subagent', 'status'],
     description: 'List this chat\'s worker sub-chats with title, state (working / done / failed) and last message preview.',
     inputSchema: { type: 'object', properties: {} } },
@@ -553,9 +557,9 @@ export function openTools(o: ToolSession): ToolServer {
     }
     if (name === 'delegate_task') {
       if (!CONVERSATION) throw new Error('this chat is gone')
-      const payload: Record<string, unknown> = { agent: String(a.agent ?? ''), task: String(a.task ?? ''), wait: a.wait !== false, ...(AGENT && { callerAgent: AGENT }) }
+      const payload: Record<string, unknown> = { agent: String(a.agent ?? ''), task: String(a.task ?? ''), wait: a.wait !== false, ...(a.own_copy === true && { ownCopy: true }), ...(AGENT && { callerAgent: AGENT }) }
       if (typeof a.title === 'string' && a.title.trim()) payload.title = a.title.trim()
-      const r = await api<{ ok?: boolean; taskId?: string; messageId?: string; title?: string; agentName?: string; error?: string; message?: string }>(
+      const r = await api<{ ok?: boolean; taskId?: string; messageId?: string; title?: string; agentName?: string; branch?: string; note?: string; error?: string; message?: string }>(
         `/api/conversations/${encodeURIComponent(CONVERSATION)}/agent/delegate`,
         payload,
       )
@@ -563,10 +567,10 @@ export function openTools(o: ToolSession): ToolServer {
         throw new Error(r.message || r.error || 'failed')
       }
       if (a.wait === false) {
-        return JSON.stringify({ taskId: r.taskId, title: r.title, agentName: r.agentName, state: 'working' })
+        return JSON.stringify({ taskId: r.taskId, title: r.title, agentName: r.agentName, state: 'working', ...(r.branch && { branch: r.branch, note: r.note }) })
       }
       const text = await answer({ id: r.taskId, title: r.title || r.agentName || r.taskId } as ConversationEntry, r.messageId, ctx.signal)
-      return `[taskId ${r.taskId}]\n${text}`
+      return `[taskId ${r.taskId}]\n${text}${r.note ? `\n\n${r.note}` : ''}`
     }
     if (name === 'task_status') {
       if (!CONVERSATION) throw new Error('this chat is gone')
@@ -700,6 +704,12 @@ export function openTools(o: ToolSession): ToolServer {
       const task = String(a.task ?? '')
       if (!title) throw new Error('title required')
       if (!task.trim()) throw new Error('empty task')
+      if (a.own_copy === true) {
+        const r = await api<{ branch?: string; note?: string; error?: string; message?: string }>(`/api/conversations/${encodeURIComponent(me.id)}/agent/delegate`,
+          { self: true, title, task, wait: false, ownCopy: true, ...(AGENT && { callerAgent: AGENT }) })
+        if (r.error || !r.branch) throw new Error(r.message || r.error || 'failed')
+        return `Started "${title}". Its result will come back to this chat when it finishes. ${r.note ?? ''}`.trim()
+      }
       const conversationId = randomUUID()
       await command('conversation.create', {
         conversationId,

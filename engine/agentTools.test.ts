@@ -718,3 +718,88 @@ test('delegate_task to members that share the leader\'s agent: each runs as its 
   assert.deepEqual([none.status, none.error], [409, 'member_no_ai'])
   assert.match(none.message!, /Malu/)
 })
+
+test('delegate_task in its own copy: a branch of the coordinator\'s own, told to both, and a clear no where there is no repository', async (t) => {
+  const s = await setup(t)
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c-full' }, 'o1')
+  type Out = { status: number; taskId: string; branch?: string; note?: string; error?: string; message?: string }
+  const ask = async (conv: string, body: Record<string, unknown>): Promise<Out> => {
+    const r = await s.req('POST', `/api/conversations/${conv}/agent/delegate`, { task: 'Change the footer', wait: false, ...body })
+    return { status: r.status, ...JSON.parse(r.body) as Omit<Out, 'status'> }
+  }
+  const conv = (id: string) => s.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) as { cwd: string; worktree: string | null; agent_id: string; channel: string }
+  const first = (id: string) => (s.db.prepare('SELECT text FROM messages WHERE conversation_id = ? AND author = ?').get(id, 'person') as { text: string }).text
+
+  const plain = await ask('c-full', { agent: 'Ana' })
+  assert.deepEqual([conv(plain.taskId).cwd, conv(plain.taskId).worktree, plain.branch], [s.repoDir, null, undefined], 'the same folder unless asked')
+
+  const [one, two] = await Promise.all([ask('c-full', { agent: 'Ana', title: 'Footer', ownCopy: true }), ask('c-full', { agent: 'Ana', title: 'Footer', ownCopy: true })])
+  assert.deepEqual([one.status, two.status], [200, 200], JSON.stringify([one, two]))
+  assert.notEqual(one.branch, two.branch)
+  assert.notEqual(conv(one.taskId).cwd, conv(two.taskId).cwd)
+  for (const x of [one, two]) {
+    const dir = conv(x.taskId).cwd
+    assert.equal(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), x.branch)
+    assert.ok(!first(x.taskId).includes(x.branch!) && JSON.parse(conv(x.taskId).channel).copy, 'how the bot works is for the bot, not in the chat')
+    assert.ok(x.note!.includes(x.branch!) && !x.note!.includes(dir), 'the coordinator knows what to merge, without a folder of this computer')
+  }
+  assert.equal(git(s.repoDir, 'status', '--porcelain'), '', 'the project\'s own folder is untouched')
+
+  // From a chat that already works in a copy: its branch is the base. What is not committed is said, never lost in silence.
+  const dir = conv(one.taskId).cwd
+  write(dir, 'src/footer.ts', 'export {}\n')
+  commit(dir, 'footer')
+  write(dir, 'src/late.ts', 'export {}\n')
+  const inner = await ask(one.taskId, { self: true, title: 'Inner', ownCopy: true })
+  assert.equal(inner.status, 200, JSON.stringify(inner))
+  assert.equal(git(conv(inner.taskId).cwd, 'rev-parse', 'HEAD'), git(dir, 'rev-parse', 'HEAD'))
+  assert.equal(conv(inner.taskId).agent_id, conv(one.taskId).agent_id)
+  assert.match(inner.note!, /salv|commit/i)
+  assert.ok(inner.note!.length > one.note!.length, 'one more line: there was work not committed')
+
+  // The branch the folder is on now, not the one its chat was made with; a leftover branch elsewhere is never taken for it.
+  git(dir, 'checkout', '-q', '-b', 'moved')
+  write(dir, 'src/moved.ts', 'export {}\n')
+  commit(dir, 'moved')
+  git(s.repoDir, 'branch', `${one.branch!.split('/')[0]}/again`)
+  const again = await ask(one.taskId, { self: true, title: 'Again', ownCopy: true })
+  assert.equal(git(conv(again.taskId).cwd, 'rev-parse', 'HEAD'), git(dir, 'rev-parse', 'HEAD'))
+  // A project in a folder of its repository: the bot is told where.
+  s.ok('conversation.create', { conversationId: 'c-sub', agentId: 'a-full', title: 'Sub', cwd: path.join(s.repoDir, 'src') }, 'o4')
+  s.ok('project.create', { projectId: 'p3', name: 'Sub', conversationId: 'c-sub' }, 'o5')
+  assert.equal(JSON.parse(conv((await ask('c-sub', { agent: 'Ana', ownCopy: true })).taskId).channel).copy.sub, 'src')
+
+  // The chat's turn changed while the copy was being made: nothing starts in the name of whoever came next, and nothing is left behind.
+  const left = () => [git(s.repoDir, 'worktree', 'list'), git(s.repoDir, 'branch', '--list'), (s.db.prepare('SELECT count(*) n FROM conversations').get() as { n: number }).n]
+  const was = left()
+  s.db.prepare(`UPDATE conversations SET project_id = 'p1' WHERE id = 'c-ask'`).run() // it has a turn at work
+  const making = () => new Promise<void>((done) => { const look = fs.watch(path.join(s.repoDir, '.git'), () => { look.close(); done() }) })
+  git(s.repoDir, 'branch', `${one.branch!.split('/')[0]}/late`) // the person's, at the same commit: taken for the copy, never deleted with it
+  was[1] = git(s.repoDir, 'branch', '--list')
+  let begun = making()
+  const late = ask('c-ask', { agent: 'Ana', title: 'Late', ownCopy: true })
+  await begun
+  s.db.prepare(`UPDATE turns SET state = 'interrupted', ended_at = 1 WHERE conversation_id = 'c-ask'`).run()
+  const ended = await late
+  assert.deepEqual([ended.status, ended.error], [409, 'turn_ended'], JSON.stringify(ended))
+  assert.deepEqual(left(), was)
+  // The bot is gone by then: no copy is left either.
+  begun = making()
+  const gone = ask('c-full', { agent: 'Ana', title: 'Gone', ownCopy: true })
+  await begun
+  s.db.prepare(`UPDATE agents SET archived_at = 1 WHERE name = 'Ana'`).run()
+  assert.equal((await gone).status, 400)
+  s.db.prepare(`UPDATE agents SET archived_at = NULL`).run()
+  assert.deepEqual(left(), was)
+
+  // A folder with no repository: refused before any chat is made.
+  const bare = path.join(s.dir, 'bare')
+  fs.mkdirSync(bare)
+  s.ok('conversation.create', { conversationId: 'c-bare', agentId: 'a-full', title: 'Bare', cwd: bare }, 'o2')
+  s.ok('project.create', { projectId: 'p2', name: 'Bare', conversationId: 'c-bare' }, 'o3')
+  const count = () => (s.db.prepare('SELECT count(*) n FROM conversations').get() as { n: number }).n
+  const before = count()
+  const no = await ask('c-bare', { agent: 'Ana', ownCopy: true })
+  assert.deepEqual([no.status, no.error, count()], [409, 'no_copy', before])
+  assert.ok(no.message)
+})

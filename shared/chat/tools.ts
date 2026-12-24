@@ -60,11 +60,18 @@ export function toolInput(input: unknown) {
     dir: str(i.cwd) ?? str(i.workdir) ?? str(i.dirpath) }
 }
 
+/** A patch in one text (OpenCode's apply_patch) names its files in its own lines. To show and compare only: what may run
+ *  without asking is judged by toolInput's files, never by text a parser may read in another way. */
+function patchFiles(input: unknown): string[] {
+  const i = fields(input), patch = str(i.patchtext) ?? str(i.patch) ?? str(i.input) ?? ''
+  return [...patch.matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm)].map((m) => m[1]!.trim()).filter(Boolean)
+}
+
 /** The one thing a tool works on: a path (relative to cwd), a pattern, a URL or a command line. null when unknown. */
 export function toolTarget(name: string, input: unknown, cwd: string): string | null {
   const i = obj(input)
   if (!i) return null
-  const { cmd, files } = toolInput(i)
+  const { cmd, files: named } = toolInput(i), files = named.length || cmd ? named : patchFiles(i)
   if (cmd) return cmd.replace(/\s+/g, ' ').trim().slice(0, 500)
   if (files.length && !str(i.pattern)) return files.map((f) => relative(f, cwd)).join(', ')
   const other = str(i.pattern) ?? str(i.query) ?? str(i.url) ?? str(i.description) ?? str(i.prompt)
