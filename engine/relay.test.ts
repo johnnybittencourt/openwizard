@@ -201,6 +201,23 @@ test('through the relay: unknown, expired and revoked codes are refused; host aw
   assert.deepEqual(await none.join(late.code, 'Maria', false), { ok: false, error: 'relay_unavailable' }, 'no relay set')
 })
 
+test('the host keeps trying a relay it cannot reach while something is shared, at most every 5 minutes', async (t) => {
+  const s = await setup(t)
+  await s.invite('p1')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let tried = 0
+  const real = globalThis.WebSocket
+  t.after(() => void (globalThis.WebSocket = real))
+  globalThis.WebSocket = class { constructor() { tried++; throw new Error('no network') } } as unknown as typeof WebSocket
+  const relay = createRelay({ db: s.db, clock: s.clock, url: () => 'ws://127.0.0.1:1', target: () => 'http://127.0.0.1:1' })
+  relay.host.sync()
+  for (let i = 0; i < 20; i++) t.mock.timers.tick(300_000)
+  assert.equal(tried, 21)
+  relay.close()
+  t.mock.timers.tick(300_000)
+  assert.equal(tried, 21)
+})
+
 test('a room belongs to the first token that opened it, not to another one whose hash starts the same', async (t) => {
   const [mine, other] = ['t210179', 't1692729'] // found by search: the same first 40 bits of sha256
   const room = (token: string) => base32(createHash('sha256').update(token).digest(), ROOM_LEN)

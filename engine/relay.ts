@@ -48,7 +48,6 @@ const PICK_MS = 4_000
 const IDLE_MS = 60_000 // a guest tunnel with nothing in flight closes after this
 const MAX_STREAMS = 64
 const MAX_CHANNELS = 64
-const RETRIES = 8 // the host's reconnects, growing waits up to 5 min; then it waits for the next share change or start
 const IDENTITY_KEY = 'relay.identity'
 const INVITE_KEY = 'relay.invite:'
 /** Request headers that cross the relay (both ways of building them use this list); anything else stays behind. */
@@ -356,9 +355,9 @@ function createHost(o: RelayOpts): RelayHost {
     })
     sock.addEventListener('error', () => { /* close follows */ })
   }
-  // ponytail: a few growing waits, then nothing until shares change, Compartilhamento opens or the app starts: no endless polling.
+  // Growing waits, up to one try every 5 min, while something is shared.
   const later = () => {
-    if (closed || retry || tries >= RETRIES || !want()) return
+    if (closed || retry || !want()) return
     retry = setTimeout(connect, Math.min(300_000, 2_000 * 2 ** tries++))
     retry.unref()
   }

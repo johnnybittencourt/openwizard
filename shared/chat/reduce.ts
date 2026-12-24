@@ -26,6 +26,7 @@ export type Conv = { id: string; loaded: boolean; seq: number; messages: Message
   actions: Record<string /* name */, ActionView> /* project actions seen this session (action.changed hints; GET is the truth) */
   liveTool?: { turnId: string; kind: ToolKind; verb: ToolVerb; running: boolean; at: number; name?: string; target?: string | null } | null
   liveTurnStart?: { turnId: string; at: number } | null
+  livePreview?: { id: string; text: string } | null
   lastStep?: { label: string; at: number } | null
   lastTurnTiming?: { startedAt: number; endedAt: number | null } | null }
 /** text: already translated; else key + vars, translated when shown; code: a refusal code shown as error.<code>. */
@@ -136,7 +137,7 @@ export function reduce(s: AppState, a: Action): AppState {
       return s.state && a.state.seq < s.state.seq ? s : { ...s, state: a.state }
     case 'reset': // the stream restarted from the top (maybe another database): accept its numbering everywhere
       return { ...s, seq: a.seq, state: s.state && { ...s.state, seq: 0 },
-        convs: Object.fromEntries(Object.entries(s.convs).map(([k, c]) => [k, { ...c, seq: 0 }])) }
+        convs: Object.fromEntries(Object.entries(s.convs).map(([k, c]) => [k, { ...c, seq: 0, livePreview: null }])) }
     case 'snapshot': {
       const { snap } = a
       const prev = conv(snap.conversation.id)
@@ -170,6 +171,7 @@ export function reduce(s: AppState, a: Action): AppState {
         queue: snap.queue, turn: snap.turn, attention: index(snap.attention), session: snap.session, turns: index(snap.turns), tools,
         rewind: snap.rewind ?? null, pending: prev.pending.filter((p) => !ids.has(p.messageId)), unreadFrom: prev.unreadFrom ?? from,
         liveTurnStart: snap.turn ? { turnId: snap.turn.id, at: turnSummary?.startedAt ?? prev.liveTurnStart?.at ?? Date.now() } : null,
+        livePreview: null,
         liveTool: snap.turn && lastTool ? { turnId: lastTool.turnId, kind: lastTool.kind, verb: lastTool.verb, running: lastTool.state === 'running', at: lastTool.startedAt, name: lastTool.name, target: lastTool.target } : null,
         lastStep: snapLastStep,
         lastTurnTiming: snapTiming })
@@ -192,7 +194,10 @@ export function reduce(s: AppState, a: Action): AppState {
     }
     case 'unload': {
       const c = s.convs[a.convId]
-      return c ? put({ ...emptyConv(a.convId), pending: c.pending, actions: c.actions, liveTool: c.liveTool, liveTurnStart: c.liveTurnStart, lastStep: c.lastStep, lastTurnTiming: c.lastTurnTiming }) : s
+      if (!c) return s
+      const last = c.messages.at(-1)
+      const livePreview = last?.author === 'agent' && last.status === 'streaming' ? { id: last.id, text: last.text.slice(0, 1000) } : c.livePreview
+      return put({ ...emptyConv(a.convId), pending: c.pending, actions: c.actions, liveTool: c.liveTool, liveTurnStart: c.liveTurnStart, livePreview, lastStep: c.lastStep, lastTurnTiming: c.lastTurnTiming })
     }
     case 'pending': {
       const c = conv(a.convId)
@@ -300,9 +305,34 @@ function event(s0: AppState, e: AnyEvent): AppState {
     const c = s.convs[convId] ?? emptyConv(convId)
     return { ...s, convs: { ...s.convs, [convId]: { ...c, actions: { ...c.actions, [e.data.action.name]: e.data.action } } } }
   }
-  let out = fresh ? sidebar(s, convId, e) : s
+  let s1 = s
+  if (fresh && !s.convs[convId]?.loaded) {
+    if (e.type === 'message.created' && e.data.message.kind === 'text') {
+      const m = e.data.message
+      const livePreview = m.author === 'agent' && m.status === 'streaming' ? { id: m.id, text: m.text.slice(0, 1000) } : null
+      if (livePreview || s.convs[convId]?.livePreview) {
+        const base = s.convs[convId] ?? emptyConv(convId)
+        s1 = { ...s, convs: { ...s.convs, [convId]: { ...base, livePreview } } }
+      }
+    } else if (e.type === 'message.delta') {
+      const lp = s.convs[convId]?.livePreview
+      const same = !!lp && lp.id === e.data.id
+      const entry = same || !s.state || e.seq <= s.state.seq ? null : s.state.conversations.find((c) => c.id === convId)
+      const baseText = same ? lp.text : entry?.previewAuthor === 'agent' ? entry.preview : null
+      if (baseText !== null) {
+        const text = baseText.length < 1000 ? (baseText + e.data.append).slice(0, 1000) : baseText
+        if (!same || text !== lp.text) {
+          const base = s.convs[convId] ?? emptyConv(convId)
+          s1 = { ...s, convs: { ...s.convs, [convId]: { ...base, livePreview: { id: e.data.id, text } } } }
+        }
+      }
+    } else if (e.type === 'message.done' && s.convs[convId]?.livePreview?.id === e.data.id) {
+      s1 = { ...s, convs: { ...s.convs, [convId]: { ...s.convs[convId]!, livePreview: null } } }
+    }
+  }
+  let out = fresh ? sidebar(s1, convId, e) : s1
   // Not for text chunks and tool steps: they come so often that a list read during a turn would never be recent enough.
-  if (out.state !== s.state && e.type !== 'message.delta' && e.type !== 'tool.changed') out = upTo(out, e.seq)
+  if (out.state !== s1.state && e.type !== 'message.delta' && e.type !== 'tool.changed') out = upTo(out, e.seq)
   // Keep lightweight live turn/tool hints updated for unloaded conversations too (used by channel activity lanes and execution tree).
   if (fresh && (e.type === 'turn.changed' || e.type === 'tool.changed')) {
     const base = out.convs[convId] ?? emptyConv(convId)
@@ -430,11 +460,11 @@ function sidebar(s: AppState, id: string, e: AnyEvent): AppState {
     case 'message.delta': { // the streamed reply is the newest message: its preview grows with it
       const m = s.convs[id]?.messages.find((x) => x.id === e.data.id)
       if (loaded && (!m || m !== s.convs[id]!.messages.at(-1))) return s
+      const lp = s.convs[id]?.livePreview
       return withEntry(s, id, (c) => {
         if (c.previewAuthor !== 'agent') return c
-        const text = (m ? m.text : c.preview) + e.data.append
-        // Not open here: the preview is all there is to grow, so a space at a chunk's end stays or two words are glued.
-        const preview = `${previewOf(text)}${!m && /\s$/.test(text) ? ' ' : ''}`.slice(0, 120)
+        const text = m ? m.text + e.data.append : lp?.id === e.data.id ? lp.text : c.preview + e.data.append
+        const preview = previewOf(text)
         return preview === c.preview ? c : { ...c, preview }
       })
     }

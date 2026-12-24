@@ -175,16 +175,15 @@ function ItemView({ i, row, x, now }: { i: Item; row: TurnRow; x: Ctx; now?: num
   )
   if (i.k === 'question') return <QuestionRow a={i.a} end={row.sum?.endReason ?? null} x={x} />
   const kids = i.tools.map((k) => `r:${k.id}`)
-  const open = i.failed > 0 !== folds.has(i.key) || kids.some((k) => folds.has(k))
+  const open = folds.has(i.key) || kids.some((k) => folds.has(k))
   const live = i.tools.some((k) => k.state === 'running')
-  const GroupIcon = i.tools.some((k) => k.verb === 'mcp') ? PlugIcon : i.tools.some((k) => k.verb === 'other') ? HammerIcon
-    : i.tools.some((k) => k.verb === 'search') ? SearchIcon : EyeIcon
+  const GroupIcon = ICONS[(['edit', 'create', 'command', 'web', 'mcp', 'other', 'search'] as const).find((v) => i.tools.some((k) => k.verb === v)) ?? 'read']!
   return (
     <div className="tl-group">
       <button type="button" className="tl-tool tl-grouphead" data-testid="tool-row" data-live={live || undefined} aria-expanded={open}
         onClick={() => toggleFold(x.convId, i.key, kids)}>
         <span className="tl-icon tl-icontile" aria-hidden="true"><GroupIcon size={12} /></span>
-        <span className="tl-verb">{i.label}</span>
+        <span className="tl-verb" title={i.label}>{i.label}</span>
         {i.failed > 0 && <span className="tl-bad">{t('tool.groupFailed', { n: i.failed })}</span>}
         <span className="tl-chev" aria-hidden="true"><ChevronDownIcon size={14} /></span>
       </button>

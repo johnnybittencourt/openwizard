@@ -735,6 +735,9 @@ test('our MCP server: from a chat, an agent manages routines and talks to the ot
       te.cmd('agent.create', { agentId: 'theo', name: 'Theo', provider: 'claude', persona: JSON.stringify({ avatar: { shape: 1, color: 1 }, expr: 'feliz', skills: [], role: 'Revisa' }) })
       accepted(te.cmd('team.update', { team: { leaderId: 'theo', members: [{ id: 'theo', agentId: 'theo', role: 'Revisa' }], edges: [] } }))
       for (const name of ['list_chats', 'list_workers']) assert.match((await tool(name, {})).content[0].text, /^No .*\nTeam members delegate_task can hand work to: Theo\.$/)
+      // Told "ask Theo here", a model wrote to its own chat, was told there is none, and gave up without calling him.
+      for (const chat of ['c1', 'this']) assert.match((await tool('ask_chat', { chat, message: 'oi' })).content[0].text, /this same chat.*start a line of your final message with "@Name <request>".*Theo/)
+      assert.match((await tool('ask_chat', { chat: 'nenhum', message: 'oi' })).content[0].text, /no chat "nenhum".*"@Name <request>".*Theo/)
       accepted(te.cmd('team.update', { team: null }))
       fs.mkdirSync(path.join(te.dir, 'work', 'c2'), { recursive: true })
       accepted(te.cmd('conversation.create', { conversationId: 'c2', agentId: 'a1', title: 'Backend', cwd: path.join(te.dir, 'work', 'c2') }))

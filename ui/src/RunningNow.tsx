@@ -1,11 +1,13 @@
 // Live "Rodando agora" header pill + popover: lists active/waiting chats with real step info and Stop controls.
 // Purely derived from engine state (zero polling, spinner only while actively working).
 import { useMemo, useState } from 'react'
+import { friendlyStep } from '../../shared/chat/rows.js'
 import type { AgentView, ConversationEntry } from '../../shared/views.js'
 import { Pop } from './App.js'
 import { BotAvatar, parseChannel, parsePersona } from './BotAvatar.js'
 import { useT } from './i18n.js'
 import { ChevronDownIcon, GitBranchIcon, ProviderMark, StopIcon } from './icons.js'
+import { usePrefs } from './prefs.js'
 import { chats } from './Sidebar.js'
 import { stop, useEngineState } from './store.js'
 
@@ -13,6 +15,7 @@ const ACTIVE_TURN_STATES = new Set(['starting', 'running', 'stopping'])
 
 export function RunningNowPill({ current }: { current: string | null }) {
   const t = useT()
+  const { lang } = usePrefs()
   const s = useEngineState()
   const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(() => new Set())
 
@@ -106,7 +109,7 @@ export function RunningNowPill({ current }: { current: string | null }) {
               const model = c.model || agent?.model || ''
               const step = waiting
                 ? t('side.waitingYou')
-                : (c.lastStep || model || c.preview || t('side.working'))
+                : ((c.lastStep && friendlyStep(c.lastStep, lang)) || model || c.preview || t('side.working'))
 
               return (
                 <div

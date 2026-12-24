@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { dur, noticeVars, rows, sentence, toolDur, type Row, type RowsIn, type TurnRow } from '../shared/chat/rows.js'
+import { dur, friendlyStep, noticeVars, rows, sentence, toolDur, type Row, type RowsIn, type TurnRow } from '../shared/chat/rows.js'
 import type { AttentionView, MessageView, QueueItemView, ToolView, TurnSummaryView, TurnView } from '../shared/views.js'
 import { format } from '../shared/i18n/index.js'
 
@@ -372,14 +372,29 @@ test('prod: an ended turn is not live work (no working row); the session turn st
   assert.ok(live.active && !live.folded && live.fold === null)
 })
 
+test('a big task is one row: what runs now while it works, then a summary; delegated work keeps its own', () => {
+  const cmd = (id: string, o: Partial<ToolView> = {}) => tool(id, 0, { verb: 'command', name: 'Bash', kind: 'command', target: `echo ${id}`, ...o })
+  const many = Array.from({ length: 40 }, (_, n) => cmd(`c${n}`, n === 7 ? { state: 'failed' } : n === 8 ? { state: 'denied' } : {}))
+  const at = (tools: ToolView[], text = '') => turnOf(R({ turn: running, messages: [msg(1), agent(2, 't1', { text })], tools: { t1: tools } })).items
+  const [live, ...none] = at([...many, tool('e', 0, { verb: 'edit', name: 'Edit' }), cmd('last', { state: 'running' })])
+  assert.ok(live?.k === 'group' && !none.length)
+  assert.deepEqual([live.label, live.failed], ['Rodando echo last · 42 passos', 1])
+  const [between] = at(many)
+  assert.ok(between?.k === 'group' && between.label === 'Rodando echo c39 · 40 passos', 'no flicker to the summary between two steps')
+  const [done] = at([...many, tool('e', 0, { verb: 'edit', name: 'Edit' })], 'Pronto.')
+  assert.ok(done?.k === 'group')
+  assert.match(done.label, /^Editou 1 arquivo, rodou 39 comandos e .*recus/)
+  assert.deepEqual(at([cmd('a'), cmd('b'), tool('d', 0, { verb: 'agent', name: 'Task', kind: 'subagent' }), cmd('c')]).map((i) => i.k), ['group', 'tool', 'tool'])
+})
+
 test('prod: separated in-progress tool runs stay visible, not merged across other work', () => {
   const t = turnOf(R({ turn: running, messages: [msg(1)], tools: { t1: [tool('a', 0, { state: 'running' }),
-    tool('e', 0, { verb: 'edit', name: 'Edit' }), tool('b', 0, { state: 'running' })] } }))
+    tool('e', 0, { verb: 'agent', name: 'Task' }), tool('b', 0, { state: 'running' })] } }))
   assert.deepEqual(shape(t), ['a', 'e', 'b'])
 })
 
 test('prod: a mixed exploring group reads live while a member runs, then settled', () => {
-  const g = (st: 'running' | 'ok') => turnOf(R({ turn: running, messages: [msg(1)], tools: { t1: [tool('a', 0),
+  const g = (st: 'running' | 'ok') => turnOf(R({ turn: running, messages: [msg(1), agent(2, 't1', { text: 'Ok.' })], tools: { t1: [tool('a', 0),
     tool('b', 0, { verb: 'search', name: 'Grep', state: st })] } }, 'en')).items[0]!
   const live = g('running'), done = g('ok')
   assert.ok(live.k === 'group' && done.k === 'group')
@@ -391,7 +406,7 @@ test('prod: a failed turn keeps its work visible and grouped, never folded', () 
     tool('c', 0, { verb: 'command', name: 'Bash', kind: 'command', state: 'failed' })] },
     turns: { t1: sum('t1', { anchorN: 1, state: 'failed', steps: 3, counts: { read: 1, search: 1, command: 1 }, failed: 1 }) } }))
   assert.equal(t.fold, null)
-  assert.deepEqual(t.items.map((i) => i.k).filter((k) => k !== 'text'), ['group', 'tool'])
+  assert.deepEqual(t.items.map((i) => i.k).filter((k) => k !== 'text'), ['group'])
 })
 
 test('prod: consecutive connector/other tools collapse into one summary row with total time', () => {
@@ -404,5 +419,22 @@ test('prod: consecutive connector/other tools collapse into one summary row with
   assert.equal(g.tools.length, 4)
   assert.equal(g.label, 'Leu 1 arquivo e usou 3 ferramentas · 1,8 s')
   const live = turnOf(R({ turn: running, messages: [msg(1)], tools: { t1: [mcp('a'), mcp('b', { state: 'running', endedAt: null })] } })).items[0]!
-  assert.ok(live.k === 'group' && live.label === 'Usando 2 ferramentas')
+  assert.ok(live.k === 'group' && live.label === 'Usando Linear · list issues · 2 passos')
+})
+
+test('friendlyStep: known tools use the chat wording in the person\'s language; unknown tools keep their text', () => {
+  assert.equal(friendlyStep('fileChange: loja.js', 'pt-BR'), 'Editando loja.js')
+  assert.equal(friendlyStep('fileChange: loja.js', 'en'), 'Editing loja.js')
+  assert.equal(friendlyStep('Read: src/app.ts', 'pt-BR'), 'Lendo src/app.ts')
+  assert.equal(friendlyStep('Read: src/app.ts', 'en'), 'Reading src/app.ts')
+  assert.equal(friendlyStep('Grep: cafe', 'pt-BR'), 'Buscando cafe')
+  assert.equal(friendlyStep('Write: novo.js', 'pt-BR'), 'Criando novo.js')
+  assert.equal(friendlyStep('commandExecution: echo a: b', 'pt-BR'), 'Rodando echo a: b')
+  assert.equal(friendlyStep('WebFetch: https://example.com', 'en'), 'Opening https://example.com')
+  assert.equal(friendlyStep('Task: atualizar preço', 'pt-BR'), 'Delegando atualizar preço')
+  assert.equal(friendlyStep('fileChange', 'pt-BR'), 'Editando')
+  assert.equal(friendlyStep('fileChange', 'en'), 'Editing')
+  assert.equal(friendlyStep('customTool: loja.js', 'pt-BR'), 'customTool: loja.js')
+  assert.equal(friendlyStep('openwizard · delegate task', 'pt-BR'), 'openwizard · delegate task')
+  assert.equal(friendlyStep('mystery', 'en'), 'mystery')
 })

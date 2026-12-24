@@ -5,6 +5,7 @@ import { createIncrementalMarkdownParser } from './markdownIncremental.js'
 import { markdownUrlTransform, parseMarkdownDocument } from './markdownPipeline.js'
 import { createMarkdownRenderer, renderMarkdownDocument } from './markdownRenderer.js'
 import { splitMarkdownBlocks } from './markdownStreamBlocks.js'
+import { fromChatMessage } from './rows.js'
 
 const seenUrlTransform = (url: string): string => `${url}#seen`
 
@@ -185,6 +186,23 @@ describe('chat markdown pipeline cases', () => {
     assert.equal(markdownUrlTransform('data:text/html,hi'), '')
     assert.equal(markdownUrlTransform('vbscript:msgbox(1)'), '')
     assert.equal(markdownUrlTransform('customscheme:payload'), '')
+  })
+
+  it('extracts inter-chat reports for safe Markdown rendering and leaves plain person messages untouched', () => {
+    const report = fromChatMessage(
+      '[Do chat "Atualizar preço"]\nTarefa concluída:\n\nAtualizei para **R$ 16,90** em `loja.js` e <script>alert(1)</script>.',
+    )
+    assert.ok(report)
+    assert.equal(report.chat, 'Atualizar preço')
+    const html = renderToStaticMarkup(render(report.text, false))
+    assert.match(html, /<strong>R\$ 16,90<\/strong>/)
+    assert.match(html, /<code>loja\.js<\/code>/)
+    assert.ok(!html.includes('<script>alert(1)</script>'))
+    assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
+
+    assert.equal(fromChatMessage('Atualizei **R$ 16,90** em `loja.js`'), null)
+    assert.equal(fromChatMessage('Mensagem de Ana (convidado):\n\n**oi**'), null)
+    assert.equal(fromChatMessage('[Do chat "Sem quebra"]'), null)
   })
 })
 

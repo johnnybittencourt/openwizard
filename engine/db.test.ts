@@ -10,7 +10,7 @@ import { appendEvent, decodeEvent, onCommit, openDb, readEvents, SCHEMA_VERSION,
 import { armFailpoint, Crash, EVENT_TYPES, failpoint } from './model.js'
 import { estimate } from './usage.js'
 
-const DROP_GRANTED = 'ALTER TABLE share_requests DROP COLUMN mentions; DROP INDEX attention_granted; ALTER TABLE attention DROP COLUMN granted;'
+const DROP_GRANTED = 'DROP INDEX turns_ended; ALTER TABLE share_requests DROP COLUMN mentions; DROP INDEX attention_granted; ALTER TABLE attention DROP COLUMN granted;'
 /** Undoes the last migrations: a test that goes back to an older version starts here. */
 const DROP_CONV_INDEXES = DROP_GRANTED + ['turns_conv', 'deliveries_conv', 'attention_conv', 'tool_calls_recent', 'messages_do_chat'].map((x) => ` DROP INDEX ${x};`).join('')
 const version = (db: DatabaseSync): number => (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
@@ -155,7 +155,7 @@ test('first_turn_id migration: an older retried delivery keeps the earliest turn
     ALTER TABLE deliveries DROP COLUMN target; ALTER TABLE conversations DROP COLUMN auto_settle; ALTER TABLE conversations DROP COLUMN settled_at; ALTER TABLE conversations DROP COLUMN imported_at;
     DROP TABLE joined_shares; ALTER TABLE shares DROP COLUMN owner_name;
     ALTER TABLE agents DROP COLUMN peer_person_id; DROP TABLE peer_links; DROP TABLE share_audit; DROP TABLE share_requests; DROP TABLE share_people; DROP TABLE share_invites; DROP TABLE shares;
-    DROP TABLE helper_usage; ALTER TABLE projects DROP COLUMN team; ALTER TABLE conversations DROP COLUMN account_id; DROP TABLE provider_models; DROP TABLE login_prefs; DROP INDEX conversations_title_pending; ALTER TABLE conversations DROP COLUMN title_pending; ALTER TABLE conversations DROP COLUMN snoozed_at; ALTER TABLE conversations DROP COLUMN snoozed_until; ALTER TABLE conversations DROP COLUMN model; ALTER TABLE conversations DROP COLUMN deleted_at; ALTER TABLE conversations DROP COLUMN pinned_at; ALTER TABLE messages DROP COLUMN author_device_id; DROP TABLE pairing_codes; DROP TABLE devices; DROP TABLE pr_viewed; DROP TABLE pr_review_guides; DROP TABLE conv_prs; ALTER TABLE conversations DROP COLUMN channel; ALTER TABLE agents DROP COLUMN persona; ALTER TABLE agents DROP COLUMN account_id; DROP TABLE accounts; DROP TABLE routine_runs; DROP TABLE routines; ALTER TABLE deliveries DROP COLUMN first_turn_id; PRAGMA user_version = ${SCHEMA_VERSION - 32};`) // back before it and the later ones
+    DROP TABLE helper_usage; ALTER TABLE projects DROP COLUMN team; ALTER TABLE conversations DROP COLUMN account_id; DROP TABLE provider_models; DROP TABLE login_prefs; DROP INDEX conversations_title_pending; ALTER TABLE conversations DROP COLUMN title_pending; ALTER TABLE conversations DROP COLUMN snoozed_at; ALTER TABLE conversations DROP COLUMN snoozed_until; ALTER TABLE conversations DROP COLUMN model; ALTER TABLE conversations DROP COLUMN deleted_at; ALTER TABLE conversations DROP COLUMN pinned_at; ALTER TABLE messages DROP COLUMN author_device_id; DROP TABLE pairing_codes; DROP TABLE devices; DROP TABLE pr_viewed; DROP TABLE pr_review_guides; DROP TABLE conv_prs; ALTER TABLE conversations DROP COLUMN channel; ALTER TABLE agents DROP COLUMN persona; ALTER TABLE agents DROP COLUMN account_id; DROP TABLE accounts; DROP TABLE routine_runs; DROP TABLE routines; ALTER TABLE deliveries DROP COLUMN first_turn_id; PRAGMA user_version = ${SCHEMA_VERSION - 33};`) // back before it and the later ones
   db.close()
   db = openDb(file)
   t.after(() => (db.close(), fs.rmSync(dir, { recursive: true, force: true })))
@@ -204,7 +204,7 @@ test('per-project sharing migration: whole-app member grants and conversation sh
     CREATE TABLE rests (provider TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL, until INTEGER NOT NULL, strikes INTEGER NOT NULL DEFAULT 1, detail TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, PRIMARY KEY (provider, model));
     ALTER TABLE deliveries DROP COLUMN target;
     ALTER TABLE conversations DROP COLUMN auto_settle;
-    PRAGMA user_version = ${SCHEMA_VERSION - 11};`)
+    PRAGMA user_version = ${SCHEMA_VERSION - 12};`)
   db.close()
   db = openDb(file)
   t.after(() => (db.close(), fs.rmSync(dir, { recursive: true, force: true })))
@@ -229,7 +229,7 @@ test('rests per-account migration: keeps existing rows as default login and allo
     CREATE TABLE rests (provider TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL, until INTEGER NOT NULL,
       strikes INTEGER NOT NULL DEFAULT 1, detail TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, PRIMARY KEY (provider, model));
     INSERT INTO rests (provider, model, reason, until, strikes, detail, at) VALUES ('codex', '', 'limit', 999999, 2, 'cap', 100);
-    PRAGMA user_version = ${SCHEMA_VERSION - 8};`)
+    PRAGMA user_version = ${SCHEMA_VERSION - 9};`)
   db.close()
   db = openDb(file)
   t.after(() => (db.close(), fs.rmSync(dir, { recursive: true, force: true })))
@@ -359,7 +359,7 @@ test('imported usage migration: cache tokens leave the input once, estimated cos
     { id: 'import:pt:unpriced', input: 300, cost: null, basis: null, ref: null },
   ]
   const before = rows()
-  db.exec(`${DROP_GRANTED} PRAGMA user_version = ${SCHEMA_VERSION - 3}`)
+  db.exec(`${DROP_GRANTED} PRAGMA user_version = ${SCHEMA_VERSION - 4}`)
   db.prepare("INSERT INTO kv (key, value) VALUES ('settings', ?)").run('{"lang":"en","attentionTtlMs":600000}') // the next migration: the old default was saved
   // Interrupted: a failure half way leaves every row as it was, and the next opening does it all.
   db.exec(`CREATE TRIGGER stop_here BEFORE UPDATE ON usage WHEN OLD.turn_id = 'import:pt:rep' BEGIN SELECT RAISE(ABORT, 'stop'); END`)

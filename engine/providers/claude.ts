@@ -52,10 +52,10 @@ export const refusedWith = (note: string): string => `The user doesn't want to p
 export const clip = (s: string, n: number): string => (s.length > n ? s.slice(0, n) + '…' : s)
 /** One answer as the list a provider takes: the chosen labels, then the typed text (which may carry the files block). */
 export const answerList = (a: AnswerView | undefined): string[] => (a ? [...a.choices, ...(a.text?.trim() ? [a.text] : [])] : [])
-/** A task list ({content|text, status}[]) as TodoView[], capped by MAX. */
+/** A task list ({content|text|title|step, status}[], each AI's own words) as TodoView[], capped by MAX. */
 export function todoViews(list: unknown): TodoView[] {
-  return (Array.isArray(list) ? list : []).slice(0, MAX.todos).map((t: any) => ({ text: cut(t?.content ?? t?.text, MAX.questionText),
-    state: t?.status === 'completed' ? 'done' : t?.status === 'in_progress' ? 'active' : 'pending' }))
+  return (Array.isArray(list) ? list : []).slice(0, MAX.todos).map((t: any) => ({ text: cut(t?.content ?? t?.text ?? t?.title ?? t?.step, MAX.questionText),
+    state: t?.status === 'completed' || t?.status === 'done' ? 'done' : t?.status === 'in_progress' || t?.status === 'inProgress' ? 'active' : 'pending' }))
 }
 /** Tool result content (a string or text blocks) as one text. */
 const resultText = (c: unknown): string =>
@@ -504,6 +504,8 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
       outcome = 'failed'
       f = failure('provider', shrunk?.error ?? 'claude did not compact')
     } else outcome = 'completed'
+    const whole = typeof r.result === 'string' ? r.result.trim() : ''
+    if (outcome === 'completed' && t && !t.compact && whole && !said.includes(whole)) (sep = true), say(whole)
     const all = Object.values(r.modelUsage ?? {}) as any[]
     const sum = (k: string) => all.reduce((a, m) => a + (num(m?.[k]) ?? 0), 0)
     const totals: Usage = { input: sum('inputTokens'), output: sum('outputTokens'), cacheRead: sum('cacheReadInputTokens'), cacheWrite: sum('cacheCreationInputTokens') }

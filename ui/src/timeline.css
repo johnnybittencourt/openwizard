@@ -162,6 +162,7 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.tl-bubble .md { white-space: normal; }
 .tl-bubble[data-shut] { max-height: calc(8 * 1.5em + 20px); overflow: hidden; mask-image: linear-gradient(#000 60%, transparent); }
 .tl-mention-bot {
   display: inline-flex;
@@ -513,9 +514,12 @@
   gap: var(--space-4);
   padding: var(--space-4) 0 var(--space-2) 20px;
 }
+/* A hundred steps opened scroll in their own box: the chat around them stays where it was. */
+.tl-kids { max-height: min(420px, 55vh); overflow-y: auto; overscroll-behavior: contain; }
 .tl-kids > *,
 .tl-steps > * {
   position: relative;
+  flex: none;
   min-width: 0;
 }
 .tl-kids > *:not(:last-child)::before,

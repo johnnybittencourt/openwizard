@@ -188,6 +188,8 @@ test('what each ask says on the card: the file, the tool behind it, what "always
   await s.send(turn('rode'))
   const got = () => x.events.filter((e): e is Extract<ProviderEvent, { t: 'request' }> => e.t === 'request').map((e) => e.detail as Record<string, any>)
   await until(() => got().length === asks.length)
+  const step = x.events.find((e) => e.t === 'tool') as Extract<ProviderEvent, { t: 'tool' }>
+  assert.deepEqual([step.name, step.kind], ['mcp__openwizard__create_routine', 'mcp'], 'the step reads like its card')
   assert.deepEqual(got().map((d) => [d.tool, d.input, d.starts]), [
     ['edit', { filePath: '/p/src/a.js', patch: '@@ -1 +1 @@\n-a\n+b' }, undefined],
     ['edit', { patch: '-x', changes: [{ path: '/p/keep.js', kind: { type: 'update' } }, { path: '/p/old.js', kind: { type: 'delete' } }, { path: '/p/c.js', kind: { type: 'move', move_path: '/q/c.js' } }] }, undefined],
@@ -222,6 +224,52 @@ for (const cancelled of [true, false])
     assert.deepEqual([end.ok, end.denied], [false, undefined])
     assert.deepEqual(ends(x.events), [{ t: 'end', outcome: cancelled ? 'interrupted' : 'completed' }])
   })
+
+test("a subagent's asks reach the person through its parent; its words and its end never do", async (t) => {
+  const K = 'ses_K1111111111'
+  const kid = (type: string, more: object = {}) => ev(type, { sessionID: K, ...more })
+  const x = setup(t, [hdr, banner, ...req('POST', '/session', 200, { id: S }), ...req('POST', `/session/${S}/prompt_async`, 204), status('busy'),
+    msg('msg_A1111111111', 'assistant'), part('prt_T1111111111', 'msg_A1111111111', { type: 'tool', callID: 'call_1', tool: 'task', state: { status: 'running', input: { description: 'look' } } }),
+    kid('session.created', { info: { id: K, parentID: S } }), kid('session.status', { status: { type: 'busy' } }),
+    kid('message.updated', { info: { id: 'msg_K1111111111', role: 'assistant' } }),
+    kid('message.part.updated', { part: { id: 'prt_K1111111111', messageID: 'msg_K1111111111', type: 'text', text: 'not the answer' } }),
+    kid('message.part.updated', { part: { id: 'prt_K2222222222', messageID: 'msg_K1111111111', type: 'tool', callID: 'call_1', tool: 'openwizard_x', state: { status: 'running', input: { a: 1 } } } }),
+    kid('permission.asked', { id: 'per_K1111111111', permission: 'openwizard_x', patterns: ['*'], metadata: {}, always: [], tool: { messageID: 'msg_K1111111111', callID: 'call_1' } }),
+    ...req('POST', '/permission/per_K1111111111/reply', 200, true), kid('session.error', { error: { name: 'UnknownError', data: { message: 'x' } } }), kid('session.idle'),
+    kid('question.asked', { id: 'que_K1111111111', questions: [{ question: 'Which?', options: [{ label: 'a' }] }] }),
+    ...req('POST', '/question/que_K1111111111/reject', 200, true),
+    part('prt_X1111111111', 'msg_A1111111111', { type: 'text', text: 'done' }), status('idle'), ev('session.idle', {}), exit])
+  const s = await x.open(x.synth, { mcp: [{ name: 'openwizard', command: 'node' }] })
+  await s.send(turn('go'))
+  const asks = () => x.events.filter((e): e is Extract<ProviderEvent, { t: 'request' }> => e.t === 'request')
+  await until(() => asks().length === 1)
+  assert.deepEqual([asks()[0]!.toolId, (asks()[0]!.detail as any).tool, (asks()[0]!.detail as any).input], [undefined, 'mcp__openwizard__x', { a: 1 }])
+  await s.answer('per_K1111111111', { allow: true })
+  await until(() => asks().length === 2)
+  assert.deepEqual(ends(x.events), [], "the subagent's error and idle end nothing")
+  await s.answer('que_K1111111111', { allow: false })
+  await until(() => ends(x.events).length)
+  assert.deepEqual(ends(x.events), [{ t: 'end', outcome: 'completed' }])
+  assert.deepEqual(x.events.flatMap((e) => (e.t === 'text' ? [e.delta] : [])), ['done'])
+  assert.deepEqual([...new Set(x.events.flatMap((e) => (e.t === 'tool' ? [e.name] : [])))], ['task'])
+})
+
+test('an event stream that drops with its server alive ends that server: the turn is lost at once and the next send opens another', async (t) => {
+  const x = setup(t, [hdr, banner, ...req('POST', '/session', 200, { id: S }), ...req('POST', `/session/${S}/prompt_async`, 204), status('busy'), status('busy'), exit])
+  const s = await x.open(x.synth, { bin: { command: process.execPath, args: [FAKE], env: { [K + 'RECORDING']: x.synth, [K + 'INLOG']: path.join(x.dir, 'inlog.jsonl'), [K + 'CLOSE_AT']: '1' } } })
+  await s.send(turn('go'))
+  await until(() => x.events.some((e) => e.t === 'exit'))
+  await s.send(turn('again'))
+  assert.equal(x.log().filter((e) => e.kind === 'spawn').length, 2)
+})
+
+test('its task list reaches the pill, without what it gave up', async (t) => {
+  const todos = [{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress' }, { content: 'no', status: 'cancelled' }, { content: 'c', status: 'pending' }]
+  const x = setup(t, [hdr, banner, ...req('POST', '/session', 200, { id: S }), ...req('POST', `/session/${S}/prompt_async`, 204), status('busy'), ev('todo.updated', { todos }), status('idle'), exit])
+  await (await x.open(x.synth)).send(turn('go'))
+  await until(() => ends(x.events).length)
+  assert.deepEqual(x.events.find((e) => e.t === 'todos'), { t: 'todos', items: [{ text: 'a', state: 'done' }, { text: 'b', state: 'active' }, { text: 'c', state: 'pending' }] })
+})
 
 for (const ask of ['question', 'permission'] as const)
   test(`a failed abort on a cancelled ${ask} still clears it (the ${ask} never stays pending), then fails`, async (t) => {
@@ -360,4 +408,47 @@ test('server-wide events (the 10 s heartbeat) are not proof of life for a turn',
   await new Promise((r) => setTimeout(r, 300))
   assert.deepEqual(x.events.map((e) => e.t).filter((t) => t !== 'exit'), ['session', 'ack'])
   assert.deepEqual(opencode.caps.respawnOn, ['level'], 'a level change reopens on the server for the new level')
+})
+
+test('OpenCode ContextOverflowError during compaction completes after session.compacted, skips summary text, and fails if idle without compaction', async (t) => {
+  const x = setup(t, [hdr, banner, ...req('POST', '/session', 200, { id: S }),
+    ...req('POST', `/session/${S}/prompt_async`, 204), status('busy'),
+    ev('session.error', { error: { name: 'ContextOverflowError', data: { message: 'context length exceeded' } } }),
+    ev('message.updated', { info: { id: 'msg_SUM1', sessionID: S, role: 'assistant', summary: true } }),
+    part('prt_SUM1', 'msg_SUM1', { type: 'text', text: 'internal summary should not appear' }),
+    ev('session.compacted', {}),
+    msg('msg_REAL1', 'assistant'),
+    part('prt_REAL1', 'msg_REAL1', { type: 'text', text: 'kept working' }),
+    status('idle'), ev('session.idle', {}), exit])
+  const s = await x.open(x.synth)
+  await s.send(turn('long'))
+  await until(() => ends(x.events).length)
+  assert.deepEqual(ends(x.events), [{ t: 'end', outcome: 'completed' }])
+  assert.equal(x.events.filter((e) => e.t === 'text').map((e) => (e as { delta: string }).delta).join(''), 'kept working')
+
+  const x2 = setup(t, [hdr, banner, ...req('POST', '/session', 200, { id: S }),
+    ...req('POST', `/session/${S}/prompt_async`, 204), status('busy'),
+    ev('session.error', { error: { name: 'ContextOverflowError', data: { message: 'context length exceeded' } } }),
+    status('idle'), ev('session.idle', {}), exit])
+  const s2 = await x2.open(x2.synth)
+  await s2.send(turn('long2'))
+  await until(() => ends(x2.events).length)
+  const e2 = ends(x2.events)[0] as Extract<ProviderEvent, { t: 'end' }>
+  assert.equal(e2.outcome, 'failed')
+  assert.equal(e2.failure?.class, 'context_overflow')
+})
+
+test('OpenCode bash tool with non-zero metadata.exit is reported failed with Exit code N prefix', async (t) => {
+  const x = setup(t, [hdr, banner, ...req('POST', '/session', 200, { id: S }),
+    ...req('POST', `/session/${S}/prompt_async`, 204), status('busy'),
+    msg('msg_B1', 'assistant'),
+    part('prt_B1', 'msg_B1', { type: 'tool', callID: 'c1', tool: 'bash', state: { status: 'completed', output: 'boom', metadata: { exit: 2 } } }),
+    part('prt_B2', 'msg_B1', { type: 'tool', callID: 'c2', tool: 'bash', state: { status: 'completed', output: 'ok', metadata: { exit: 0 } } }),
+    status('idle'), ev('session.idle', {}), exit])
+  const s = await x.open(x.synth)
+  await s.send(turn('run'))
+  await until(() => ends(x.events).length)
+  const endedTools = x.events.filter((e) => e.t === 'tool' && e.phase === 'end') as Extract<ProviderEvent, { t: 'tool' }>[]
+  assert.deepEqual([endedTools[0]?.ok, endedTools[0]?.output], [false, 'Exit code 2\nboom'])
+  assert.deepEqual([endedTools[1]?.ok, endedTools[1]?.output], [true, 'ok'])
 })

@@ -1,6 +1,7 @@
 // The sidebar: brand with back/forward, search row with actions, PROJETOS tree with monograms & pointer drag, provider status strip and icon footer.
 import { useEffect, useRef, useState, useSyncExternalStore, type MouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { drafts } from '../../shared/chat/drafts.js'
+import { friendlyStep } from '../../shared/chat/rows.js'
 import type { Key } from '../../shared/i18n/index.js'
 import type { AgentView, ConversationEntry, ConversationPrView, StateView } from '../../shared/views.js'
 import { inEditorOrTerminal, Pop } from './App.js'
@@ -1813,7 +1814,8 @@ function BotGroup({
   const newestConv = byNewest[0]
   const newestAt = newestConv?.lastMessageAt ?? null
   const role = persona.role || botTemplate(t, persona.template)?.role || t('bots.defaultRole')
-  const activeStep = convs.find((c) => !!c.activeTurn && c.lastStep)?.lastStep
+  const activeRaw = convs.find((c) => !!c.activeTurn && c.lastStep)?.lastStep
+  const activeStep = activeRaw ? friendlyStep(activeRaw, lang) : undefined
   const summary =
     waitingCount > 0 ? t('side.bot.waiting', { n: waitingCount })
     : workingCount > 0 ? (activeStep || t('side.bot.working', { n: workingCount }))
@@ -1967,7 +1969,7 @@ function WorkerRow({
   const status: Status | null = c.pendingAttention > 0 ? 'waiting' : c.activeTurn ? 'working' : c.lastTurn === 'failed' ? 'failed' : resting ? 'resting' : null
   const when = c.lastMessageAt ? ago(c.lastMessageAt, now, lang) : ''
   const text = draft?.text.trim()
-  const tip = [c.lastStep, c.worktree && `${c.worktree.branch} · ${c.worktree.path}`, text ? `${t('side.draft')} ${text}` : c.preview].filter(Boolean).join('\n')
+  const tip = [c.lastStep && friendlyStep(c.lastStep, lang), c.worktree && `${c.worktree.branch} · ${c.worktree.path}`, text ? `${t('side.draft')} ${text}` : c.preview].filter(Boolean).join('\n')
   const label = ch?.task || c.title || t('chat.newTitle')
   const showMore = !renaming && (hovered || menuOpen)
   return (

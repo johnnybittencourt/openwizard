@@ -609,6 +609,8 @@ const MIGRATIONS: (string | ((db: Db) => void))[] = [
    UPDATE kv SET value = json_remove(value, '$.attentionTtlMs') WHERE key = 'settings' AND json_extract(value, '$.attentionTtlMs') = 600000;`,
   // The bots a guest called with @ in a message that waits for the owner (ids, JSON).
   `ALTER TABLE share_requests ADD COLUMN mentions TEXT;`,
+  // Who else worked since a turn began, asked at every file change.
+  `CREATE INDEX turns_ended ON turns (ended_at);`,
 ]
 
 export const SCHEMA_VERSION = MIGRATIONS.length

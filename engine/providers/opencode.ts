@@ -13,7 +13,7 @@ import { freePort, killTree, lines, spawnCli, stderrTail } from '../procs.js'
 import { classify, failure } from '../failure.js'
 import { redact } from '../redact.js'
 import { sseLines } from './openai.js'
-import { answerList, CANCEL_NOTE, clip, outTail, questionViews } from './claude.js'
+import { answerList, CANCEL_NOTE, clip, outTail, questionViews, todoViews } from './claude.js'
 
 /** Production argv: our own port on loopback, never --pure (user plugins and hooks stay on). */
 export const opencodeServeArgs = (port: number): string[] => ['serve', '--port', String(port), '--hostname', '127.0.0.1']
@@ -87,7 +87,8 @@ function errorFailure(err: any): Failure | null {
 
 type Ev = { type: string; properties?: any; code?: number | null; signal?: string | null }
 // gone = no longer the server for its key (released or exited)
-type Server = { key: string; base: string; auth: string; proc: ChildProcess; tail: () => string; routes: Map<string, (e: Ev) => void>; refs: number; gone: boolean }
+type Server = { key: string; base: string; auth: string; proc: ChildProcess; tail: () => string; routes: Map<string, (e: Ev, kid?: boolean) => void>
+  kids: Map<string, string> /* a subagent's session -> the chat's */; refs: number; gone: boolean }
 const servers = new Map<string, Promise<Server>>()
 
 async function startServer(o: OpenOpts, key: string): Promise<Server> {
@@ -116,7 +117,7 @@ async function startServer(o: OpenOpts, key: string): Promise<Server> {
       if (got !== null && !attempt) continue
       throw failure('no_start', `opencode serve did not start on port ${port}: ${tail()}`)
     }
-    const s: Server = { key, base: `http://127.0.0.1:${port}`, auth, proc, tail, routes: new Map(), refs: 0, gone: false }
+    const s: Server = { key, base: `http://127.0.0.1:${port}`, auth, proc, tail, routes: new Map(), kids: new Map(), refs: 0, gone: false }
     const ctl = new AbortController()
     proc.once('exit', (code, signal) => {
       if (!s.gone) (s.gone = true), servers.delete(key)
@@ -137,8 +138,22 @@ async function startServer(o: OpenOpts, key: string): Promise<Server> {
       }
       // Only a session's own events are proof of life: the server's 10 s heartbeat must never keep a hung turn alive.
       const sid = e.properties?.sessionID
-      if (sid) s.routes.get(sid)?.(e)
-    }).catch(() => {}) // ponytail: a dropped /event with the server alive leaves the turn to the silence watchdog
+      if (!sid) return
+      const info = e.properties.info
+      if ((e.type === 'session.created' || e.type === 'session.updated') && info?.parentID) {
+        const root = s.routes.has(info.parentID) ? info.parentID : s.kids.get(info.parentID)
+        if (root) s.kids.set(sid, root)
+      }
+      const own = s.routes.get(sid)
+      if (own) own(e)
+      else s.routes.get(s.kids.get(sid) ?? '')?.(e, true)
+      if (e.type === 'session.deleted') s.kids.delete(sid)
+    }).catch(() => {}).then(() => { // no more events: whoever uses this server would hear nothing, so it ends (the turn is lost, not mute)
+      if (s.gone) return
+      s.gone = true
+      servers.delete(key)
+      killTree(proc)
+    })
     return s
   }
 }
@@ -205,7 +220,7 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
   }
   emit({ t: 'session', id: sid })
 
-  let turn: { stop: boolean; busy: boolean; acked: boolean } | null = null
+  let turn: { stop: boolean; busy: boolean; acked: boolean; overflow?: Failure } | null = null
   let drain: { done: Promise<void>; finish: () => void } | null = null
   let retired = false
   let closed = false
@@ -234,7 +249,8 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
     drain = { done, finish: () => (clearTimeout(t), (drain = null), finish()) }
   }
 
-  function onEvent(e: Ev) {
+  function onEvent(e: Ev, kid?: boolean) {
+    if (kid) return kidEvent(e)
     const p = e.properties ?? {}
     if (e.type === '$exit') {
       if (closed || !turn) return
@@ -249,7 +265,7 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
     switch (e.type) {
       case 'message.updated': {
         const m = p.info ?? {}
-        roles.set(m.id, m.role)
+        roles.set(m.id, m.role === 'assistant' && m.summary === true ? 'summary' : m.role)
         const k = m.tokens
         if (m.role === 'assistant' && m.time?.completed && k && !counted.has(m.id)) {
           counted.add(m.id)
@@ -289,36 +305,68 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
       }
       case 'session.idle':
         return idle()
+      case 'session.compacted':
+        turn.overflow = undefined
+        return emit({ t: 'signal' })
       case 'session.error': {
         const f = errorFailure(p.error)
+        if (f && p.error?.name === 'ContextOverflowError') {
+          turn.overflow = f
+          return emit({ t: 'signal' })
+        }
         return f ? end({ t: 'end', outcome: 'failed', failure: f }) : emit({ t: 'signal' })
       }
       case 'permission.asked':
       case 'permission.updated':
         if (p.tool?.callID) asked.set(String(p.id), String(p.tool.callID))
-        if (p.tool?.callID && serverOf(p) && !inputs.has(String(p.tool.callID))) {
-          // A server's tool: the ask comes a moment before the tool's input, and the card has to say what is asked.
-          early.set(String(p.tool.callID), p)
-          setTimeout(() => askLate(String(p.tool.callID)), 500).unref()
-          return emit({ t: 'signal' })
-        }
-        return emit(permission(p))
-      case 'question.asked': {
-        const qs = questionViews(p.questions, (q) => ({ multi: !!q.multiple }))
-        questions.set(String(p.id), qs)
-        return emit({ t: 'request', id: String(p.id), kind: 'question', summary: qs.map((q) => q.text).join('\n').slice(0, 400), questions: qs,
-          detail: { tool: 'question', input: { questions: p.questions } }, ...(p.tool?.callID ? { toolId: String(p.tool.callID) } : {}) })
-      }
+        return ask(p)
+      case 'question.asked':
+        return question(p)
+      case 'todo.updated':
+        return emit({ t: 'todos', items: todoViews(Array.isArray(p.todos) ? p.todos.filter((x: any) => x?.status !== 'cancelled') : []) })
       default:
         return emit({ t: 'signal' })
     }
+  }
+  /** A subagent's event: what it asks reaches the person, the rest is only proof of life. Its calls have no row here, so no request
+   *  names one; their inputs are kept under its own session (two sessions may use the same call id). */
+  function kidEvent(e: Ev) {
+    if (drain || !turn) return
+    const p = e.properties
+    const key = (call: unknown) => `${p.sessionID}/${call}`
+    if (e.type === 'permission.asked' || e.type === 'permission.updated')
+      return ask({ ...p, kid: true, ...(p.tool?.callID && { tool: { callID: key(p.tool.callID) } }) })
+    if (e.type === 'question.asked') return question({ ...p, tool: undefined })
+    const part = e.type === 'message.part.updated' && p.part?.type === 'tool' ? p.part : null
+    const input = part?.state?.input
+    if (input && typeof input === 'object' && Object.keys(input).length) inputs.set(key(part.callID), input)
+    if (part?.state?.status === 'running') askLate(key(part.callID))
+    emit({ t: 'signal' })
+  }
+  function ask(p: any) {
+    if (p.tool?.callID && mcpName(String(p.permission)) && !inputs.has(String(p.tool.callID))) {
+      // A server's tool: the ask comes a moment before the tool's input, and the card has to say what is asked.
+      early.set(String(p.tool.callID), p)
+      setTimeout(() => askLate(String(p.tool.callID)), 500).unref()
+      return emit({ t: 'signal' })
+    }
+    emit(permission(p))
+  }
+  function question(p: any) {
+    const qs = questionViews(p.questions, (q) => ({ multi: !!q.multiple }))
+    questions.set(String(p.id), qs)
+    emit({ t: 'request', id: String(p.id), kind: 'question', summary: qs.map((q) => q.text).join('\n').slice(0, 400), questions: qs,
+      detail: { tool: 'question', input: { questions: p.questions } }, ...(p.tool?.callID ? { toolId: String(p.tool.callID) } : {}) })
   }
   const askLate = (call: string) => {
     const p = early.get(call)
     if (early.delete(call)) emit(permission(p))
   }
-  /** The server a permission's tool belongs to. The longest name wins: a connector called "<ours>_browser" is never taken for ours. */
-  const serverOf = (p: any) => (o.mcp ?? []).filter((m) => String(p.permission).startsWith(toolPrefix(m.name))).sort((a, b) => b.name.length - a.name.length)[0]
+  /** A server's tool as every other AI names it, or undefined. The longest name wins: a connector called "<ours>_browser" is never taken for ours. */
+  const mcpName = (tool: string): string | undefined => {
+    const m = (o.mcp ?? []).filter((m) => tool.startsWith(toolPrefix(m.name))).sort((a, b) => b.name.length - a.name.length)[0]
+    return m && `mcp__${m.name}__${tool.slice(toolPrefix(m.name).length)}`
+  }
   /** The card must show exactly what will run: bash's patterns are the command split at its operators (`a && b` ->
    *  ['a', 'b']), so a bash ask shows metadata.command verbatim; patterns (one per line) only when it is missing. */
   function permission(p: any): ProviderEvent {
@@ -327,14 +375,14 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
     const cmd = perm === 'bash' && typeof p.metadata?.command === 'string' ? p.metadata.command : null
     const known = call && inputs.get(call)
     const what = cmd ?? (p.patterns ?? [p.pattern ?? p.title ?? '']).join('\n')
-    const server = serverOf(p)
+    const mcp = mcpName(perm)
     const always = Array.isArray(p.always) && p.always.length === 1 ? /^(.+) \*$/.exec(String(p.always[0])) : null
     return { t: 'request', id: String(p.id), kind: 'approval', summary: clip(`${perm}: ${what}`, 400),
       detail: { permission: perm, patterns: p.patterns, metadata: p.metadata,
         ...(cmd !== null ? { tool: 'bash', input: { ...(known && typeof known === 'object' ? known : {}), command: cmd }, ...(always && { starts: always[1]! }) }
-          : server ? { tool: `mcp__${server.name}__${perm.slice(toolPrefix(server.name).length)}`, input: known ?? {} }
+          : mcp ? { tool: mcp, input: known ?? {} }
             : shownAs(perm, p.metadata ?? {}, p.patterns, known)) },
-      ...(call ? { toolId: call } : {}) }
+      ...(call && !p.kid ? { toolId: call } : {}) }
   }
   function text(partId: string, delta: string) {
     const part = parts.get(partId)!
@@ -346,7 +394,8 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
   function tool(part: any) {
     const id = String(part.callID ?? part.id)
     const status = part.state?.status
-    const base = { id, name: String(part.tool), kind: toolKind(String(part.tool)), ...(part.state?.title ? { summary: String(part.state.title) } : {}) }
+    const mcp = mcpName(String(part.tool))
+    const base = { id, name: mcp ?? String(part.tool), kind: mcp ? 'mcp' as const : toolKind(String(part.tool)), ...(part.state?.title ? { summary: String(part.state.title) } : {}) }
     const input = part.state?.input
     const known = input && typeof input === 'object' && Object.keys(input).length ? { input } : null
     if (known) inputs.set(id, input)
@@ -357,14 +406,19 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
       const no = denied.delete(id)
       const off = cancelled.delete(id)
       const out = part.state.output ?? part.state.error
-      emit({ t: 'tool', phase: 'end', ...base, ...known, ok: status === 'completed', ...(typeof out === 'string' && out ? { output: outTail(out) } : {}),
+      const exit = base.kind === 'command' ? Number(part.state.metadata?.exit) || 0 : 0
+      const tail = typeof out === 'string' && out ? outTail(out) : ''
+      const output = exit ? (tail ? `Exit code ${exit}\n${tail}` : `Exit code ${exit}`) : tail
+      emit({ t: 'tool', phase: 'end', ...base, ...known, ok: status === 'completed' && !exit, ...(output ? { output } : {}),
         ...(no && !off && { denied: true as const }), ...(no && !outward.size && { undoOutward: true as const }) })
     }
     else if (!status) emit({ t: 'signal' })
   }
   function idle() {
     if (!turn?.busy) return emit({ t: 'signal' }) // an idle before our busy belongs to an earlier prompt
-    end({ t: 'end', outcome: turn.stop ? 'interrupted' : 'completed' })
+    if (turn.stop) return end({ t: 'end', outcome: 'interrupted' })
+    if (turn.overflow) return end({ t: 'end', outcome: 'failed', failure: turn.overflow })
+    end({ t: 'end', outcome: 'completed' })
   }
 
   srv.routes.set(sid, onEvent)
@@ -452,6 +506,7 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
       closed = true
       drain?.finish()
       srv.routes.delete(sid)
+      for (const [kid, root] of srv.kids) if (root === sid) srv.kids.delete(kid)
       if (!used && !srv.gone) await http('DELETE', `/session/${sid}`).catch(() => {}) // opened ahead, never written to
       release(srv)
     },

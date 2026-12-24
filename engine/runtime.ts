@@ -61,7 +61,7 @@ export class Coalescer {
 
 // In-memory state of the turn a live session is running (all times by Clock; shifted on a sleep jump).
 type Cur = { id: string; lastFrame: number; tools: Set<string>; typing?: Set<string> /* calls that type into a page */; reading?: Set<string> /* and that read its fields */; sendAt?: number; writtenAt?: number; ackedAt?: number; firstOut?: boolean
-  slowSent?: boolean; stopAt?: number; stallAt?: number; retry?: { n: number; since: number; failure: Failure }
+  slowSent?: boolean; stopAt?: number; stallAt?: number; retry?: { n: number; at: number /* of the last one */; failure: Failure }
   resetsAt?: number; waitAck?: (acked: boolean) => void; done?: boolean; quietSent?: boolean /* turn.quiet told, until a frame */
   parked?: number /* interrupt effect waiting on the ack */; start?: number /* startTurn effect waiting on open() or the write */
   before?: Promise<void> /* the checkpoint of before the write, saved: the later captures wait for it */
@@ -143,8 +143,16 @@ export function createRuntime(d: RuntimeDeps): Runtime {
 
   // --- live sessions ---------------------------------------------------------------------------
 
-  const openCli = (a: ProviderAdapter, provider: ProviderId, o: OpenOpts, on: (ev: ProviderEvent) => void) =>
-    a.open({ ...o, bin: d.bins?.[provider] ?? o.bin, env: d.env ?? o.env, secrets: knownSecrets }, on)
+  const closing = new Map<string, Promise<unknown>>()
+  const openCli = (a: ProviderAdapter, provider: ProviderId, o: OpenOpts, on: (ev: ProviderEvent) => void): Promise<ProviderSession> => {
+    const start = () => a.open({ ...o, bin: d.bins?.[provider] ?? o.bin, env: d.env ?? o.env, secrets: knownSecrets }, on)
+    const old = closing.get(o.sessionRowId)
+    if (!old) return start()
+    return old.then(() => {
+      if (stopped) throw failure('no_start', 'closing')
+      return start()
+    })
+  }
 
   const closeAfter = (p: ProviderId) => Math.min(d.settings().idleCloseMs, d.adapters[p]?.caps.process === 'per_folder_level' ? MS.serverIdle : Infinity)
 
@@ -217,7 +225,11 @@ export function createRuntime(d: RuntimeDeps): Runtime {
     l.text.cancel()
     l.state = 'closing'
     if (live.get(l.sid) === l) live.delete(l.sid)
-    void l.session?.close().catch(noop)
+    const p = l.session?.close().catch(noop)
+    if (p) {
+      closing.set(l.sid, p)
+      void p.finally(() => { if (closing.get(l.sid) === p) closing.delete(l.sid) })
+    }
   }
   function lostNow(l: Live, c: Cur, reason: 'exit' | 'ack_timeout' | 'killed', stderrTail = '') {
     l.text.flush()
@@ -253,6 +265,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
     if (raw.t === 'wake') return c ? undefined : wakeUp(l, raw.what) // a turn is opening: that run is told in it
     if (raw.t === 'finished') return facts.finished(l.sid, redact(raw.what), raw.failed)
     if (!c) return
+    if (raw.t === 'text' || raw.t === 'tool' || raw.t === 'usage') c.retry = undefined // working again
     if (raw.t === 'text') {
       c.firstOut = true
       return l.text.push(raw.delta)
@@ -277,6 +290,8 @@ export function createRuntime(d: RuntimeDeps): Runtime {
         return facts.todos(c.id, e.items)
       case 'steerRefused':
         return facts.steerRefused(c.id, e.deliveryIds)
+      case 'retract':
+        return facts.retract?.(c.id, e.text)
       case 'request':
         // Never once the turn is stopping: that request goes on to the store, which refuses it.
         if (e.kind === 'approval' && one(`SELECT 1 FROM turns WHERE id = ? AND state IN ('starting','running')`, c.id)
@@ -288,9 +303,9 @@ export function createRuntime(d: RuntimeDeps): Runtime {
       case 'limitInfo':
         if (e.status === 'rejected') c.resetsAt = e.resetsAt
         return
-      case 'retrying': { // quota: give up now; otherwise 3 attempts or the window (tick)
+      case 'retrying': { // quota: give up now; otherwise 3 attempts in a row, or the window with nothing after it (tick)
         if (e.failure.class === 'limit' || e.failure.class === 'billing') return endNow(l, c, e.failure)
-        c.retry = { n: (c.retry?.n ?? 0) + 1, since: c.retry?.since ?? now, failure: e.failure }
+        c.retry = { n: (c.retry?.n ?? 0) + 1, at: now, failure: e.failure }
         if (c.retry.n >= MAX.retrying) endNow(l, c, e.failure)
         return
       }
@@ -300,7 +315,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
         if (c.stallAt !== undefined && outcome !== 'completed') // our watchdog stopped it: the provider's truth still wins on success
           outcome = 'failed', failure = { class: 'stalled', message: '', source: 'status' }
         if (outcome === 'failed') failure ??= { class: 'other', message: '', source: 'status' }
-        if (failure?.class === 'limit' && failure.resetsAt === undefined && c.resetsAt !== undefined) failure = { ...failure, resetsAt: c.resetsAt }
+        if (failure?.class === 'limit' && c.resetsAt !== undefined && (failure.resetsAt === undefined || c.resetsAt > now)) failure = { ...failure, resetsAt: c.resetsAt }
         facts.ended(c.id, { outcome, failure, reason: c.stallAt !== undefined && outcome === 'failed' ? 'stalled' : undefined,
           permissionDenials: e.permissionDenials, notice: e.notice, summary: e.summary })
         finish(l, c)
@@ -505,7 +520,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
         c.lastFrame += gap
         if (c.quietSent && !c.done) facts.quiet(c.id, c.lastFrame) // the shown time never counts the sleep
         for (const k of ['sendAt', 'writtenAt', 'ackedAt', 'stopAt', 'stallAt'] as const) if (c[k] !== undefined) c[k] += gap
-        if (c.retry) c.retry.since += gap
+        if (c.retry) c.retry.at += gap
       }
     }
     lastTick = now
@@ -555,7 +570,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
       c.slowSent = true
       facts.slow(c.id)
     }
-    if (c.retry && now - c.retry.since >= MS.retryingWindow) return endNow(l, c, c.retry.failure)
+    if (c.retry && c.lastFrame <= c.retry.at && now - c.retry.at >= MS.retryingWindow) return endNow(l, c, c.retry.failure)
     if (t.state !== 'running') return
     if (one(`SELECT 1 FROM attention WHERE turn_id = ? AND state = 'pending'`, c.id)) return void (c.lastFrame = now) // waiting on the person
     const answered = one<{ at: number | null }>(`SELECT max(closed_at) at FROM attention WHERE turn_id = ?`, c.id)?.at

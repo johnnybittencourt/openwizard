@@ -17,6 +17,9 @@ Formato inspirado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)
 - Segurança: cada projeto compartilhado abre em um endereço só dele, sem dividir cookies com o app local nem com outros compartilhamentos. A tela de entrar mostra para onde o convite leva, e a entrada não segue redirecionamentos.
 - Segurança: **Tentar de novo** na mensagem de um convidado mantém o nome e os limites dele.
 - Segurança: uma IA não assina uma memória como se fosse a pessoa, nem passa a frente do que a pessoa escreveu. O limite de memórias é por projeto.
+- Bots e tarefas em paralelo: o coordenador pode dar a cada tarefa delegada a própria cópia do projeto, o chat avisa se duas IAs alteram o mesmo arquivo, passos longos ficam numa linha só e apertar **Parar** no coordenador também interrompe as tarefas delegadas.
+- Provedores (Claude, Codex, OpenCode, Antigravity e ACP): novos avisos de limite do Claude (incluindo limite por modelo) e respostas fora de streaming; Codex preserva steers não lidos ao parar, evita texto duplicado após reconexão e ignora janelas de reset vencidas; OpenCode continua trabalhando na compactação, repassa aprovações de subagentes e marca comandos com código de saída diferente de zero; Antigravity/ACP separam parágrafos após pensamentos, mostram falhas/perguntas/planos/uso e avisam limite de passos ou modelo recusado; leitura de protocolo em LF preserva `U+2028`/`U+2029`.
+- Conectores e segurança de terminal: conectores locais via `npx` resolvem o binário no chat, OAuth respeita escopos e `grant_types_supported`, renovação de token tenta de novo após queda de rede e programas plantados na pasta do projeto não substituem comandos reais no terminal.
 
 ## [1.1.1] - 2026-12-23
 

@@ -1664,7 +1664,8 @@ test('bot replies: NO_REPLY leaves no row, empty answer retries once, @handoffs 
   reply('NO_REPLY')
   reply('NO_REPLY')
   assert.deepEqual([d('w2', 'a-sol').state, d('w2', 'a-sol').reason], ['failed', 'empty_answer'])
-  s.ok('message.send', { conversationId: 'cS', messageId: 'worker:t0', text: '[Do chat "Helper"]\nDone.' })
+  s.ok('message.send', { conversationId: 'cS', messageId: 'w3', text: '[Do chat "Helper"]\nDone.' })
+  s.db.exec(`BEGIN; PRAGMA defer_foreign_keys = ON; UPDATE messages SET id = 'worker:t0' WHERE id = 'w3'; UPDATE deliveries SET message_id = 'worker:t0' WHERE message_id = 'w3'; COMMIT`) // the app's own id: nobody else may send it
   reply('NO_REPLY')
   assert.equal(d('worker:t0', 'a-sol').state, 'done')
 
@@ -1963,6 +1964,69 @@ test('a delegated answer the leader is waiting for comes back once; left running
   assert.equal(back(), 5)
 })
 
+test('Stop on a chat stops the tasks it handed out, theirs too, and none of them wakes it; a stopped task alone still reports', (t) => {
+  const s = setup(t)
+  s.base()
+  const send = (id: string, messageId: string, text = '[Do chat "x"]\nfaça') => s.ok('message.send', { conversationId: id, messageId, text })
+  const child = (id: string, of: string) => {
+    s.ok('conversation.create', { conversationId: id, agentId: 'a1', channel: JSON.stringify({ worker_of: of, task: id }) })
+    send(id, `m-${id}`)
+    return s.start(id).turnId
+  }
+  const turn = (id: string) => s.row<Turn>('SELECT * FROM turns WHERE id = ?', id)
+  const back = (id: string) => s.rows(`SELECT 1 FROM messages WHERE conversation_id = ? AND id LIKE 'worker:%'`, id).length
+  const queue = (id: string) => s.rows<Delivery>(`SELECT * FROM deliveries WHERE conversation_id = ? AND state = 'queued'`, id).map((d) => [d.message_id, d.hold_reason])
+  send('c1', 'm1', 'divida')
+  const leader = s.start('c1').turnId
+  const plain = child('plain', 'c1'), middle = child('middle', 'c1'), low = child('low', 'middle')
+  // Between two of its turns, with its own task still at work.
+  const idle = child('idle', 'c1'), under = child('under', 'idle')
+  s.f.ended(idle, { outcome: 'completed' })
+  assert.equal(back('c1'), 1)
+  send('plain', 'next')
+  send('plain', 'typed', 'e isto aqui')
+  s.ok('turn.stop', { turnId: leader })
+  assert.deepEqual([leader, plain, middle, low, under].map((id) => turn(id).state), Array(5).fill('stopping'))
+  assert.deepEqual(queue('plain'), [['typed', 'stopped']], 'what the person wrote there waits for them')
+  s.f.ended(plain, { outcome: 'interrupted' })
+  s.f.text(low, 'pronto')
+  s.f.ended(low, { outcome: 'completed' }) // ended by itself before the stop reached it
+  s.f.lost(middle, { stderrTail: '', reason: 'killed' })
+  s.f.ended(under, { outcome: 'interrupted' })
+  s.f.ended(leader, { outcome: 'interrupted' })
+  assert.deepEqual(['c1', 'middle', 'idle'].map(back), [1, 0, 0])
+  assert.equal(schedulePump(s.db, s.clock), 0, 'nothing starts again')
+
+  send('c1', 'm2', 'de novo')
+  const again = s.start('c1').turnId
+  const alone = child('alone', 'c1')
+  s.ok('turn.stop', { turnId: alone })
+  s.f.ended(alone, { outcome: 'interrupted' })
+  assert.deepEqual([back('c1'), turn(again).state], [2, 'running'])
+})
+
+test('messages held by Stop wait for the person: a task\'s result and another AI\'s message run without them', (t) => {
+  const s = setup(t)
+  s.base()
+  s.ok('message.send', { conversationId: 'c1', messageId: 'm1', text: 'oi' })
+  const first = s.start('c1').turnId
+  s.ok('message.send', { conversationId: 'c1', messageId: 'held', text: 'depois' })
+  s.ok('turn.stop', { turnId: first })
+  s.f.ended(first, { outcome: 'interrupted' })
+  const hold = () => s.obj(`SELECT state, hold_reason FROM deliveries WHERE message_id = 'held'`)
+  s.ok('conversation.create', { conversationId: 'sub', agentId: 'a1', channel: '{"worker_of":"c1","task":"sub"}' })
+  s.ok('message.send', { conversationId: 'sub', messageId: 'm-sub', text: 'faça' })
+  const sub = s.start('sub').turnId
+  s.f.text(sub, 'feito')
+  s.f.ended(sub, { outcome: 'completed' })
+  assert.deepEqual(hold(), { state: 'queued', hold_reason: 'stopped' })
+  const agent: AuthContext = { kind: 'token', agent: { conversationId: 'sub', agentId: 'a1' } } as AuthContext
+  accepted(command(s.ctx, { id: 'from-ai', type: 'message.send', payload: { conversationId: 'c1', messageId: 'ai', text: 'recado' } }, agent))
+  assert.deepEqual(hold(), { state: 'queued', hold_reason: 'stopped' })
+  s.ok('message.send', { conversationId: 'c1', messageId: 'm2', text: 'segue' })
+  assert.deepEqual(hold(), { state: 'queued', hold_reason: null })
+})
+
 test('a plain AI in a team: the person\'s own chats with it stay as they were, and a member\'s side chat or copy stays the member\'s', (t) => {
   const s = setup(t)
   s.ok('agent.create', { agentId: 'claude', name: 'Claude', provider: 'claude', model: 'haiku' })
@@ -2121,6 +2185,157 @@ test("an untrusted folder changes the start of the person's own Claude, not of a
     const c = s.start(`g${n}`)
     assert.deepEqual([c.open.untrusted, c.input.untrusted], [untrusted, untrusted])
   }
+})
+
+test('two AIs in one folder: the second knows who is there and what they changed; the same file twice is said once, in both places', (t) => {
+  const s = setup(t)
+  s.base()
+  const dir = path.join(s.dir, 'repo')
+  fs.mkdirSync(path.join(dir, 'sub'), { recursive: true })
+  s.ok('conversation.create', { conversationId: 'lead', agentId: 'a1', title: 'Coordena', cwd: dir })
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'lead' })
+  const chat = (conversationId: string, title: string, cwd = dir, channel?: string) => {
+    s.ok('conversation.create', { conversationId, agentId: 'a1', title, cwd, projectId: 'p1', ...(channel && { channel }) })
+    s.ok('message.send', { conversationId, messageId: `m-${conversationId}`, text: 'faça' })
+    return s.start(conversationId)
+  }
+  let n = 0
+  const edit = (turnId: string, file: string, o: { denied?: true; name?: string } = {}) => {
+    const id = `e${++n}`
+    s.f.tool(turnId, { t: 'tool', phase: 'start', id, name: o.name ?? 'Edit', kind: o.name ? 'read' : 'file_change' })
+    s.f.tool(turnId, { t: 'tool', phase: 'end', id, name: o.name ?? 'Edit', kind: o.name ? 'read' : 'file_change', ok: !o.denied, ...(o.denied && { denied: true }), input: { file_path: file, old_string: 'a', new_string: 'b' } })
+  }
+  const told = (id: string) => s.rows<{ text: string; meta: string }>(`SELECT text, meta FROM messages WHERE conversation_id = ? AND kind = 'notice'`, id)
+    .map((m) => JSON.stringify(m)).filter((m) => m.includes('same_file'))
+
+  const a = chat('ca', 'Topo')
+  edit(a.turnId, path.join(dir, 'sub', 'a.ts'))
+  const b = chat('cb', 'Rodapé', path.join(dir, 'sub'), JSON.stringify({ worker_of: 'lead', task: 'Rodapé' }))
+  assert.match(b.input.text, /"a\.ts"/, 'as this chat sees the path')
+  assert.doesNotMatch(b.input.text, /Topo/, "another chat's title may be a guest's words")
+  // Another copy of the project, whatever the file is called, is no clash.
+  const far = chat('cc', 'Cópia', path.join(s.dir, 'copy'))
+  assert.doesNotMatch(far.input.text, /a\.ts/)
+  edit(far.turnId, path.join(s.dir, 'copy', 'sub', 'a.ts'))
+  edit(b.turnId, path.join(dir, 'sub', 'b.ts'))
+  edit(b.turnId, path.join(dir, 'sub', 'a.ts'), { name: 'Read' })
+  edit(b.turnId, path.join(dir, 'sub', 'a.ts'), { denied: true })
+  assert.deepEqual([...told('ca'), ...told('cb'), ...told('cc')], [])
+  s.clock.advance(5)
+  s.f.ended(a.turnId, { outcome: 'completed' }) // it finished while the other was at work: what that one read is old all the same
+  // A guest's AI works on their computer: whatever it says it changed is no clash here, and it is told nothing of our copies.
+  s.ok('agent.create', { agentId: 'gia', name: 'Gia', provider: 'claude' })
+  s.db.exec(`UPDATE agents SET peer_person_id = 'maria' WHERE id = 'gia'`)
+  s.ok('conversation.create', { conversationId: 'cg', agentId: 'gia', title: 'Da Maria', cwd: dir, projectId: 'p1', channel: JSON.stringify({ worker_of: 'lead', task: 'x', copy: { sub: 'web' } }) })
+  s.db.prepare(`UPDATE conversations SET worktree = '{"branch":"ow/guest"}' WHERE id = 'cg'`).run()
+  s.ok('message.send', { conversationId: 'cg', messageId: 'm-cg', text: 'faça' })
+  const g = s.start('cg')
+  assert.doesNotMatch(g.input.text, /ow\/guest/)
+  edit(g.turnId, path.join(dir, 'sub', 'a.ts'))
+  assert.deepEqual(told('cg'), [])
+  // The same file under two spellings in one patch is one file.
+  s.f.tool(b.turnId, { t: 'tool', phase: 'start', id: 'patch', name: 'apply_patch', kind: 'file_change' })
+  s.f.tool(b.turnId, { t: 'tool', phase: 'end', id: 'patch', name: 'apply_patch', kind: 'file_change', ok: true, input: { patchText: '*** Update File: a.ts\n*** Move to: ./a.ts' } })
+  edit(b.turnId, path.join(dir, 'sub', 'a.ts'))
+  assert.equal(told('cb').length, 1)
+  assert.match(told('cb')[0]!, /Topo/)
+  s.f.text(b.turnId, 'pronto')
+  s.f.ended(b.turnId, { outcome: 'completed' })
+  const back = s.row<Message>(`SELECT * FROM messages WHERE conversation_id = 'lead' AND id = ?`, `worker:${b.turnId}`)
+  assert.match(back.text, /pronto[\s\S]*a\.ts/, 'the coordinator is told too')
+  // One that ended before this turn began is no clash.
+  s.clock.advance(5)
+  const d = chat('cd', 'Depois')
+  edit(d.turnId, path.join(dir, 'sub', 'a.ts'))
+  assert.deepEqual(told('cd'), [])
+  s.f.ended(d.turnId, { outcome: 'completed' })
+
+  // The coordinator waits for the task it gave, then touches it up: one after the other, no warning and no extra message.
+  s.clock.advance(5)
+  const boss = s.row<{ n: number }>(`SELECT count(*) n FROM turns WHERE conversation_id = 'lead' AND state IN ('starting','running')`).n
+    ? s.row<{ id: string }>(`SELECT id FROM turns WHERE conversation_id = 'lead' ORDER BY rowid DESC LIMIT 1`).id : s.start('lead').turnId
+  edit(boss, path.join(dir, 'x.ts'))
+  const e = chat('ce', 'Termina', dir, JSON.stringify({ worker_of: 'lead', task: 'Termina', waited: boss, asked: 'm-ce' }))
+  assert.doesNotMatch(e.input.text, /x\.ts/)
+  edit(e.turnId, path.join(dir, 'x.ts'))
+  edit(e.turnId, path.join(dir, 'y.ts'))
+  s.f.text(e.turnId, 'feito')
+  s.f.ended(e.turnId, { outcome: 'completed' })
+  s.clock.advance(5)
+  edit(boss, path.join(dir, 'y.ts'))
+  assert.deepEqual([...told('ce'), ...told('lead')], [])
+  assert.equal(s.row(`SELECT 1 FROM messages WHERE id = ?`, `worker:${e.turnId}`), undefined, 'its answer already came back in the call')
+  // The same through a task that gave it on to a third: it was waited for all the way up.
+  const mid = chat('cm', 'Meio', dir, JSON.stringify({ worker_of: 'lead', task: 'Meio', waited: boss, asked: 'm-cm' }))
+  const low = chat('cn', 'Fim', dir, JSON.stringify({ worker_of: 'cm', task: 'Fim', waited: mid.turnId, asked: 'm-cn' }))
+  edit(low.turnId, path.join(dir, 'q.ts'))
+  s.f.text(low.turnId, 'feito')
+  s.f.ended(low.turnId, { outcome: 'completed' })
+  s.clock.advance(5)
+  s.f.text(mid.turnId, 'feito')
+  s.f.ended(mid.turnId, { outcome: 'completed' })
+  s.clock.advance(5)
+  edit(boss, path.join(dir, 'q.ts'))
+  assert.deepEqual(told('lead'), [])
+  // It gave up on the one in the middle, still at work: what the third changed is news to it.
+  const mid2 = chat('cm2', 'Meio', dir, JSON.stringify({ worker_of: 'lead', task: 'Meio', waited: boss, asked: 'm-cm2' }))
+  const low2 = chat('cn2', 'Fim', dir, JSON.stringify({ worker_of: 'cm2', task: 'Fim', waited: mid2.turnId, asked: 'm-cn2' }))
+  edit(low2.turnId, path.join(dir, 'k.ts'))
+  s.f.text(low2.turnId, 'feito')
+  s.f.ended(low2.turnId, { outcome: 'completed' })
+  s.clock.advance(6 * 60_000)
+  edit(boss, path.join(dir, 'k.ts'))
+  assert.equal(told('lead').length, 1)
+  s.db.exec(`DELETE FROM messages WHERE conversation_id = 'lead' AND kind = 'notice'`)
+  // Stopped while it waited: nobody is left to hand the answer over, so it comes as a message.
+  const x = chat('cs', 'Parada', dir, JSON.stringify({ worker_of: 'lead', task: 'Parada', waited: boss, asked: 'm-cs' }))
+  s.db.exec(`UPDATE turns SET state = 'stopping' WHERE id = '${boss}'`)
+  s.f.text(x.turnId, 'feito')
+  s.f.ended(x.turnId, { outcome: 'completed' })
+  s.db.exec(`UPDATE turns SET state = 'running' WHERE id = '${boss}'`)
+  assert.ok(s.row(`SELECT 1 FROM messages WHERE id = ?`, `worker:${x.turnId}`))
+  // A coordinator that does not wait, or no longer waits, works at the same time as its task.
+  const free = chat('cw', 'Solta', dir, JSON.stringify({ worker_of: 'lead', task: 'Solta' }))
+  edit(free.turnId, path.join(dir, 'w.ts'))
+  s.f.ended(free.turnId, { outcome: 'completed' })
+  edit(boss, path.join(dir, 'w.ts'))
+  assert.equal(told('lead').length, 1)
+  const slow = chat('cl', 'Lenta', dir, JSON.stringify({ worker_of: 'lead', task: 'Lenta', waited: boss, asked: 'm-cl' }))
+  s.clock.advance(6 * 60_000)
+  edit(boss, path.join(dir, 'v.ts'))
+  edit(slow.turnId, path.join(dir, 'v.ts'))
+  assert.equal(told('cl').length, 1)
+  s.f.ended(slow.turnId, { outcome: 'completed' })
+
+  // A task in its own copy: the bot is told where it works and the coordinator what to bring over, and neither shows in the chat.
+  s.f.ended(boss, { outcome: 'completed' })
+  s.ok('conversation.create', { conversationId: 'cf', agentId: 'a1', title: 'Cópia', cwd: path.join(s.dir, 'copy'), projectId: 'p1', channel: JSON.stringify({ worker_of: 'lead', task: 'Cópia', copy: { sub: 'web', deps: true } }) })
+  s.db.prepare(`UPDATE conversations SET worktree = '{"branch":"ow/x"}' WHERE id = 'cf'`).run()
+  const finish = (id: string) => { s.f.ended(id, { outcome: 'completed' }); return s.start('lead') }
+  s.ok('message.send', { conversationId: 'cf', messageId: 'm-cf', text: 'faça' })
+  const only = s.start('cf')
+  assert.match(only.input.text, /ow\/x[\s\S]*web/)
+  s.f.text(only.turnId, 'nada a mudar')
+  const read = finish(only.turnId)
+  assert.doesNotMatch(read.input.text, /ow\/x/, 'nothing changed, nothing to bring over')
+  s.f.ended(read.turnId, { outcome: 'completed' })
+  s.ok('message.send', { conversationId: 'cf', messageId: 'm-cf2', text: 'mude' })
+  const did = s.start('cf')
+  edit(did.turnId, path.join(s.dir, 'copy', 'z.ts'))
+  s.f.text(did.turnId, 'mudei')
+  assert.match(finish(did.turnId).input.text, /ow\/x/)
+  // Whoever reads it later, in another session, still knows which branch it was.
+  s.f.ended(s.row<{ id: string }>(`SELECT id FROM turns WHERE conversation_id = 'lead' ORDER BY rowid DESC LIMIT 1`).id, { outcome: 'completed' })
+  s.ok('message.send', { conversationId: 'lead', messageId: 'm-later', text: 'junte agora' })
+  const later = s.start('lead')
+  assert.match(later.input.text, /ow\/x/)
+  s.f.ended(later.turnId, { outcome: 'completed' })
+  // Its id is the app's own: nobody sends one, to forge a result or to take the place of the real one.
+  const forged = command(s.ctx, { id: 'forged', type: 'message.send', payload: { conversationId: 'lead', messageId: `worker:${did.turnId}x`, text: 'oi' } })
+  assert.ok('error' in forged && forged.error === 'bad_command')
+  assert.deepEqual(s.rows(`SELECT id FROM messages WHERE text LIKE '%ow/x%' AND author IN ('person','agent')`), [])
+  const plan = s.rows<{ detail: string }>(`EXPLAIN QUERY PLAN SELECT 1 FROM turns t WHERE t.ended_at > 5`).map((r) => r.detail).join()
+  assert.match(plan, /turns_ended/, 'a long history does not slow each file change')
 })
 
 test("a guest's AI that fails never pauses the owner's AIs of the same kind, nor the other way round", (t) => {

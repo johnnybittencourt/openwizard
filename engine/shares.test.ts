@@ -621,6 +621,97 @@ test('peer mode: her own app links its AIs; turns run there (at ask, in its own 
   assert.equal(bad.status, 401, 'a bad token never opens a link')
 })
 
+test('peer mode: an upload that fails while the link is up ends the running turn at once, and the link comes back', async (t) => {
+  const s = await setup(t)
+  await s.world()
+  const g = await s.join(['chat'])
+  const link = JSON.parse((await s.as(g.cookie)('POST', '/api/share/peer-code', {})).body)
+  const herDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'engine-peer-')))
+  const herDb = openDb(path.join(herDir, 'engine.db'))
+  const herCtx: StoreCtx = { db: herDb, clock: s.clock, env: {}, chatsDir: path.join(herDir, 'chats'), settings: () => DEFAULT_SETTINGS,
+    caps: () => undefined, bin: () => undefined, closing: () => false }
+  command(herCtx, { id: 'h1', type: 'agent.create', payload: { agentId: 'b1', name: 'Bia', provider: 'claude' } })
+  let emit: (e: ProviderEvent) => void = () => {}
+  const ai: ProviderAdapter = { id: 'claude', caps: claude.caps, lends: true, async open(o, on) {
+    emit = on
+    return { spawned: { level: o.level }, async send() {}, async interrupt() {}, async answer() {}, async close() {} }
+  } }
+  let lose = false
+  const sizes: number[] = []
+  const client = createPeerClient({ db: herDb, clock: s.clock, dataDir: herDir, adapters: { claude: ai }, bin: () => undefined, env: {}, key: () => undefined,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/api/peer/reply')) {
+        sizes.push(JSON.parse(String(init?.body)).events.length)
+        if (lose) return void (lose = false), new Response('{}', { status: 502 })
+      }
+      return fetch(url, init)
+    } })
+  t.after(() => {
+    client.close()
+    herDb.close()
+    fs.rmSync(herDir, { recursive: true, force: true })
+  })
+  await client.add(String(link.url))
+  const agentId = `peer:${g.personId}:b1`
+  await until(() => s.hub.online(g.personId) && !!s.db.prepare('SELECT 1 FROM agents WHERE id = ?').get(agentId))
+  const events: ProviderEvent[] = []
+  await s.hub.adapterFor(agentId)!.open({ sessionRowId: 's1', started: false, cwd: '/x', level: 'ask', systemPrompt: '', env: {},
+    bin: { command: 'claude', args: [] }, secrets: new Set() }, (e) => events.push(e))
+  // More than the host takes in one go: nothing is cut.
+  for (let i = 0; i < 2_500; i++) emit({ t: 'text', delta: 'a' })
+  await until(() => events.length >= 2_500)
+  assert.equal(Math.max(...sizes), 2_000)
+  events.length = 0
+  lose = true
+  emit({ t: 'end', outcome: 'completed' })
+  await until(() => events.length > 0)
+  assert.deepEqual(events.flatMap((e) => (e.t === 'end' ? [e.outcome, e.failure?.code] : [])), ['failed', 'peer_offline'])
+  await until(() => client.list()[0]?.state === 'online' && s.hub.online(g.personId))
+})
+
+test('peer mode: the link keeps trying while the host is away, more and more slowly; a refused one stops', async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'engine-peer-')))
+  const db = openDb(path.join(dir, 'engine.db'))
+  db.prepare(`INSERT INTO peer_links (id, base, token, title, person_name, created_at) VALUES ('l1', 'http://host', 'tok', 'Site', 'Maria', 0)`).run()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let away = true
+  let asked = 0
+  const client = createPeerClient({ db, clock: fixedClock(0), dataDir: dir, adapters: {}, bin: () => undefined, env: {}, key: () => undefined,
+    fetch: async (url) => {
+      if (!String(url).endsWith('/stream')) return new Response('{}')
+      asked++
+      if (away) throw new TypeError('fetch failed')
+      return new Response(new ReadableStream())
+    } })
+  t.after(() => {
+    client.close()
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)) }
+  await settle()
+  for (let i = 0; i < 12; i++) t.mock.timers.tick(300_000), await settle()
+  assert.equal(asked, 13)
+  t.mock.timers.tick(299_000)
+  await settle()
+  assert.equal(asked, 13, 'one small request every 5 minutes at most')
+  away = false
+  t.mock.timers.tick(1_000)
+  await settle()
+  assert.equal(client.list()[0]?.state, 'online', 'back by itself')
+
+  asked = 0
+  const again = createPeerClient({ db, clock: fixedClock(0), dataDir: dir, adapters: {}, bin: () => undefined, env: {}, key: () => undefined,
+    fetch: async () => (asked++, new Response('{}', { status: 401 })) })
+  await settle()
+  for (let i = 0; i < 5; i++) t.mock.timers.tick(300_000), await settle()
+  assert.equal(asked, 1)
+  again.connect('l1')
+  await settle()
+  assert.equal(asked, 2, 'the person may still ask')
+  again.close()
+})
+
 test('joining from the app: one invite joins with the share\'s scopes and links my AIs in the same step; leave and revoke forget it', async (t) => {
   const s = await setup(t)
   await s.world()

@@ -5,7 +5,7 @@ import { ptBR } from '../i18n/pt-BR.js'
 import type { pt } from '../i18n/e2/timeline.js'
 import { countsAsUnread, type AttentionView, type MessageView, type QueueItemView, type RewindView, type ToolVerb, type ToolView,
   type TurnSummaryView, type TurnView } from '../views.js'
-import { isNeutralTool } from './tools.js'
+import { isNeutralTool, stepLabel, toolVerb } from './tools.js'
 
 export type TlKey = keyof typeof pt
 export const tx = (lang: Lang, k: TlKey | Key, v?: Vars): string => format(lang, k as Key, v)
@@ -41,7 +41,6 @@ export type AiPick = { provider: string; model: string }
 const BLOCK_MS = 5 * 60_000
 const ACTIVE = new Set(['starting', 'running', 'stopping'])
 const EXPLORE = new Set<ToolVerb>(['read', 'search'])
-const LIGHT = new Set<ToolVerb>(['read', 'search', 'mcp', 'other']) // ponytail: edits/commands keep own rows (diffs, output)
 const ORDER: ToolVerb[] = ['read', 'search', 'edit', 'create', 'command', 'web', 'agent', 'other']
 const PRIO: ToolVerb[] = ['edit', 'command', 'read', 'search', 'create', 'web', 'agent', 'other']
 
@@ -93,28 +92,52 @@ export function sentence(counts: Partial<Record<ToolVerb, number>>, lang: Lang, 
 }
 
 /** "Explorando: 3 leituras, 2 buscas" (live) / "Explorou: …". */
-export function groupLabel(tools: ToolView[], lang: Lang): string {
+export function groupLabel(tools: ToolView[], lang: Lang, live = tools.some((t) => t.state === 'running')): string {
   const reads = tools.filter((t) => t.verb === 'read').length
   const searches = tools.length - reads
   const parts = [reads && tx(lang, 'tool.reads', { n: reads }), searches && tx(lang, 'tool.searches', { n: searches })].filter(Boolean) as string[]
-  return tx(lang, tools.some((t) => t.state === 'running') ? 'tool.exploring' : 'tool.explored', { list: list(lang, parts) })
+  return tx(lang, live ? 'tool.exploring' : 'tool.explored', { list: list(lang, parts) })
 }
 
-/** A run with connector/other tools: "Usando 3 ferramentas" live, else "Leu 1 arquivo e usou 3 ferramentas · 1,8 s". */
-function workLabel(tools: ToolView[], lang: Lang): string {
-  if (tools.every((t) => EXPLORE.has(t.verb))) return groupLabel(tools, lang)
-  if (tools.some((t) => t.state === 'running')) return tx(lang, 'tool.using', { n: tools.length })
+/** Another chat's message (`[Do chat "X"]\n…`): the source chat title and Markdown body; null for what a person typed. */
+export function fromChatMessage(raw: string): { chat: string; text: string } | null {
+  const m = /^\[Do chat "(.*)"\]\n/.exec(raw)
+  return m ? { chat: m[1]!, text: raw.slice(m[0].length) } : null
+}
+
+/** Friendly wording for a working task's step ("fileChange: loja.js" -> "Editando loja.js"); unknown tools keep their text. */
+export function friendlyStep(step: string, lang: Lang): string {
+  const i = step.indexOf(': ')
+  const name = i >= 0 ? step.slice(0, i) : step
+  const target = i >= 0 ? step.slice(i + 2).trim() : ''
+  const verb = toolVerb(name, 'other')
+  if (verb === 'other' || verb === 'mcp') return step
+  const word = tx(lang, `tool.running.${verb}`)
+  return target ? `${word} ${target}` : word
+}
+
+/** A run of steps: what it does now while live ("Rodando npm test · 14 passos"), else "Leu 1 arquivo e rodou 13 comandos · 1,8 s". */
+function workLabel(tools: ToolView[], lang: Lang, last: boolean /* the turn works and nothing came after: between two steps the line stays */): string {
+  const now = tools.findLast((t) => t.state === 'running') ?? (last ? tools.at(-1) : undefined)
+  if (tools.every((t) => EXPLORE.has(t.verb))) return groupLabel(tools, lang, !!now)
+  if (now) {
+    const v = now.verb === 'mcp' ? 'other' : now.verb
+    const what = v === 'other' ? stepLabel(now.name, now.target) : now.target ?? ''
+    return `${tx(lang, `tool.running.${v}`)} ${what}`.trim().slice(0, 160) + ` · ${tx(lang, 'tool.steps', { n: tools.length })}`
+  }
+  const denied = tools.filter((t) => t.state === 'denied').length
   const counts: Partial<Record<ToolVerb, number>> = {}
-  for (const t of tools) counts[t.verb] = (counts[t.verb] ?? 0) + 1
-  const s = sentence(counts, lang)
+  for (const t of tools) if (t.state !== 'denied') counts[t.verb] = (counts[t.verb] ?? 0) + 1
+  const s = sentence(counts, lang, denied)
   const ms = tools.reduce((a, t) => a + (t.endedAt ? t.endedAt - t.startedAt : 0), 0)
   return s.charAt(0).toUpperCase() + s.slice(1) + (ms >= 100 ? ` · ${toolDur(ms, lang)}` : '')
 }
 
 /** Text segments and tool rows interleaved by textAt; approvals after their tool; questions at their tool's place (that tool may
- *  be hidden); a steer right after the tool that was running when it was sent; >= 2 consecutive read/search/connector tools grouped. */
+ *  be hidden); a steer right after the tool that was running when it was sent; >= 2 consecutive tools are one row, however many a big task
+ *  runs. Delegated work keeps its own. */
 function items(turnId: string, text: string, all: ToolView[], tools: ToolView[], pending: AttentionView[], questions: AttentionView[],
-  steers: MessageView[], lang: Lang): Item[] {
+  steers: MessageView[], lang: Lang, active: boolean): Item[] {
   const raw: Item[] = []
   let pos = 0
   const addText = (to: number) => {
@@ -153,12 +176,12 @@ function items(turnId: string, text: string, all: ToolView[], tools: ToolView[],
     let j = i
     while (j < raw.length) {
       const r = raw[j]!
-      if (r.k !== 'tool' || !LIGHT.has(r.tool.verb)) break
+      if (r.k !== 'tool' || r.tool.verb === 'agent') break
       j++
     }
     if (j - i >= 2) {
       const g = raw.slice(i, j).map((r) => (r as Extract<Item, { k: 'tool' }>).tool)
-      out.push({ k: 'group', key: `${turnId}:g:${g[0]!.id}`, tools: g, label: workLabel(g, lang),
+      out.push({ k: 'group', key: `${turnId}:g:${g[0]!.id}`, tools: g, label: workLabel(g, lang, active && j === raw.length),
         failed: g.filter((t) => t.state === 'failed').length })
       i = j
     } else out.push(raw[i++]!)
@@ -377,5 +400,5 @@ function turnRow<P extends { messageId: string; at: number }>(c: RowsIn<P>, id: 
     // A check only for a turn that ended on its own; one cut by a stop or a steer says so (none after a failed or refused step).
     mark: !foldable ? null : partial ? 'partial' : sum.state !== 'completed' ? (sum.endReason === 'steered' ? 'restarted' : 'stopped') : sum.failed || sum.denied ? null : 'done',
     items: folded || loading ? [...kept, ...tail]
-      : items(id, text, all ?? [], tools, pending.filter((a) => a.kind !== 'question'), questions, steers, o.lang) }
+      : items(id, text, all ?? [], tools, pending.filter((a) => a.kind !== 'question'), questions, steers, o.lang, active) }
 }

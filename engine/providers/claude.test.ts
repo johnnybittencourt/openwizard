@@ -462,3 +462,27 @@ test('conversation.agent switches an idle conversation to another agent and hand
     assert.equal(s[1]!.argv[s[1]!.argv.indexOf('--model') + 1], 'opus')
   })
 })
+
+test('a non-streaming Claude reply that arrives whole in result is emitted instead of discarded', async () => {
+  const { s, events, ended } = await openOn(script([
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'Whole answer.' }] } },
+    { type: 'result', subtype: 'success', is_error: false, result: 'Whole answer.', usage: { input_tokens: 10, output_tokens: 4 } },
+  ]))
+  await s.send(turn('hi'))
+  await ended()
+  const texts = events.filter((e) => e.t === 'text').map((e) => (e as Extract<ProviderEvent, { t: 'text' }>).delta).join('')
+  assert.equal(texts, 'Whole answer.')
+  assert.ok(events.some((e) => e.t === 'end' && e.outcome === 'completed'))
+  await s.close()
+
+  // Streamed text before a tool followed by an unstreamed final result emits both separated by a blank line.
+  const r2 = await openOn(script([
+    { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'I will look.' } } },
+    { type: 'result', subtype: 'success', is_error: false, result: 'Done.', usage: { input_tokens: 10, output_tokens: 4 } },
+  ]))
+  await r2.s.send(turn('hi'))
+  await r2.ended()
+  const texts2 = r2.events.filter((e) => e.t === 'text').map((e) => (e as Extract<ProviderEvent, { t: 'text' }>).delta).join('')
+  assert.equal(texts2, 'I will look.\n\nDone.')
+  await r2.s.close()
+})

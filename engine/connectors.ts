@@ -627,9 +627,21 @@ export function connectorsForProject(
       }
       const env = { ...(s?.env ?? {}) }
       registerKnownSecrets(Object.values(env))
-      // Same fallback as Testar: no node on PATH runs the script on our own runtime.
-      const bin = c.command === 'node' ? resolveConnectorBin('node', c.args ?? []) : { command: c.command, args: c.args ?? [] }
-      out.push({ name: connectorMcpName(label, used), command: bin.command, args: bin.args, env: { ...bin.env, ...env } })
+      // Same resolution as Testar: resolve absolute binary (including npx/node outside PATH), unless it fell back to cmd.exe /d /c.
+      const resolved = resolveConnectorBin(c.command, c.args ?? [])
+      const comspec = (process.env.ComSpec ?? 'cmd.exe').toLowerCase()
+      const shellFallback = (resolved.command.toLowerCase() === comspec || resolved.command.toLowerCase().endsWith('\\cmd.exe'))
+        && resolved.args[0]?.toLowerCase() === '/d' && resolved.args[1]?.toLowerCase() === '/c'
+      const bin = shellFallback ? { command: c.command, args: c.args ?? [], env: undefined } : resolved
+      const extraEnv: Record<string, string> = { ...(bin.env ?? {}) }
+      if (path.isAbsolute(bin.command)) {
+        const dir = path.dirname(bin.command)
+        const normDir = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p).replace(/[\\/]+$/, '')
+        const curPath = process.env.PATH ?? ''
+        const parts = curPath.split(path.delimiter).map(normDir)
+        if (!parts.includes(normDir(dir))) extraEnv.PATH = curPath ? `${dir}${path.delimiter}${curPath}` : dir
+      }
+      out.push({ name: connectorMcpName(label, used), command: bin.command, args: bin.args, env: { ...extraEnv, ...env } })
     } else {
       if (!c.url) continue
       const headers = { ...(s?.headers ?? {}) }

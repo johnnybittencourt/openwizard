@@ -40,11 +40,14 @@ import { systemClock } from './clock.js'
 import { onCommit, tx } from './db.js'
 import { CAPS, readAgentChanges } from './diff.js'
 import { isHiddenPath, MAX_NOTEPAD, readNotepad, resolveProjectRoot, writeNotepad } from './explorer.js'
-import { DEFAULT_SETTINGS, MS, KV, type Agent, type Attention, type Conversation, type Level, type Message, type Settings, type Turn } from './model.js'
+import { ACTIVE_TURN, DEFAULT_SETTINGS, MS, KV, type Agent, type Attention, type Conversation, type Level, type Message, type Settings, type Turn } from './model.js'
 import { redact } from './redact.js'
 import { ACTIVE, attentionView, callerTurn, conv, emit, getAgent, getConv, getPersonalTeam, getProject, insert, isObj, kvGet, many, one, within } from './rows.js'
-import { answeredAhead } from './store.js'
+import { answeredAhead, guestOfAgent } from './store.js'
 import { say } from './say.js'
+import { gitOut } from './git.js'
+import { create as createWorktree, discard } from './worktree.js'
+import { format } from '../shared/i18n/index.js'
 
 export function conversationLevel(c: RouteCtx, conversationId: string, agentId: string): Level {
   const turn = callerTurn(c.db, c.caller, conversationId)
@@ -243,6 +246,23 @@ function execCommand(c: RouteCtx, type: string, payload: Record<string, unknown>
   }
   const code = 'receipt' in res ? (res.receipt.error?.code ?? 'failed') : res.error
   return { ok: false, error: code }
+}
+
+type Copy = { cwd: string; branch: string; base: string; deps: boolean; dirty: boolean; sub: string; made?: string }
+/** A delegated task's own copy of the project (git worktree), from where the coordinator's folder is now; else why there is none. */
+async function ownCopy(c: RouteCtx, me: Conversation, conversationId: string, title: string): Promise<Copy | string> {
+  const folder = me.project_id && getProject(c.db, me.project_id)?.folder
+  if (!folder) return 'not_repo'
+  const ask = async (cwd: string, ...args: string[]) => { const r = await gitOut(c, cwd, args); return r.code === 0 ? r.out.trim() : '' }
+  const name = await ask(me.cwd, 'symbolic-ref', '-q', '--short', 'HEAD')
+  const on = /^[\w.][\w./@+-]*$/.test(name) ? name : await ask(me.cwd, 'rev-parse', '-q', '--verify', 'HEAD^{commit}')
+  // No helper AI to name the branch, no fetch: the same project the coordinator sees.
+  const made = await createWorktree({ ...c, write: undefined } as RouteCtx, { projectId: me.project_id, conversationId, text: title, fromOrigin: false, ...(on && { base: on }) })
+  if (made.status !== 200) return String((made.body as { error?: string }).error ?? 'other')
+  const st = await gitOut(c, me.cwd, ['status', '--porcelain'], { maxBytes: 4096 })
+  const sub = await ask(me.cwd, 'rev-parse', '--show-prefix') || await ask(folder, 'rev-parse', '--show-prefix')
+  const body = made.body as Omit<Copy, 'dirty' | 'sub'>
+  return { ...body, ...(on !== name && { base: `${name || 'HEAD'}@${on.slice(0, 7)}` }), dirty: st.out.trim() !== '', sub: sub.replace(/\/$/, '') }
 }
 
 function summarizeTask(c: RouteCtx, row: Conversation): Record<string, unknown> {
@@ -750,13 +770,15 @@ export const agentToolRoutes: Route[] = [
       if (callerOf(c, body, me.agent_id) !== me.agent_id) {
         return { status: 403, body: { error: BOT_CALL_REFUSAL } }
       }
-      if (!isObj(body) || typeof body.agent !== 'string' || typeof body.task !== 'string') {
+      // self: start_worker, this chat's own AI in this chat's own place in the team.
+      const self = isObj(body) && body.self === true
+      if (!isObj(body) || (!self && typeof body.agent !== 'string') || typeof body.task !== 'string') {
         return { status: 400, body: { error: 'bad_request' } }
       }
 
       const task = body.task.trim()
       if (!task) return { status: 400, body: { error: 'empty' } }
-      const targetKey = body.agent.trim()
+      const targetKey = self ? me.agent_id : String(body.agent).trim()
       if (!targetKey) return { status: 400, body: { error: 'bad_request' } }
 
       const projTeam = me.project_id ? parseTeam(getProject(c.db, me.project_id)?.team) : null
@@ -766,7 +788,9 @@ export const agentToolRoutes: Route[] = [
 
       let targetAgent: Agent | null = null
       let targetMember: TeamMember | undefined
-      if (enforceEdges && myNode !== null) {
+      if (self) {
+        targetAgent = getAgent(c.db, me.agent_id) ?? null
+      } else if (enforceEdges && myNode !== null) {
         const lower = targetKey.toLowerCase()
         const allowed = childrenOf(team, myNode)
         const mine = team.members.filter((mem) => allowed.includes(memberId(mem)))
@@ -791,7 +815,7 @@ export const agentToolRoutes: Route[] = [
       if (!targetAgent) return { status: 404, body: { error: 'agent_not_found' } }
 
       const targetName = targetMember?.name || targetAgent.name
-      const node = targetMember && memberId(targetMember)
+      const node = self ? channelNode(me.channel) : targetMember && memberId(targetMember)
       const ai = resolveAgentInTeam(targetAgent, me.project_id, projTeam, getPersonalTeam(c.db), null, null, node)
       if (!ai.provider) {
         return { status: 409, body: { error: 'member_no_ai', message: `"${targetName}" has no AI chosen yet: ask the person to pick one on the Team page.` } }
@@ -801,17 +825,35 @@ export const agentToolRoutes: Route[] = [
       const conversationId = randomUUID()
       const messageId = randomUUID()
       // The turn that gets the answer as its tool result: the sub-chat's end must not deliver it a second time.
-      const waiting = body.wait === true
-        ? one<{ id: string }>(c.db, `SELECT id FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE} ORDER BY created_at DESC LIMIT 1`, me.id) : undefined
+      const asked = callerTurn(c.db, c.caller, me.id)
+      const waiting = body.wait === true && asked && asked.state !== 'stopping' && ACTIVE_TURN.has(asked.state) ? asked : undefined
+      const lang = c.engine.state().settings.lang
+      // A copy writes to the owner's disk and runs their Git filters, with no question asked: never for a guest.
+      if (body.ownCopy === true && (targetAgent.peer_person_id || guestOfAgent(c.db, me.id, me.agent_id) !== null))
+        return { status: 409, body: { error: 'no_copy', message: format(lang, 'worker.copyGuest') } }
+      const copy = body.ownCopy === true ? await ownCopy(c, me, conversationId, title) : undefined
+      if (typeof copy === 'string') return { status: 409, body: { error: 'no_copy', message: copy === 'not_repo' || copy === 'no_commits' ? format(lang, 'worker.noCopy') : format(lang, 'worker.copyFailed', { reason: copy }) } }
+      const drop = () => copy && discard(c, getProject(c.db, me.project_id!)!.folder, copy.cwd, copy.branch, copy.made)
+      // Making the copy takes seconds. Whose request this is comes from the chat's last turn: if that is another one by now, or it was
+      // stopped, going on would hand a guest's task to the owner's name and permissions.
+      const now = callerTurn(c.db, c.caller, me.id)
+      if (copy && (asked?.id !== now?.id || now && (now.state === 'stopping' || !ACTIVE_TURN.has(now.state)) || getConv(c.db, me.id)?.archived_at)) {
+        await drop()
+        return { status: 409, body: { error: 'turn_ended', message: format(lang, 'worker.copyLate') } }
+      }
       const created = execCommand(c, 'conversation.create', {
         conversationId,
         agentId: targetAgent.id,
         title,
-        cwd: me.cwd,
+        cwd: copy?.cwd ?? me.cwd,
+        ...(copy && { worktree: { branch: copy.branch, base: copy.base } }),
         ...(me.project_id && { projectId: me.project_id }),
-        channel: JSON.stringify({ worker_of: me.id, task: title, delegated_to: targetAgent.id, ...(node && { node }), ...(waiting && { waited: waiting.id, asked: messageId }) }),
+        channel: JSON.stringify({ worker_of: me.id, task: title, ...(!self && { delegated_to: targetAgent.id }), ...(node && { node }), ...(copy && { copy: { sub: copy.sub, deps: copy.deps } }), ...(waiting && { waited: waiting.id, asked: messageId }) }),
       })
-      if (!created.ok) return { status: 400, body: { error: created.error } }
+      if (!created.ok) {
+        await drop()
+        return { status: 400, body: { error: created.error } }
+      }
 
       const sent = execCommand(c, 'message.send', {
         conversationId,
@@ -824,6 +866,7 @@ export const agentToolRoutes: Route[] = [
         status: 200,
         body: {
           ok: true,
+          ...(copy && { branch: copy.branch, note: [format(lang, 'worker.copyDone', { branch: copy.branch }), copy.dirty && format(lang, 'worker.copyDirty')].filter(Boolean).join(' ') }),
           taskId: conversationId,
           messageId,
           title,

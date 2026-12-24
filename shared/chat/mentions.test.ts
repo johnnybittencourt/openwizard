@@ -159,6 +159,13 @@ describe('handoffMentions', () => {
     assert.deepEqual(ids('1. @Escritor write X'), ['e'])
   })
 
+  it('takes a name spoken to after a dash, as real models write it, but not one only talked about', () => {
+    assert.deepEqual(ids('Café Pingo — @Escritor, diga em uma linha se gostou.'), ['e'])
+    assert.deepEqual(ids('Name: Grão - **@Escritor**: do you like it?\n@Revisor check it'), ['e', 'r'])
+    assert.deepEqual(ids('Good idea — @Escritor said so, and I agree. Well-known - @Revisor agrees.'), [])
+    assert.deepEqual(ids('`x — @Escritor, y`\n> x — @Escritor, y'), [])
+  })
+
   it('collects multiple lines in order, deduped, and ignores mid-sentence mentions', () => {
     assert.deepEqual(ids('posso pedir ao @Escritor'), [])
     assert.deepEqual(ids('@Escritor draft X\n@Revisor review Y'), ['e', 'r'])

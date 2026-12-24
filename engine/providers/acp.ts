@@ -1,13 +1,14 @@
 // Generic ACP (Agent Client Protocol) client over stdio, and the gemini spec on top of it. One spec per agent:
 // its argv and caps; everything else is the protocol. We expose no fs/terminal to the agent (-32601).
-import type { Caps, Failure, Level, McpServer, Notice, OpenOpts, ProviderAdapter, ProviderEvent, ProviderId, ProviderModelView, ToolKind } from '../model.js'
+import type { Caps, Failure, Level, McpServer, Notice, OpenOpts, ProviderAdapter, ProviderEvent, ProviderId, ProviderModelView, ProviderSession, ToolKind, Usage } from '../model.js'
+import { classify } from '../failure.js'
 import { cleanEnv } from '../procs.js'
 import { redact } from '../redact.js'
 import { failure, RpcError, startFailure, stdioPeer, type Id } from './jsonrpc.js'
 import { staysIn } from '../../shared/chat/grants.js'
 import { outside } from '../../shared/chat/risky.js'
 import { toolInput } from '../../shared/chat/tools.js'
-import { outTail, refusedWith } from './claude.js'
+import { clip, outTail, questionViews, refusedWith, todoViews } from './claude.js'
 
 /** A tool call's output: rawOutput as text, else its text content blocks. */
 const acpOutput = (u: any): string => {
@@ -22,7 +23,8 @@ export type AcpSpec = { id: ProviderId; caps: Caps; args(o: Pick<OpenOpts, 'mode
   modelByRpc?: true // no model flag: session/set_model after the session opens
   // No level flag of its own: the adapter answers permission requests by level (ask: the person; edits: reads and
   // edits in the chat's folder; full: everything). The provider's own prompts still come first.
-  levelByAdapter?: true }
+  levelByAdapter?: true
+  failLine?: RegExp /* a whole message that is the agent's own failure notice: it answers end_turn after it */ }
 const READ_KINDS = new Set(['read', 'search', 'fetch', 'think'])
 /** What the "edits" level answers by itself: reading and changing files inside the chat's folder. Another path, a settings file or a change
  *  that does not say where (a move must name both ends) is the person's to answer. */
@@ -45,9 +47,31 @@ const KINDS: Record<string, ToolKind> = { read: 'read', search: 'read', fetch: '
 const AUTH_REQUIRED = -32000
 const NO_END = 2 ** 31 - 1 // session/prompt answers at the end of the turn: no rpc deadline (the watchdog covers silence)
 
-const rpcFailure = (e: unknown): Failure =>
-  e instanceof RpcError ? failure(e.code === AUTH_REQUIRED || /auth|log ?in/i.test(e.message) ? 'auth' : 'provider', e.message,
-    e.code !== undefined ? { code: String(e.code) } : {}) : (e as Failure)
+/** What the agent's own words say; 'provider' when they name nothing we know. */
+const saidFailure = (message: string, status?: number): Failure => {
+  const f = classify({ message, status })
+  return f.class === 'other' ? { ...f, class: 'provider' } : f
+}
+function rpcFailure(e: unknown): Failure {
+  if (!(e instanceof RpcError)) return e as Failure
+  const code = e.code !== undefined ? { code: String(e.code) } : {}
+  const rec = isRec(e.data) ? e.data : {}
+  const modelError = typeof rec.retryErrorType === 'string' && rec.errorType !== 'ModelRegistryUnauthenticatedError'
+  if ((e.code === AUTH_REQUIRED && !modelError) || /\bauth(?:entication|enticated|orized|orization)?\b|unauth|\blog ?in\b/i.test(e.message))
+    return failure('auth', e.message, code)
+  const d = e.data as any, detail = typeof d === 'string' ? d : d?.details ?? d?.message // the message alone is often only "Internal error"
+  return { ...saidFailure(typeof detail === 'string' && detail ? `${e.message}: ${detail}` : e.message), ...code }
+}
+/** What one prompt spent. With a total, the input is what is left of it: some agents count the cached tokens inside inputTokens, some apart. */
+function spentBy(u: any, ctx?: { used: number; size?: number }): Usage | null {
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+  const [output, cacheRead, cacheWrite, reasoning, total] = [u?.outputTokens, u?.cachedReadTokens, u?.cachedWriteTokens, u?.thoughtTokens, u?.totalTokens].map(n)
+  const input = total === undefined ? n(u?.inputTokens) : Math.max(0, total - (output ?? 0) - (cacheRead ?? 0) - (cacheWrite ?? 0))
+  const all = Object.entries({ input, output, cacheRead, cacheWrite, reasoning, contextTokens: ctx?.used, contextWindow: ctx?.size }).filter(([, v]) => v !== undefined)
+  return all.some(([, v]) => v) ? Object.fromEntries(all) : null // all zero: the prompt never reached a model
+}
+type Answer = Parameters<ProviderSession['answer']>[1]
+const SKIP_QUESTION = '__ask_question_skip__'
 const answered = (e: unknown) => e instanceof RpcError && e.code !== undefined // an error answer, not a timeout or exit
 
 export type AcpConfigOptionEntry = { value: string; name?: string; description?: string }
@@ -225,14 +249,17 @@ export function acp(spec: AcpSpec): ProviderAdapter {
     async open(o, emit) {
       const out = (e: ProviderEvent) => emit(redact(e, o.secrets))
       let sessionId = ''
-      let active: { turnId: string; cancelled?: boolean; reason?: string /* of a refusal, still to be told */ } | null = null
+      let active: { turnId: string; cancelled?: boolean; next?: string /* the person's words ACP's answer had no room for: the turn's next prompt */
+        failed?: string /* its own failure notice */; ctx?: { used: number; size?: number }
+        sep?: boolean; wrote?: boolean; refused?: boolean; followUpSent?: boolean } | null = null
       let configOptions: unknown[] = []
       let sessionModels: AcpSessionSetup['models']
       const thinkingLevels = new Map<string, AcpConfigOption | null>()
       let currentModelId: string | undefined
       let appliedEffort: string | undefined
+      let refusedModel: { model: string; using: string } | undefined
       const tools = new Map<string, { name: string; kind: ToolKind }>()
-      const waiting = new Map<string, (allow: boolean | null) => void>() // null = cancelled
+      const waiting = new Map<string, (d: Answer) => void>()
       const asked = new Map<string, string>() // permission rpc id -> toolCallId
       const denied = new Set<string>()
       const end = (outcome: 'completed' | 'interrupted' | 'failed', f?: Failure, notice?: Notice) => {
@@ -274,10 +301,31 @@ export function acp(spec: AcpSpec): ProviderAdapter {
         // session/load replays history as updates: nothing counts outside our own prompt.
         if (method !== 'session/update' || !active || p.sessionId !== sessionId) return
         const u = p.update ?? {}
-        if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') return out({ t: 'text', delta: String(u.content.text) })
+        if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') {
+          const delta = String(u.content.text)
+          if (!spec.failLine?.test(delta)) {
+            if (active.sep && delta) out({ t: 'text', delta: '\n\n' })
+            if (delta) (active.sep = false), (active.wrote = true)
+            return out({ t: 'text', delta })
+          }
+          active.failed = delta.trim()
+          return out({ t: 'signal' })
+        }
+        if (u.sessionUpdate === 'agent_thought_chunk') {
+          if (active.wrote) active.sep = true
+          return out({ t: 'signal' })
+        }
+        if (u.sessionUpdate === 'usage_update' && u.used > 0) active.ctx = { used: u.used, ...(u.size > 0 && { size: u.size }) }
+        // Antigravity's task list comes as a tool call.
+        const plan = /^(run(ning)? )?update_(steps|plan)$/i.test(String(tools.get(u.toolCallId)?.name ?? u.title))
+        if (plan && Array.isArray(u.rawInput?.steps)) out({ t: 'todos', items: todoViews(u.rawInput.steps) })
         const extra = { ...(u.title ? { summary: String(u.title) } : {}), ...(u.rawInput != null ? { input: u.rawInput } : {}) }
         if (u.sessionUpdate === 'tool_call') {
-          const t = { name: String(u.title ?? u.kind ?? 'tool'), kind: KINDS[u.kind] ?? 'other' }
+          active.sep = false
+          // Antigravity runs a connector's tool (ours too) as a command: named as every other AI names it.
+          const { ServerName: server, ToolName: tool } = (u.rawInput ?? {}) as { ServerName?: unknown; ToolName?: unknown }
+          const t: { name: string; kind: ToolKind } = typeof server === 'string' && typeof tool === 'string' && server && tool ? { name: `mcp__${server}__${tool}`.slice(0, 200), kind: 'mcp' }
+            : { name: plan ? 'update_plan' : String(u.title ?? u.kind ?? 'tool'), kind: KINDS[u.kind] ?? 'other' }
           tools.set(u.toolCallId, t)
           return out({ t: 'tool', phase: 'start', id: String(u.toolCallId), ...t, ...extra })
         }
@@ -296,14 +344,25 @@ export function acp(spec: AcpSpec): ProviderAdapter {
         if (method !== 'session/request_permission') return undefined // fs/*, terminal/*, anything else: -32601
         const opts: { optionId: string; name: string; kind: string }[] = p.options ?? []
         return new Promise((ok) => {
-          const reply = (allow: boolean | null) => {
-            const x = allow === null ? undefined
-              : opts.find((x) => x.kind === (allow ? 'allow_once' : 'reject_once')) ?? opts.find((x) => x.kind?.startsWith(allow ? 'allow' : 'reject'))
-            ok({ outcome: x ? { outcome: 'selected', optionId: x.optionId } : { outcome: 'cancelled' } })
+          const select = (x?: { optionId: string }) => ok({ outcome: x ? { outcome: 'selected', optionId: x.optionId } : { outcome: 'cancelled' } })
+          const reply = ({ allow, cancelled }: Answer) => select(cancelled ? undefined // a stop or a steer: ACP's own 'cancelled' outcome, never a refusal
+            : opts.find((x) => x.kind === (allow ? 'allow_once' : 'reject_once')) ?? opts.find((x) => x.kind?.startsWith(allow ? 'allow' : 'reject')))
+          if (!active) return reply({ allow: false })
+          // A question of the agent's (every choice is an allow_once): the person's to answer, whatever the level.
+          const skip = opts.find((x) => x.optionId === SKIP_QUESTION)
+          if (skip || String(p.toolCall?.toolCallId).startsWith('interaction_')) {
+            const real = opts.filter((x) => x !== skip)
+            const qs = questionViews([{ question: p.toolCall?.title, options: real.map((x) => ({ label: x.name })) }])
+            waiting.set(String(id), (d) => {
+              const a = d.answers?.[0], text = a?.text?.trim()
+              if (d.cancelled || !d.allow) return select(d.cancelled ? undefined : skip)
+              if (text && active) active.next = `The user answered your question "${qs[0]!.text}":\n${text}`
+              select(real[qs[0]!.options.findIndex((x) => x.label === a?.choices[0])])
+            })
+            return out({ t: 'request', id: String(id), kind: 'question', summary: clip(qs[0]!.text, 400), questions: qs, detail: { tool: 'question', input: p.toolCall?.rawInput ?? {} } })
           }
-          if (!active) return reply(false)
           if (spec.levelByAdapter && (o.level === 'full' || (o.level === 'edits' && editsCover(p.toolCall, o.cwd))))
-            return reply(true)
+            return reply({ allow: true })
           waiting.set(String(id), reply)
           const toolId = p.toolCall?.toolCallId ? String(p.toolCall.toolCallId) : undefined
           if (toolId) asked.set(String(id), toolId)
@@ -316,6 +375,17 @@ export function acp(spec: AcpSpec): ProviderAdapter {
 
       const peer = stdioPeer(spec.env ? { ...o, env: { ...(o.env ?? cleanEnv()), ...spec.env } } : o, spec.args(o), { notify, request }, out)
       const rpc = peer.rpc
+      const setModel = async (id: string): Promise<boolean> => {
+        try {
+          const res = await rpc.request('session/set_model', { sessionId, modelId: id })
+          currentModelId = id
+          if (res) syncSessionConfig(res)
+          return true
+        } catch (e) {
+          if (answered(e) && currentModelId && currentModelId !== id) refusedModel = { model: id, using: currentModelId }
+          return false
+        }
+      }
       const applyEffort = async (effort: string | undefined, modelHint?: string) => {
         if (!effort) return
         const thinking = acpThinkingConfig(configOptions)
@@ -324,17 +394,16 @@ export function acp(spec: AcpSpec): ProviderAdapter {
           const entries = acpOptionEntries(thinking)
           if (entries.length > 0 && !entries.some((e) => e.value === effort)) return
           const res = await rpc.request('session/set_config_option', { sessionId, configId: thinking.id, value: effort }).catch(() => null)
-          appliedEffort = effort
-          if (res) syncSessionConfig(res)
+          if (res !== null) {
+            appliedEffort = effort
+            syncSessionConfig(res)
+          }
           return
         }
         const knownIds = acpModelsFromSession({ configOptions, models: sessionModels }, thinkingLevels).map((m) => m.id)
         const legacyId = resolveLegacyEffortModel(knownIds, modelHint ?? currentModelId, effort)
         if (legacyId && legacyId !== currentModelId) {
-          const res = await rpc.request('session/set_model', { sessionId, modelId: legacyId }).catch(() => null)
-          currentModelId = legacyId
-          appliedEffort = effort
-          if (res) syncSessionConfig(res)
+          if (await setModel(legacyId)) appliedEffort = effort
         }
       }
       try {
@@ -356,10 +425,7 @@ export function acp(spec: AcpSpec): ProviderAdapter {
           if (o.model && (r?.models || r?.configOptions)) {
             const knownIds = acpModelsFromSession({ configOptions, models: sessionModels }, thinkingLevels).map((m) => m.id)
             const targetModel = (!acpThinkingConfig(configOptions) && resolveLegacyEffortModel(knownIds, o.model, o.effort)) || o.model
-            const setRes = await rpc.request('session/set_model', { sessionId, modelId: targetModel }).catch(() => null)
-            currentModelId = targetModel
-            if (targetModel !== o.model) appliedEffort = o.effort
-            if (setRes) syncSessionConfig(setRes)
+            if (await setModel(targetModel) && targetModel !== o.model) appliedEffort = o.effort
           }
         } else {
           const r = await rpc.request('session/new', base).catch((e) => {
@@ -371,10 +437,7 @@ export function acp(spec: AcpSpec): ProviderAdapter {
         if (spec.modelByRpc && o.model && !o.started) {
           const knownIds = acpModelsFromSession({ configOptions, models: sessionModels }, thinkingLevels).map((m) => m.id)
           const targetModel = (!acpThinkingConfig(configOptions) && resolveLegacyEffortModel(knownIds, o.model, o.effort)) || o.model
-          const setRes = await rpc.request('session/set_model', { sessionId, modelId: targetModel }).catch(() => null) // unknown id: its default stays
-          currentModelId = targetModel
-          if (targetModel !== o.model) appliedEffort = o.effort
-          if (setRes) syncSessionConfig(setRes)
+          if (await setModel(targetModel) && targetModel !== o.model) appliedEffort = o.effort
         }
         await applyEffort(o.effort, o.model)
       } catch (e) {
@@ -400,23 +463,33 @@ export function acp(spec: AcpSpec): ProviderAdapter {
           const prompt = (text: string): void => void rpc.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, NO_END).then((res: any) => {
             if (active !== me) return
             const s = res?.stopReason
-            // ACP's answer to a permission has no room for the person's reason: it is the next prompt of the same turn.
-            if (me.reason && !me.cancelled) {
-              const reason = me.reason
-              me.reason = undefined
+            const usage = spentBy(res?.usage, me.ctx)
+            if (usage) out({ t: 'usage', usage })
+            if (me.failed && !me.cancelled) return end('failed', saidFailure(me.failed, Number(/\b(?:error|code) (\d{3})\b/i.exec(me.failed)?.[1]) || undefined))
+            // ACP's answer to a request has no room for the person's words: they are the next prompt of the same turn.
+            if (me.next && !me.cancelled) {
+              const next = me.next
+              me.next = undefined
               out({ t: 'text', delta: '\n\n' })
-              return prompt(refusedWith(reason))
+              return prompt(next)
             }
             // Some agents answer end_turn to a cancel (seen in a real recording): after our cancel it is an interrupt.
             if (s === 'cancelled' || me.cancelled) end('interrupted')
             else if (s === 'refusal') end('failed', failure('refused', 'refusal'))
-            else end('completed', undefined, s === 'max_tokens' ? { code: 'max_tokens' } : undefined)
+            else {
+              const refusedNotice = refusedModel ? ({ code: 'model_refused', params: refusedModel } as const) : undefined
+              refusedModel = undefined
+              const notice: Notice | undefined = s === 'max_tokens' ? { code: 'max_tokens' }
+                : s === 'max_turn_requests' ? { code: 'max_steps' }
+                : refusedNotice
+              end('completed', undefined, notice)
+            }
           }, (e) => active === me && answered(e) && end('failed', rpcFailure(e)))
           prompt(text)
           out({ t: 'ack' }) // ACP has no accept answer: the write is the ack
         },
         async interrupt() {
-          for (const reply of waiting.values()) reply(null) // pending permissions are answered "cancelled"
+          for (const reply of waiting.values()) reply({ allow: false, cancelled: true }) // pending permissions are answered "cancelled"
           waiting.clear()
           if (active) active.cancelled = true
           rpc.notify('session/cancel', { sessionId }) // the end is the prompt's answer
@@ -427,8 +500,8 @@ export function acp(spec: AcpSpec): ProviderAdapter {
           const tool = asked.get(requestId)
           asked.delete(requestId)
           if (tool && !d.allow && !d.cancelled) denied.add(tool)
-          if (active && !d.allow && !d.cancelled && d.note) active.reason = d.note
-          reply?.(d.cancelled ? null : d.allow) // a stop or a steer: ACP's own 'cancelled' outcome, never a refusal
+          if (active && !d.allow && !d.cancelled && d.note) active.next = refusedWith(d.note)
+          reply?.(d)
         },
         close: () => peer.close(),
       }
@@ -443,7 +516,7 @@ export const geminiArgs = (o: Pick<OpenOpts, 'model' | 'level'>): string[] =>
 
 // Verified on 04/11 with real recordings (gemini-acp-turn, -load, -cancel, -permission); resume follows loadSession at open.
 export const gemini = acp({ id: 'gemini', args: geminiArgs, caps: { verified: true, resume: true, steer: 'restart',
-  interruptAck: false, approvals: true, compact: 'handoff', usage: 'none', effort: true, process: 'per_lane', respawnOn: ['model', 'level'],
+  interruptAck: false, approvals: true, compact: 'handoff', usage: 'per_turn', effort: true, process: 'per_lane', respawnOn: ['model', 'level'],
   plan: false, questions: false } })
 
 // ACP CLIs launched the way their official docs start them. verified: false until a real recording exists here;
@@ -461,7 +534,7 @@ export const kiro = acp({ id: 'kiro', caps: UNVERIFIED, args: () => ['acp', '--a
 // Verified 25/11 with real recordings on a Google sign-in (antigravity-acp-turn, -load, -cancel, -permission).
 export const antigravity = acp({
   id: 'antigravity',
-  caps: { ...UNVERIFIED, verified: true },
+  caps: { ...UNVERIFIED, verified: true, usage: 'per_turn' },
   env: { ...NO_UPDATE('AGY_CLI_DISABLE_AUTO_UPDATE'), AGY_ACP_FORCE_FILE_STORAGE: '1' },
   modelByRpc: true,
   args: (o) => {
@@ -470,6 +543,7 @@ export const antigravity = acp({
     return ['acp', ...(geminiHome ? ['--gemini-dir', geminiHome, '--app-data-dir', 'antigravity-acp'] : []), ...(o.level === 'full' ? ['--dangerously-skip-permissions'] : [])]
   },
   levelByAdapter: true,
+  failLine: /^\s*⚠ (?:UNAUTHENTICATED \(code 401\)|agent executor error): /,
 })
 export const qwen = acp({ id: 'qwen', caps: UNVERIFIED, args: () => ['--acp'], modelByRpc: true, levelByAdapter: true })
 export const goose = acp({ id: 'goose', caps: UNVERIFIED, args: () => ['acp'], modelByRpc: true, levelByAdapter: true })
