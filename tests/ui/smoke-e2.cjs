@@ -1514,8 +1514,13 @@ app.whenReady().then(async () => {
       const b = await rect()
       ok(Math.abs((cx - b.l) / b.w - 0.3) < 0.02 && Math.abs((cy - b.t) / b.h - 0.6) < 0.02, `ponto sob o cursor mudou: ${JSON.stringify({ a, b })}`)
       await shot('imagem-zoom')
+      let c = await rect()
+      for (let prev = ''; (await js(`${box}.dataset.zoom`)) !== prev; c = await rect()) {
+        prev = await js(`${box}.dataset.zoom`)
+        await sleep(100)
+      }
       for (const [type, x] of [['mouseDown', cx], ['mouseMove', cx - 80], ['mouseUp', cx - 80]]) wc.sendInputEvent({ type, x, y: cy, button: 'left', clickCount: 1 })
-      await until(`(() => { const r = ${box}.querySelector('img').getBoundingClientRect(); return Math.abs(r.left - (${b.l} - 80)) < 2 })()`, 'arrastar move a imagem')
+      await until(`(() => { const r = ${box}.querySelector('img').getBoundingClientRect(); return Math.abs(r.left - (${c.l} - 80)) < 2 })()`, 'arrastar move a imagem')
       await shot('imagem-arrastada')
       await js(`${tid('file-preview')}.querySelector('.icon-btn').click()`)
       await until(`!${box}`, 'imagem fechou')
