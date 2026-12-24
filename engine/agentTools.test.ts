@@ -132,7 +132,7 @@ async function setup(t: test.TestContext) {
   const claimed = facts(ctx).claimStart(Number(fx.lastInsertRowid))
   assert.ok(claimed, 'active turn seeded')
 
-  return { dir, repoDir, port, token, auth, db, ctx, workspace, actions, req, ok }
+  return { dir, repoDir, port, token, auth, db, ctx, workspace, actions, git: gitSvc, req, ok }
 }
 
 async function waitPendingAttention(db: ReturnType<typeof openDb>, convId: string): Promise<Attention> {
@@ -773,21 +773,21 @@ test('delegate_task in its own copy: a branch of the coordinator\'s own, told to
   const left = () => [git(s.repoDir, 'worktree', 'list'), git(s.repoDir, 'branch', '--list'), (s.db.prepare('SELECT count(*) n FROM conversations').get() as { n: number }).n]
   const was = left()
   s.db.prepare(`UPDATE conversations SET project_id = 'p1' WHERE id = 'c-ask'`).run() // it has a turn at work
-  const making = () => new Promise<void>((done) => { const look = fs.watch(path.join(s.repoDir, '.git'), () => { look.close(); done() }) })
+  /** Runs `then` in the middle of the next copy: after the request was read, before Git makes the folder. */
+  const during = (then: () => void) => {
+    const locked = s.git.locked
+    s.git.locked = ((...a: Parameters<typeof locked>) => { s.git.locked = locked; then(); return locked(...a) }) as typeof locked
+  }
   git(s.repoDir, 'branch', `${one.branch!.split('/')[0]}/late`) // the person's, at the same commit: taken for the copy, never deleted with it
   was[1] = git(s.repoDir, 'branch', '--list')
-  let begun = making()
+  during(() => s.db.prepare(`UPDATE turns SET state = 'interrupted', ended_at = 1 WHERE conversation_id = 'c-ask'`).run())
   const late = ask('c-ask', { agent: 'Ana', title: 'Late', ownCopy: true })
-  await begun
-  s.db.prepare(`UPDATE turns SET state = 'interrupted', ended_at = 1 WHERE conversation_id = 'c-ask'`).run()
   const ended = await late
   assert.deepEqual([ended.status, ended.error], [409, 'turn_ended'], JSON.stringify(ended))
   assert.deepEqual(left(), was)
   // The bot is gone by then: no copy is left either.
-  begun = making()
+  during(() => s.db.prepare(`UPDATE agents SET archived_at = 1 WHERE name = 'Ana'`).run())
   const gone = ask('c-full', { agent: 'Ana', title: 'Gone', ownCopy: true })
-  await begun
-  s.db.prepare(`UPDATE agents SET archived_at = 1 WHERE name = 'Ana'`).run()
   assert.equal((await gone).status, 400)
   s.db.prepare(`UPDATE agents SET archived_at = NULL`).run()
   assert.deepEqual(left(), was)
