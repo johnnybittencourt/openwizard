@@ -5,9 +5,9 @@
 <p align="center">A free, open source desktop app where the AIs you already use work on your projects, side by side and as a team.</p>
 
 <p align="center">
-  <a href="https://downloads.openwizard.site/OpenWizard-1.1.0-x64.exe"><img src="docs/images/download-windows.en.svg" alt="Download for Windows" height="44"></a>
+  <a href="https://downloads.openwizard.site/OpenWizard-1.1.0-x64.exe?from=github"><img src="docs/images/download-windows.en.svg" alt="Download for Windows" height="44"></a>
   &nbsp;
-  <a href="https://downloads.openwizard.site/OpenWizard-1.1.0-arm64.dmg"><img src="docs/images/download-macos.en.svg" alt="Download for macOS (beta, Apple Silicon)" height="44"></a>
+  <a href="https://downloads.openwizard.site/OpenWizard-1.1.0-arm64.dmg?from=github"><img src="docs/images/download-macos.en.svg" alt="Download for macOS (beta, Apple Silicon)" height="44"></a>
 </p>
 
 <p align="center"><b><a href="https://openwizard.site">openwizard.site</a></b></p>
@@ -86,7 +86,7 @@ You need an account with at least one of them. You can also connect a compatible
 
 ## Start in three steps
 
-1. **Install.** Download the app for [Windows](https://downloads.openwizard.site/OpenWizard-1.1.0-x64.exe) or macOS ([Apple Silicon](https://downloads.openwizard.site/OpenWizard-1.1.0-arm64.dmg) or [Intel](https://downloads.openwizard.site/OpenWizard-1.1.0-x64.dmg)) and open it.
+1. **Install.** Download the app for [Windows](https://downloads.openwizard.site/OpenWizard-1.1.0-x64.exe?from=github) or macOS ([Apple Silicon](https://downloads.openwizard.site/OpenWizard-1.1.0-arm64.dmg?from=github) or [Intel](https://downloads.openwizard.site/OpenWizard-1.1.0-x64.dmg?from=github)) and open it.
 2. **Connect an AI.** If you already use one of them on this computer, the app finds it. If not, the first screen can install and sign in to Claude or ChatGPT.
 3. **Open a project folder and ask for something.** You choose what each AI may do without asking you first.
 
