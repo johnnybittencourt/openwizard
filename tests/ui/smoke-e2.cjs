@@ -1083,7 +1083,7 @@ app.whenReady().then(async () => {
     })
 
     const toastUndo = async (what) => {
-      await until(`${all('toast')}.length > 0`, `aviso de ${what}`)
+      await until(`!!${tid('toast-undo')}`, `aviso de ${what}`) // an earlier step's toast may still be up
       ok(await js(`!!${tid('toast')}?.querySelector('[data-testid=toast-bar]')`), 'aviso sem barra de tempo')
     }
     const personTexts = (c) => snap(c).then((s) => s.messages.filter((m) => m.author === 'person').map((m) => m.text))
