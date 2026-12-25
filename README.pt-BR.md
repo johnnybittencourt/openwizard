@@ -5,9 +5,9 @@
 <p align="center">Um app gratuito e de código aberto para o computador, onde as IAs que você já usa trabalham nos seus projetos, lado a lado e em equipe.</p>
 
 <p align="center">
-  <a href="https://downloads.openwizard.site/OpenWizard-1.1.1-x64.exe?from=github"><img src="docs/images/download-windows.pt-BR.svg" alt="Baixar para Windows" height="44"></a>
+  <a href="https://downloads.openwizard.site/OpenWizard-1.1.2-x64.exe?from=github"><img src="docs/images/download-windows.pt-BR.svg" alt="Baixar para Windows" height="44"></a>
   &nbsp;
-  <a href="https://downloads.openwizard.site/OpenWizard-1.1.1-arm64.dmg?from=github"><img src="docs/images/download-macos.pt-BR.svg" alt="Baixar para macOS (beta, Apple Silicon)" height="44"></a>
+  <a href="https://downloads.openwizard.site/OpenWizard-1.1.2-arm64.dmg?from=github"><img src="docs/images/download-macos.pt-BR.svg" alt="Baixar para macOS (beta, Apple Silicon)" height="44"></a>
 </p>
 
 <p align="center"><b><a href="https://openwizard.site">openwizard.site</a></b></p>
@@ -86,7 +86,7 @@ Você precisa de uma conta em pelo menos uma delas. Também dá para conectar um
 
 ## Comece em três passos
 
-1. **Instale.** Baixe o app para [Windows](https://downloads.openwizard.site/OpenWizard-1.1.1-x64.exe?from=github) ou macOS ([Apple Silicon](https://downloads.openwizard.site/OpenWizard-1.1.1-arm64.dmg?from=github) ou [Intel](https://downloads.openwizard.site/OpenWizard-1.1.1-x64.dmg?from=github)) e abra.
+1. **Instale.** Baixe o app para [Windows](https://downloads.openwizard.site/OpenWizard-1.1.2-x64.exe?from=github) ou macOS ([Apple Silicon](https://downloads.openwizard.site/OpenWizard-1.1.2-arm64.dmg?from=github) ou [Intel](https://downloads.openwizard.site/OpenWizard-1.1.2-x64.dmg?from=github)) e abra.
 2. **Conecte uma IA.** Se você já usa uma delas neste computador, o app encontra. Se não, a primeira tela pode instalar o Claude ou o ChatGPT e entrar na sua conta.
 3. **Abra a pasta de um projeto e peça algo.** Você escolhe o que cada IA pode fazer sem perguntar antes.
 
