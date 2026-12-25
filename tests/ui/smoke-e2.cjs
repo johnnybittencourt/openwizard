@@ -1897,7 +1897,12 @@ app.whenReady().then(async () => {
           window.__unfetch = () => { window.fetch = real } })()`)
         try {
           const rows = await js(`${all('msg-person')}.length`)
-          const y = await js(`${TL}.scrollTop = 60, window.__row = ${all('msg-person')}[1], window.__row.getBoundingClientRect().top`)
+          // Text that lands before the scroll event takes the list back to the end (a slow machine): scroll again, as a person would.
+          let y
+          for (let i = 0; i < 20 && !(await js('window.__older')); i++) {
+            y = await js(`${TL}.scrollTop = 60, window.__row = ${all('msg-person')}[1], window.__row.getBoundingClientRect().top`)
+            await sleep(100)
+          }
           await until(`${all('msg-person')}.length > ${rows} + 5`, `${label}: a página mais antiga`)
           await sleep(500)
           const r = await js('({ y: window.__row.getBoundingClientRect().top, on: window.__row.isConnected, n: window.__older })')

@@ -1,6 +1,6 @@
 # Releasing OpenWizard
 
-Only final versions (`v1.1.0`, `v1.1.1`, `v1.1.2`, ...) reach users. `-alpha` and `-beta` tags stay internal and never trigger a public release. Windows and macOS ship together on the same update channel (`https://downloads.openwizard.site/`): the desktop app reads `latest.yml` on Windows and `latest-mac.yml` on macOS.
+Only final versions (`v1.1.0`, `v1.1.1`, `v1.1.3`, ...) reach users. `-alpha` and `-beta` tags stay internal and never trigger a public release. Windows and macOS ship together on the same update channel (`https://downloads.openwizard.site/`): the desktop app reads `latest.yml` on Windows and `latest-mac.yml` on macOS.
 
 ## Signed updates
 

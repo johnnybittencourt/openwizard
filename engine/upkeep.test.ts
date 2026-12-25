@@ -208,16 +208,65 @@ test('background fetch: no program named by the repository itself runs, what peo
       [['remote.origin.url', `ext::sh -c touch% ${path.dirname(repo).replace(/\\/g, '/')}/trap-ran`], ['protocol.ext.allow', 'always']],
       [['remote.origin.url', 'fd::1/x'], ['protocol.fd.allow', 'always']],
       [['url.ext::sh -c touch% .insteadOf', 'x:'], ['remote.origin.url', `x:${path.dirname(repo).replace(/\\/g, '/')}/trap-ran`], ['protocol.allow', 'always']],
+      [['http.sslCAInfo', '//host/share/ca.pem'], ['remote.origin.url', nowhere]],
+      [['core.sshCommand', 'ssh -i "a\\" -i " -F evil -i \\"'], ['remote.origin.url', 'ssh://127.0.0.1/x']],
+      [['core.sshCommand', 'ssh -I ./lib.so'], ['remote.origin.url', 'ssh://127.0.0.1/x']],
+      [['http.proxy', 'http://127.0.0.1:1'], ['remote.origin.url', nowhere]],
+      [['remote.origin.url', './upstream']],
+      [['remote.origin.url', '//127.0.0.1/share/x']],
+      [['url../upstream.insteadOf', 'https://example.com/x']],
+      [['remote.old.fetch', '+refs/heads/*:refs/remotes/old/*']],
+      [['remote.UP.url', 'https://127.0.0.1:1/x'], ['remote.up.fetch', '+refs/heads/*:refs/remotes/up/*']],
+      [['core.repositoryFormatVersion', '1'], ['extensions.partialClone', './up'], ['remote.origin.url', nowhere]],
+      [['url.file:.insteadOf', 'https:'], ['remote.origin.url', 'https://127.0.0.1/share/x']],
+      [['url.zed:.insteadOf', 'xx'], ['remote.origin.url', 'xx:payload']],
       [['http.saveCookies', 'true'], ['http.cookieFile', '../x'], ['remote.origin.url', nowhere]],
     ]
+    // A folder that came with the repository and names a program of its own.
+    const up = path.join(repo, 'up')
+    git(repo, 'clone', '-q', '--bare', origin, up)
+    git(up, 'config', 'uploadpack.packObjectsHook', t.end)
+    git(up, 'config', 'core.alternateRefsCommand', t.end)
+    fs.writeFileSync(path.join(up, 'objects', 'info', 'alternates'), `${path.join(origin, 'objects').replace(/\\/g, '/')}\n`)
     for (const pairs of refused) {
       config(...pairs)
       assert.equal(await fetched(), 0, JSON.stringify(pairs))
       assert.equal(t.ran(), false, JSON.stringify(pairs))
     }
+    // An address in Git's older files.
+    for (const [dir, text] of [['remotes', 'URL: ./up\nPull: refs/heads/*:refs/remotes/old/*\n'], ['branches', './up\n']] as const) {
+      fs.writeFileSync(file, clean.replace(/\[remote "origin"\][^[]*/, '').replace(/\[branch "main"\][^[]*/, ''))
+      write(repo, `.git/${dir}/old`, text)
+      assert.equal(await fetched(), 0, dir)
+      assert.equal(t.ran(), false, dir)
+      fs.rmSync(path.join(repo, '.git', dir, 'old'))
+    }
     config(['remote.origin.uploadpack', t.end])
     gitRaw(repo, ['fetch', '-q', 'origin'])
     assert.equal(t.ran(), true, 'the trap does work')
+
+    // A .git spelled so that only Git finds its config: more line ends, a folder that starts with a space, a hook's name that is not UTF-8.
+    const at = path.join(repo, '.git'), aside = path.join(repo, 'g')
+    fs.renameSync(at, aside)
+    fs.writeFileSync(at, 'gitdir: g\n\n')
+    news()
+    assert.deepEqual([await fetched(), t.ran()], [0, false], '.git with two line ends')
+    fs.rmSync(at)
+    fs.renameSync(aside, at)
+    const parts = ['config', 'objects', 'refs', 'packed-refs'].filter((x) => fs.existsSync(path.join(at, x)))
+    fs.mkdirSync(path.join(at, ' real'))
+    for (const x of parts) fs.renameSync(path.join(at, x), path.join(at, ' real', x))
+    fs.writeFileSync(path.join(at, 'commondir'), ' real\n')
+    h.git.forgetRepo!()
+    news()
+    assert.deepEqual([await fetched(), t.ran()], [0, false], 'commondir with a space')
+    fs.rmSync(path.join(at, 'commondir'))
+    for (const x of parts) fs.renameSync(path.join(at, ' real', x), path.join(at, x))
+    h.git.forgetRepo!()
+    fs.writeFileSync(file, Buffer.concat([Buffer.from(`${clean}[hook "`), Buffer.from([0xff]), Buffer.from(`"]\n\tcommand = "${t.end}"\n\tevent = reference-transaction\n`)]))
+    news()
+    assert.deepEqual([await fetched(), t.ran()], [0, false], 'a hook no -c can name')
+    h.git.forgetRepo!()
 
     const allowed: [string, string][][] = [
       [['core.hooksPath', '.husky/_'], ['protocol.version', '2'], ['http.postBuffer', '1048576']],
@@ -225,6 +274,9 @@ test('background fetch: no program named by the repository itself runs, what peo
       [['core.sshCommand', 'ssh -i "C:/Users/Ana Maria/.ssh/id" -F /dev/null'], ['credential.helper', 'manager']],
       [['credential.https://github.com.helper', ''], ['credential.helper', '!gh auth git-credential']],
       [['filter.lfs.process', 'git-lfs filter-process'], ['lfs.repositoryformatversion', '0']],
+      [['url.git@github.com:.insteadOf', 'https://github.com/'], ['credential.helper', 'cache --timeout=3600']],
+      [['url.https://.insteadOf', 'git://'], ['url.gh-work:.insteadOf', 'https://github.com/'], ['remote.origin.url', origin]],
+      [['http.sslVerify', 'false'], ['http.sslCAInfo', 'C:/corp/ca.pem']],
       [['hook.x.command', t.end], ['hook.x.event', 'reference-transaction']], // Git 2.54+: a hook no hooksPath turns off
     ]
     for (const pairs of allowed) {

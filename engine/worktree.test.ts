@@ -212,6 +212,17 @@ test('a new worktree runs no filter or hook the repository itself names; one the
     assert.equal(t.ran(), false)
     assert.equal(fs.readFileSync(path.join(r.body.cwd, 'a.txt'), 'utf8').trim(), 'a')
     git(repo, 'config', '--remove-section', 'filter.own')
+    // A name that is not UTF-8, and settings that wake up only in the new copy.
+    const file = path.join(repo, '.git', 'config'), clean = fs.readFileSync(file), only = path.join(path.dirname(repo), 'only.inc')
+    fs.writeFileSync(only, `[filter "own"]\n\tsmudge = "${t.cmd}"\n`)
+    const odd = Buffer.concat([Buffer.from('[filter "'), Buffer.from([0xff]), Buffer.from(`"]\n\tsmudge = "${t.cmd}"\n`)])
+    for (const more of [odd, ...['onbranch:**', 'gitdir:**/worktrees/**', 'worktree:**'].map((x) => Buffer.from(`[includeIf "${x}"]\n\tpath = ../../only.inc\n`))]) {
+      fs.writeFileSync(file, Buffer.concat([clean, more]))
+      const no = await k.post({ projectId: p.id, conversationId: 'conv-00000003', text: 'tres' })
+      assert.deepEqual([no.status, no.body.error], [409, more === odd ? 'no_commits' : 'repo_programs'], more.toString())
+      assert.equal(t.ran(), false, more.toString())
+    }
+    fs.writeFileSync(file, clean)
     fs.writeFileSync(globalConfig, `[filter "own"]\n\tsmudge = "${t.cmd}"\n`)
     assert.equal((await k.post({ projectId: p.id, conversationId: 'conv-00000002', text: 'dois' })).status, 200)
     assert.equal(t.ran(), true)
