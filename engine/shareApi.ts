@@ -50,8 +50,9 @@ export function guestState(db: Db, st: StateView, g: Guest, via: ShareVia = 'dir
   const project = g.kind === 'project' ? st.projects.find((p) => p.id === g.targetId) ?? null : null
   const team = project ? (project.team ?? st.personalTeam ?? null) : null
   const ids = new Set([...conversations.map((c) => c.agentId), ...(team?.members.map((m) => m.agentId) ?? [])])
+  const { replaced: _replaced, ...engine } = st.engine // the owner's damaged database and its copy's date: theirs to read
   return {
-    engine: st.engine,
+    engine,
     settings: { continueCutTurns: st.settings.continueCutTurns, lang: st.settings.lang },
     agents: st.agents.filter((a) => ids.has(a.id) || a.peer?.personId === g.personId).map(plainAgent),
     providers: [],

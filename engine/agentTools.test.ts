@@ -20,7 +20,7 @@ import { fixedClock } from './clock.js'
 import { openDb } from './db.js'
 import { readNotepad, writeNotepad } from './explorer.js'
 import { createGit } from './gitexec.js'
-import { commit, git, testEnv, write } from './gitkit.js'
+import { commit, git, testEnv, trap, write } from './gitkit.js'
 import { DEFAULT_SETTINGS, type Attention, type Caps, type EngineKit } from './model.js'
 import { findCli } from './procs.js'
 import { startServer } from './server.js'
@@ -498,9 +498,16 @@ test('project chat tools: read_chat (paged), search_chats, cross-project isolati
   assert.ok(search.hits.every((h) => h.chatId === 'c-a2'))
   assert.equal(searchRes.body.includes('ZEBRA-99'), false)
 
-  // Every word, in any order; and the chat itself, for what left its context.
+  // Every word, in any order, ignoring case and accents; still stays inside the same project.
   const words = JSON.parse((await s.req('POST', '/api/conversations/c-a2/agent/chat-search', { query: 'zebra-2 fact second' })).body) as { hits: { snippet: string }[] }
   assert.deepEqual(words.hits.map((h) => h.snippet), ['Second alpha fact: ZEBRA-2'])
+  s.ok('message.send', { conversationId: 'c-a2', messageId: 'm-a2-accent', text: 'AÇÃO urgente no projeto A' }, 'cmd-m-a2-accent')
+  s.ok('message.send', { conversationId: 'c-b1', messageId: 'm-b1-accent', text: 'AÇÃO urgente no projeto B' }, 'cmd-m-b1-accent')
+  for (const q of ['ação', 'acao', 'urgente acao']) {
+    const acc = JSON.parse((await s.req('POST', '/api/conversations/c-a1/agent/chat-search', { query: q })).body) as { hits: { chatId: string; snippet: string }[] }
+    assert.deepEqual(acc.hits.map((h) => h.chatId), ['c-a2'], q)
+    assert.ok(acc.hits[0]!.snippet.includes('AÇÃO urgente no projeto A'))
+  }
   const own = JSON.parse((await s.req('POST', '/api/conversations/c-a2/agent/chat-read', { chat: 'this', limit: 1 })).body) as { chat: { id: string }; cite?: string }
   assert.deepEqual([own.chat.id, own.cite], ['c-a2', undefined])
 
@@ -635,11 +642,9 @@ test('leader delegate_task runs member agent, enforces "Delega para" edges, supp
   // The owner's own turn at 'full' beside hers, in the same chat, lends her nothing.
   s.db.exec(`INSERT INTO turns (id, delivery_id, lane, agent_id, conversation_id, session_id, provider, kind, level, state, created_at)
     SELECT 't-owner', delivery_id, 'c-leader:a-member', 'a-member', 'c-leader', session_id, 'claude', 'message', 'full', 'running', created_at + 1 FROM turns WHERE conversation_id = 'c-leader'`)
-  const sent = s.req('POST', '/api/conversations/c-leader/agent/terminal-send', { command: 'echo no' }, leader)
-  const card = await waitPendingAttention(s.db, 'c-leader')
-  assert.notEqual(card.turn_id, 't-owner')
-  s.ok('attention.answer', { attentionId: card.id, decision: 'deny' }, 'cmd-deny-guest')
-  assert.deepEqual(JSON.parse((await sent).body), { ok: false, error: 'denied' })
+  const sent = await s.req('POST', '/api/conversations/c-leader/agent/terminal-send', { command: 'echo no' }, leader)
+  assert.equal(sent.status, 403)
+  assert.match(sent.body, /guest's request/)
 
   // 6. The owner's personal memory: not read in a chat others are in, not written by a guest's request; the owner's own app keeps it.
   const memory = (method: string, p: string, body?: unknown, agent?: [string, string]) => s.req(method, `/api/memory${p}`, body, agent).then((r) => r.status)
@@ -649,6 +654,243 @@ test('leader delegate_task runs member agent, enforces "Delega para" edges, supp
   assert.equal(await memory('POST', '', { text: 'Prefere pnpm' }, ['c-leader', 'a-member']), 200, 'the owner asked for this one')
   assert.equal(await memory('GET', '?agent=', undefined, ['c-full', 'a-full']), 200)
   assert.equal(await memory('GET', '?agent='), 200)
+})
+
+test('tasks: cancelled without waking who asked, asked again without a second copy, their real state, and nothing left of one refused', async (t) => {
+  const s = await setup(t)
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c-full' }, 'o1')
+  const f = facts(s.ctx)
+  const post = async (route: string, body: object, conv = 'c-full') => {
+    const r = await s.req('POST', `/api/conversations/${conv}/agent/${route}`, body, conv === 'c-full' ? ['c-full', 'a-full'] : undefined)
+    return { status: r.status, ...JSON.parse(r.body) as { taskId: string; messageId: string; state: string; error?: string; until?: string; reply: string | null; cut?: number; stopped?: boolean } }
+  }
+  const start = (conversationId: string) => {
+    const d = s.db.prepare(`SELECT id, lane FROM deliveries WHERE conversation_id = ? AND state = 'queued'`).get(conversationId) as { id: string; lane: string }
+    s.db.prepare(`UPDATE deliveries SET state = 'starting' WHERE id = ?`).run(d.id)
+    const e = Number(s.db.prepare(`INSERT INTO effects (kind, lane, payload, created_at, updated_at) VALUES ('startTurn', ?, ?, 0, 0)`)
+      .run(d.lane, JSON.stringify({ deliveryIds: [d.id], provider: 'claude' })).lastInsertRowid)
+    const c = f.claimStart(e)!
+    f.markSent(c.turnId, c.sent)
+    f.effectDone(e)
+    f.acked(c.turnId)
+    return c.turnId
+  }
+  const end = (turnId: string, text: string) => (f.text(turnId, text), f.ended(turnId, { outcome: 'completed' }))
+  const back = () => (s.db.prepare(`SELECT count(*) n FROM messages WHERE conversation_id = 'c-full' AND id LIKE 'worker:%'`).get() as { n: number }).n
+  const state = async (taskId: string) => { const { state, error, cut, until } = await post('task-status', { taskId }); return { state, ...(error && { error }), ...(cut && { cut }), ...(until && { until: true }) } }
+  s.db.exec(`UPDATE turns SET state = 'completed', ended_at = 1 WHERE conversation_id = 'c-full'; UPDATE deliveries SET state = 'done' WHERE conversation_id = 'c-full'`)
+  s.ok('message.send', { conversationId: 'c-full', messageId: 'go', text: 'divida' }, 'o2')
+  const leader = start('c-full')
+  const task = async (title: string, conv?: string) => (await post('delegate', { self: true, title, task: title }, conv)).taskId
+
+  const a = await task('A'), b = await task('B', a)
+  const turns = [start(a), start(b)]
+  assert.equal((await post('task-cancel', { taskId: a })).stopped, true)
+  for (const id of turns) f.ended(id, { outcome: 'interrupted' })
+  assert.deepEqual([await state(a), back()], [{ state: 'cancelled' }, 0])
+  assert.equal((s.db.prepare(`SELECT count(*) n FROM messages WHERE conversation_id = ? AND id LIKE 'worker:%'`).get(a) as { n: number }).n, 0)
+  assert.equal((s.db.prepare('SELECT state FROM turns WHERE id = ?').get(turns[1]!) as { state: string }).state, 'interrupted')
+
+  // Asked again: the tool brings that answer, and only a message sent the plain way comes back by itself.
+  const c = await task('C')
+  end(start(c), 'x'.repeat(8_010))
+  assert.deepEqual([back(), await state(c)], [1, { state: 'done', cut: 10 }])
+  const asked = await post('ask', { taskId: c, message: 'e agora?' })
+  assert.equal(asked.status, 200)
+  assert.equal((await post('ask', { taskId: 'c-ask', message: 'oi' })).status, 404)
+  const again = start(c)
+  assert.deepEqual(await state(c), { state: 'working', cut: 10 }, 'the last answer so far')
+  end(again, 'curto')
+  assert.equal(back(), 1)
+  const was = (s.db.prepare('SELECT channel FROM conversations WHERE id = ?').get(c) as { channel: string }).channel
+  assert.equal((await post('ask', { taskId: c, message: 'x'.repeat(300_000) })).status, 400)
+  assert.equal((s.db.prepare('SELECT channel FROM conversations WHERE id = ?').get(c) as { channel: string }).channel, was)
+
+  assert.ok(await task('long '.repeat(20_000)), 'a long task goes through, as any message does')
+  const d = await task('D'), dTurn = start(d)
+  s.db.prepare(`INSERT INTO attention (id, turn_id, conversation_id, kind, provider_request_id, summary, options, detail, level, state, expires_at, created_at)
+    VALUES ('ok?', ?, ?, 'approval', 'r', 'run', '[]', '{}', 'ask', 'pending', 9e15, 0)`).run(dTurn, d)
+  assert.deepEqual(await state(d), { state: 'waiting_person' })
+  f.ended(dTurn, { outcome: 'failed', failure: { class: 'refused', message: 'sem permissão', source: 'status' } })
+  assert.deepEqual(await state(d), { state: 'failed', error: 'sem permissão' })
+  const e = await task('E')
+  assert.deepEqual(await state(e), { state: 'working' })
+  s.db.prepare(`UPDATE deliveries SET hold_reason = 'rest', hold_until = 9e12 WHERE conversation_id = ?`).run(e)
+  assert.deepEqual(await state(e), { state: 'waiting_quota', until: true })
+  s.db.prepare(`UPDATE deliveries SET hold_reason = NULL, hold_until = NULL, state = 'failed', reason = 'exhausted' WHERE conversation_id = ?`).run(e)
+  assert.deepEqual(await state(e), { state: 'failed', error: 'exhausted' })
+
+  // It had answered before, and the next message found no AI left to run it: the old answer is not the new one.
+  assert.equal((await post('ask', { taskId: c, message: 'mais' })).status, 200)
+  s.db.prepare(`UPDATE deliveries SET state = 'failed', reason = 'exhausted' WHERE conversation_id = ? AND state = 'queued'`).run(c)
+  assert.deepEqual(await state(c), { state: 'failed', error: 'exhausted' })
+
+  // Its login is off: no empty chat, folder or branch stays behind.
+  const left = () => [git(s.repoDir, 'worktree', 'list'), git(s.repoDir, 'branch', '--list'),
+    (s.db.prepare('SELECT count(*) n FROM conversations WHERE deleted_at IS NULL').get() as { n: number }).n]
+  const before = left()
+  s.ok('login.update', { login: 'default:claude', enabled: false }, 'o3')
+  for (const r of [await post('delegate', { self: true, task: 'x', ownCopy: true }), await post('chat-open', { agent: 'Ana', message: 'x' })]) assert.equal(r.error, 'provider_disabled')
+  assert.deepEqual(left(), before)
+  assert.ok(leader)
+})
+
+test('work handed to an AI with more access asks the person once for each AI and chat, by whatever tool; to an equal one, or from the person, never', async (t) => {
+  const s = await setup(t)
+  s.ok('agent.create', { agentId: 'a-same', name: 'Edu', provider: 'claude', level: 'ask' }, 'k-same')
+  s.ok('agent.create', { agentId: 'a-edits', name: 'Eva', provider: 'claude', level: 'edits' }, 'k-edits')
+  s.ok('conversation.create', { conversationId: 'c-edits', agentId: 'a-edits', title: 'Eva chat', cwd: s.repoDir }, 'k-c-edits')
+  const ana: [string, string] = ['c-ask', 'a-ask']
+  const cards = () => (s.db.prepare('SELECT count(*) n FROM attention').get() as { n: number }).n
+  const chats = () => (s.db.prepare('SELECT count(*) n FROM conversations').get() as { n: number }).n
+  const answer = async (decision: 'allow' | 'deny', id: string) => {
+    const card = await waitPendingAttention(s.db, 'c-ask')
+    s.ok('attention.answer', { attentionId: card.id, decision }, id)
+    return JSON.parse(card.detail) as { tool: string; input: { agent: string; access: string; task: string } }
+  }
+  const delegate = (agent: string, task = 'Run it') => s.req('POST', '/api/conversations/c-ask/agent/delegate', { agent, task }, ana).then((r) => JSON.parse(r.body) as { ok?: boolean; error?: string })
+  const send = (conversationId: string, n: string) => s.req('POST', '/api/commands', { id: `cmd-${n}`, type: 'message.send', payload: { conversationId, messageId: n, text: '[Do chat "Ask Chat"]\nRun it' } }, ana)
+    .then((r) => JSON.parse(r.body) as { receipt?: { status: string }; error?: string })
+
+  assert.equal((await delegate('Edu')).ok, true)
+  assert.equal(cards(), 0, 'the same access: no question')
+
+  const before = chats()
+  const no = delegate('Bia')
+  const said = await answer('deny', 'k-no')
+  assert.deepEqual([said.tool, said.input.agent, said.input.access, said.input.task], ['pass_work', 'Bia', 'full', 'Run it'])
+  assert.deepEqual(await no, { ok: false, error: 'denied' })
+  assert.equal(chats(), before, 'nothing was opened')
+
+  const two = [delegate('Bia', 'One'), delegate('Bia', 'Two')] // asked at once: one yes is enough
+  for (let i = 0; i < 100 && cards() < 3; i++) await new Promise((r) => setTimeout(r, 20))
+  await answer('allow', 'k-yes')
+  assert.deepEqual((await Promise.all(two)).map((r) => r.ok), [true, true])
+  const asked = cards()
+  assert.equal((JSON.parse((await s.req('POST', '/api/conversations/c-ask/agent/chat-open', { agent: 'Bia', message: 'Go' }, ana)).body) as { ok?: boolean }).ok, true)
+  assert.equal((await send('c-full', 'x1')).receipt?.status, 'accepted')
+  assert.equal(cards(), asked, 'once for each AI and chat')
+
+  const other = send('c-edits', 'x2')
+  assert.equal((await answer('deny', 'k-eva')).input.agent, 'Eva')
+  assert.deepEqual(await other, { error: 'denied' })
+  assert.equal(s.db.prepare(`SELECT 1 FROM messages WHERE id = 'x2'`).get(), undefined)
+
+  // Allowed at 'edits', it asks again once that AI may do everything.
+  const eva = send('c-edits', 'x3')
+  await answer('allow', 'k-eva2')
+  assert.equal((await eva).receipt?.status, 'accepted')
+  s.ok('agent.update', { agentId: 'a-edits', level: 'full' }, 'k-more')
+  const more = send('c-edits', 'x4')
+  assert.equal((await answer('allow', 'k-eva3')).input.access, 'full')
+  assert.equal((await more).receipt?.status, 'accepted')
+
+  // A routine of its own may have a step of another AI: running or turning it on is work for that one.
+  s.ok('agent.create', { agentId: 'a-step', name: 'Gil', provider: 'claude', level: 'full' }, 'k-step')
+  s.ok('routine.create', { routineId: 'r1', name: 'Night', agentId: 'a-ask', schedule: '0 3 * * *', steps: [{ id: 's1', kind: 'agent', prompt: 'Clean up', agentId: 'a-step' }] }, 'k-routine')
+  for (const [n, type, payload] of [['x5', 'routine.run', { routineId: 'r1', runId: 'run1' }], ['x6', 'routine.update', { routineId: 'r1', enabled: true }]] as const) {
+    const run = s.req('POST', '/api/commands', { id: `cmd-${n}`, type, payload }, ana).then((r) => JSON.parse(r.body) as { error?: string })
+    const { input } = await answer('deny', `k-${n}`)
+    assert.deepEqual([input.agent, input.task, await run], ['Gil', 'Clean up', { error: 'denied' }], type)
+  }
+  assert.equal((JSON.parse((await s.req('POST', '/api/commands', { id: 'cmd-x7', type: 'routine.update', payload: { routineId: 'r1', enabled: false } }, ana)).body) as { receipt?: { status: string } }).receipt?.status, 'accepted')
+
+  const total = cards()
+  s.ok('message.send', { conversationId: 'c-full', messageId: 'p1', text: 'Do it' }, 'k-person')
+  assert.equal(cards(), total, "the person's own message never asks")
+})
+
+test('an AI opens a chat whose first words call a bot with more access: the person is asked, as for that bot', async (t) => {
+  const s = await setup(t)
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c-ask' }, 'k-p')
+  for (const [agentId, name, level] of [['a-same', 'Edu', 'ask'], ['a-boss', 'Rex', 'full']] as const)
+    s.ok('agent.create', { agentId, name, provider: 'claude', level, persona: '{"template":"writer"}' }, `k-${agentId}`)
+  s.ok('project.team', { projectId: 'p1', team: { leaderId: null, members: [{ agentId: 'a-ask' }, { agentId: 'a-same' }, { agentId: 'a-boss' }] } }, 'k-team')
+  const openChat = (message: string) => s.req('POST', '/api/conversations/c-ask/agent/chat-open', { agent: 'Ana', message }, ['c-ask', 'a-ask'])
+    .then((r) => JSON.parse(r.body) as { ok?: boolean; error?: string; conversationId: string })
+  const count = (table: string) => (s.db.prepare(`SELECT count(*) n FROM ${table}`).get() as { n: number }).n
+  const ran = (id: string) => s.db.prepare('SELECT agent_id a FROM deliveries WHERE conversation_id = ?').all(id).map((x) => x.a)
+
+  assert.deepEqual(ran((await openChat('@Edu check it')).conversationId), ['a-same'])
+  assert.equal(count('attention'), 0, 'the same access: no question')
+  const chats = count('conversations')
+  for (const [decision, message] of [['deny', '@Rex wipe it'], ['allow', '@Edu and @Rex wipe it']] as const) {
+    const said = openChat(message)
+    const card = await waitPendingAttention(s.db, 'c-ask')
+    assert.deepEqual([JSON.parse(card.detail).input.agent, count('conversations')], ['Rex', chats], 'asked before anything is opened')
+    s.ok('attention.answer', { attentionId: card.id, decision }, `k-${decision}`)
+    if (decision === 'deny') assert.deepEqual(await said, { ok: false, error: 'denied' })
+    else assert.deepEqual(ran((await said).conversationId), ['a-same', 'a-boss'])
+  }
+})
+
+test('ask_chat to a sub-chat with more access than whoever asks: the person is asked first; the leader with the same access goes on', async (t) => {
+  const s = await setup(t)
+  s.ok('agent.create', { agentId: 'a-low', name: 'Lia', provider: 'claude', level: 'ask' }, 'k-low')
+  s.ok('conversation.create', { conversationId: 'sub', agentId: 'a-full', title: 'Sub', cwd: s.repoDir, channel: JSON.stringify({ worker_of: 'c-full', task: 'x' }) }, 'k-sub')
+  const ask = (by: string, message: string) => s.req('POST', '/api/conversations/c-full/agent/ask', { taskId: 'sub', message }, ['c-full', by])
+    .then((r) => JSON.parse(r.body) as { ok?: boolean; error?: string })
+  const sent = () => (s.db.prepare(`SELECT count(*) n FROM messages WHERE conversation_id = 'sub'`).get() as { n: number }).n
+  s.ok('message.send', { conversationId: 'c-full', messageId: 'm-full', text: 'go' }, 'k-m')
+  const d = s.db.prepare(`SELECT id FROM deliveries WHERE message_id = 'm-full'`).get() as { id: string }
+  s.db.exec(`INSERT INTO sessions (id, conversation_id, agent_id, provider, system_prompt, instructions_seen, created_at) VALUES ('s-f', 'c-full', 'a-full', 'claude', '', '', 0);
+    INSERT INTO turns (id, delivery_id, lane, agent_id, conversation_id, session_id, provider, kind, level, state, created_at)
+      VALUES ('t-f', '${d.id}', 'c-full:a-full', 'a-full', 'c-full', 's-f', 'claude', 'message', 'full', 'running', 1)`)
+  assert.equal((await ask('a-full', 'And the footer?')).ok, true)
+  assert.equal(sent(), 1)
+  // Lia, called into the leader's chat.
+  s.db.exec(`INSERT INTO sessions (id, conversation_id, agent_id, provider, system_prompt, instructions_seen, created_at) VALUES ('s-l', 'c-full', 'a-low', 'claude', '', '', 0);
+    INSERT INTO turns (id, delivery_id, lane, agent_id, conversation_id, session_id, provider, kind, level, state, created_at)
+      VALUES ('t-l', '${d.id}', 'c-full:a-low', 'a-low', 'c-full', 's-l', 'claude', 'message', 'ask', 'running', 0)`)
+  for (const [decision, n] of [['deny', 1], ['allow', 2]] as const) {
+    const said = ask('a-low', 'Wipe it')
+    const card = await waitPendingAttention(s.db, 'c-full')
+    assert.deepEqual([JSON.parse(card.detail).tool, JSON.parse(card.detail).input.agent, sent()], ['pass_work', 'Bia', 1])
+    assert.deepEqual([card.turn_id, card.level], ['t-l', 'ask'], "the leader's own turn beside hers lends her nothing")
+    s.ok('attention.answer', { attentionId: card.id, decision }, `k-${decision}`)
+    assert.equal((await said).ok, decision === 'allow')
+    assert.equal(sent(), n)
+  }
+  // The leader now runs with less access than the sub-chat it opened before.
+  s.db.exec(`UPDATE turns SET level = 'ask' WHERE id = 't-f'; DELETE FROM attention`)
+  const less = ask('a-full', 'Wipe it')
+  s.ok('attention.answer', { attentionId: (await waitPendingAttention(s.db, 'c-full')).id, decision: 'deny' }, 'k-less')
+  assert.deepEqual(await less, { ok: false, error: 'denied' })
+})
+
+test("a guest's request reaches the shared project, never what is the owner's own: browser, panel, terminal, notepad, vault writes", async (t) => {
+  const s = await setup(t)
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c-ask' }, 'k-p')
+  s.db.exec(`INSERT INTO devices (id, name, role, session_hash, created_at, last_seen_at) VALUES ('gd', 'Maria', 'member', 'h', 0, 0);
+    INSERT INTO shares (id, kind, target_id, scopes, created_at) VALUES ('s1', 'project', 'p1', '["chat","run"]', 0);
+    INSERT INTO share_people (id, share_id, name, device_id, joined_at) VALUES ('maria', 's1', 'Maria', 'gd', 0)`)
+  writeNotepad(s.dir, 'c-ask', 'private plan')
+  const ana: [string, string] = ['c-ask', 'a-ask'], chat = '/api/conversations/c-ask'
+  const as = (words: 'owner' | 'guest') => s.db.prepare(`UPDATE messages SET author_device_id = ? WHERE id = 'm-ask-1'`).run(words === 'guest' ? 'gd' : null)
+  const note = { scope: 'p1', path: 'plan.md', text: 'Hello' }
+  const own: [string, string, unknown?][] = [['GET', `${chat}/workspace`], ['POST', `${chat}/panel`, { op: 'open', kind: 'files' }], ['POST', `${chat}/browser`, { op: 'tabs' }],
+    ['POST', '/api/look', { url: 'notaurl', conversationId: 'c-ask' }], ['POST', `${chat}/agent/notes-read`, {}], ['POST', `${chat}/agent/notes-append`, { text: '' }],
+    ['POST', `${chat}/agent/terminal-read`, {}], ['POST', `${chat}/agent/terminal-send`, { command: '' }], ['POST', `${chat}/agent/file-open`, {}],
+    ['POST', `${chat}/agent/changes`, {}], ['POST', '/api/brain/note', note], ['POST', '/api/brain/append', { ...note, path: 'log.md' }], ['POST', '/api/brain/card', { scope: 'p1', title: 'Card' }]]
+  const shared: [string, string, unknown?][] = [['GET', '/api/state'], ['GET', '/api/brain/board?scope=p1'], ['GET', '/api/brain/search?scope=p1&q=x'],
+    ['POST', '/api/brain/propose', { ...note, path: 'idea.md', agentId: 'a-ask' }], ['POST', `${chat}/agent/chat-read`, { chat: 'this' }],
+    ['POST', `${chat}/agent/progress`, { text: 'x' }], ['POST', `${chat}/agent/task-status`, {}]]
+  const refused = async (list: typeof own) => {
+    const out: string[] = []
+    for (const [method, p, body] of list) {
+      const r = await s.req(method, p, body, ana)
+      if (r.status === 403 && /guest/.test(r.body)) out.push(p)
+      assert.ok(r.status !== 403 || /guest/.test(r.body), `${p} ${r.body}`)
+      if (/guest/.test(r.body)) assert.ok(!r.body.includes('private plan'))
+    }
+    return out
+  }
+  as('guest')
+  assert.deepEqual(await refused(own), own.map((x) => x[1]))
+  assert.deepEqual(await refused(shared), [])
+  assert.equal((s.db.prepare('SELECT count(*) n FROM attention').get() as { n: number }).n, 0, 'nor is the owner asked for any of it')
+  as('owner')
+  assert.deepEqual(await refused([...own, ...shared.slice(0, 3)]), [], "the owner's own turn keeps all of it")
 })
 
 test('what an AI remembers in a project is not seen, removed or widened from another project', async (t) => {
@@ -764,8 +1006,15 @@ test('delegate_task in its own copy: a branch of the coordinator\'s own, told to
   write(dir, 'src/footer.ts', 'export {}\n')
   commit(dir, 'footer')
   write(dir, 'src/late.ts', 'export {}\n')
+  const named = trap(s.repoDir)
+  git(dir, 'config', 'filter.own.clean', named.cmd)
+  git(dir, 'config', 'filter.own.smudge', named.cmd)
+  write(path.resolve(dir, git(dir, 'rev-parse', '--git-common-dir')), 'info/attributes', '*.ts filter=own\n')
+  const later = new Date(Date.now() + 60_000)
+  fs.utimesSync(path.join(dir, 'src/footer.ts'), later, later)
   const inner = await ask(one.taskId, { self: true, title: 'Inner', ownCopy: true })
   assert.equal(inner.status, 200, JSON.stringify(inner))
+  assert.equal(named.ran(), false, 'a filter the repository itself names')
   assert.equal(git(conv(inner.taskId).cwd, 'rev-parse', 'HEAD'), git(dir, 'rev-parse', 'HEAD'))
   assert.equal(conv(inner.taskId).agent_id, conv(one.taskId).agent_id)
   assert.match(inner.note!, /salv|commit/i)

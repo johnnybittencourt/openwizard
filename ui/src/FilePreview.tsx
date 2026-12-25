@@ -22,7 +22,7 @@ const OfficeViewer = lazy(() => import('./office/OfficeViewer.js'))
 
 type P = { convId: string; path: string; wrap: boolean; onWrap(): void; onBack(): void; canComment: boolean
   cards: ReadonlyMap<string, CardState>; onComment(c: DraftComment): void; editable?: boolean
-  line?: number; lineSeq?: number; openSeq?: number; outside?: boolean; turnId?: string; onOpenFolder?(dir: string): void }
+  line?: number; lineSeq?: number; openSeq?: number; outside?: boolean; root?: boolean; turnId?: string; onOpenFolder?(dir: string): void }
 
 /** The engine's refusal (body.error or the status) -> the line to show. */
 const why = (status: number, code: string | undefined): Key =>
@@ -38,7 +38,7 @@ const unsaved = keptTexts('file')
 type Edit = { handle: MutableRefObject<EditorHandle | null>; rev: MutableRefObject<string>; onDirty(d: boolean): void; onSave(): void }
 
 /** Monaco, loaded on first use: read-only, or the editor when `edit`. */
-function CodeView({ convId, path, text, wrap, edit, line, lineSeq }: { convId: string; path: string; text: string; wrap: boolean; edit?: Edit; line?: number; lineSeq?: number }) {
+function CodeView({ convId, path, draftKey, text, wrap, edit, line, lineSeq }: { convId: string; path: string; draftKey: string; text: string; wrap: boolean; edit?: Edit; line?: number; lineSeq?: number }) {
   const el = useRef<HTMLDivElement>(null)
   const view = useRef<EditorHandle | null>(null)
   const wrapNow = useRef(wrap)
@@ -51,7 +51,7 @@ function CodeView({ convId, path, text, wrap, edit, line, lineSeq }: { convId: s
   lineNow.current = line
   useEffect(() => {
     let live = true
-    const key = `${convId}\0${path}`
+    const key = draftKey
     let timer: ReturnType<typeof setTimeout> | undefined
     const keep = () => {
       clearTimeout(timer)
@@ -89,7 +89,7 @@ function CodeView({ convId, path, text, wrap, edit, line, lineSeq }: { convId: s
       view.current = null
       reportFileView(convId, null)
     }
-  }, [convId, path])
+  }, [convId, path, draftKey])
   useEffect(() => {
     view.current?.wrap(wrap)
   }, [wrap])
@@ -176,12 +176,15 @@ export function ZoomImage({ src, alt }: { src: string; alt: string }) {
 
 export function FilePreview(p: P) {
   const t = useT()
-  const key = `${p.convId}\0${p.path}`
+  const viewKey = `${p.convId}\0${p.path}${p.root ? '\0root' : ''}`
   const kind = filePreviewKind(p.path)
   const isMd = kind === 'markdown'
   const isOffice = kind === 'docx' || kind === 'xlsx' || kind === 'pptx'
   const isMedia = kind === 'image' || kind === 'pdf' || kind === 'video' || isOffice
   const [file, setFile] = useState<FileView | Key | null>(null)
+  // Unsaved text: one per file. The tree and a chat link name the same file, except in a project inside a bigger repository.
+  const keyOf = (f: FileView | Key | null) => `${p.convId}\0${p.path}${f && typeof f !== 'string' && f.base ? '\0root' : ''}`
+  const key = keyOf(file)
   const [mediaUrl, setMediaUrl] = useState<string | null>(null)
   const [mediaErr, setMediaErr] = useState<Key | null>(null)
   const [md, setMd] = useState(() => isMd && !p.line)
@@ -227,7 +230,7 @@ export function FilePreview(p: P) {
   useEffect(() => {
     setMd(isMd && !p.line)
     setMdText(null)
-  }, [key, isMd])
+  }, [viewKey, isMd])
 
   useEffect(() => {
     if (p.line && isMd) setMd(false)
@@ -236,7 +239,7 @@ export function FilePreview(p: P) {
   useEffect(() => {
     let live = true
     // Read again in the background (focus, end of a turn): the view stays, with its scroll, zoom and focus, unless the file changed.
-    const id = [key, p.openSeq, p.outside, p.turnId].join('\0')
+    const id = [viewKey, p.openSeq, p.outside, p.turnId].join('\0')
     const had = shown.current?.id === id ? shown.current.rev : null
     if (had === null) {
       shown.current = null
@@ -244,9 +247,9 @@ export function FilePreview(p: P) {
       setMediaUrl(null)
       setMediaErr(null)
       setConflict(false)
-      setDirty(unsaved.has(key))
+      setDirty(unsaved.has(keyOf(null)))
     }
-    const q = `path=${enc(p.path)}${p.outside ? '&outside=1' : ''}${!p.outside && p.turnId ? `&turn=${enc(p.turnId)}` : ''}`
+    const q = `path=${enc(p.path)}${p.outside ? '&outside=1' : ''}${!p.outside && p.root ? '&base=root' : ''}${!p.outside && p.turnId ? `&turn=${enc(p.turnId)}` : ''}`
     void (async () => {
       try {
         if (isMedia) {
@@ -280,7 +283,11 @@ export function FilePreview(p: P) {
           setFile('preview.missing')
           return
         }
-        if (r.ok && body) rev.current = unsaved.get(key)?.rev ?? body.rev // a kept draft saves against the version it started from
+        if (r.ok && body) {
+          const kept = unsaved.get(keyOf(body))
+          rev.current = kept?.rev ?? body.rev // a kept draft saves against the version it started from
+          setDirty(!!kept)
+        }
         setFile(r.ok && body ? body : why(r.status, body?.error))
       } catch {
         if (!live || had !== null) return
@@ -291,7 +298,7 @@ export function FilePreview(p: P) {
     return () => {
       live = false
     }
-  }, [key, loads, p.openSeq, isMedia, p.outside, p.turnId])
+  }, [viewKey, loads, p.openSeq, isMedia, p.outside, p.turnId])
   useEffect(() => () => { if (objUrl.current) URL.revokeObjectURL(objUrl.current) }, [])
   const rows = useMemo<Row[]>(() => {
     if (!file || typeof file === 'string') return []
@@ -311,6 +318,7 @@ export function FilePreview(p: P) {
     const r = await postJson<{ ok?: boolean; rev?: string }>(`/api/conversations/${enc(p.convId)}/file/restore`, {
       path: p.path,
       ...(tid ? { turnId: tid } : {}),
+      ...(p.root ? { base: 'root' } : {}),
     })
     setRestoring(false)
     if (r.status === 200) {
@@ -318,6 +326,7 @@ export function FilePreview(p: P) {
       setLoads((n) => n + 1)
       reloadConversation(p.convId)
     } else {
+      if (r.status === 409) setLoads((n) => n + 1)
       toast({ key: 'preview.restoreFailed' })
     }
   }
@@ -331,7 +340,7 @@ export function FilePreview(p: P) {
     if (text === undefined) return // nothing typed
     busy.current = true
     setSaving(true)
-    const r = await postJson<{ rev: string }>(`/api/conversations/${enc(p.convId)}/file`, { path: p.path, text, rev: rev.current, ...(force && { force: true }) })
+    const r = await postJson<{ rev: string }>(`/api/conversations/${enc(p.convId)}/file`, { path: p.path, text, rev: rev.current, ...(p.root && { base: 'root' }), ...(force && { force: true }) })
     busy.current = false
     setSaving(false)
     if (r.status === 200 && r.body) {
@@ -423,7 +432,7 @@ export function FilePreview(p: P) {
                 <div className="fb-body">
                   <Lines convId={p.convId} path={p.path} rows={rows} split={false} diff={false} canComment={p.canComment} cards={p.cards} onComment={p.onComment} />
                 </div>
-              ) : <CodeView key={gen} convId={p.convId} path={p.path} text={file.text} wrap={p.wrap} edit={edit} line={p.line} lineSeq={p.lineSeq} />
+              ) : <CodeView key={gen} convId={p.convId} path={p.path} draftKey={key} text={file.text} wrap={p.wrap} edit={edit} line={p.line} lineSeq={p.lineSeq} />
             )}
       {!isMedia && file && typeof file !== 'string' && (
         <footer className="fp-foot">

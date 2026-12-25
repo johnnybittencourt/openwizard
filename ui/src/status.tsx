@@ -361,6 +361,7 @@ const untested = (p: ProviderStatus) => p.found && !!p.version && !!p.testedVers
 /** Calm bands over the conversation: a CLI version the app was not tested with, and what the last restart cut. */
 export function Bands({ showRecovered = true }: { showRecovered?: boolean } = {}) {
   const t = useT()
+  const { lang } = usePrefs()
   const s = useEngineState()
   const needsToken = useNeedsToken()
   const [closed, setClosed] = useState<string[]>([])
@@ -372,6 +373,10 @@ export function Bands({ showRecovered = true }: { showRecovered?: boolean } = {}
   if (r && (r.cut || r.uncertain))
     items.push(['recovered', [r.cut && t('notice.recovered', { n: r.cut }), r.continued && t('notice.recoveredContinued', { n: r.continued }),
       r.uncertain && t('notice.recoveredUncertain', { n: r.uncertain })].filter(Boolean).join(' ')])
+  if (s.engine.replaced) {
+    const at = s.engine.replaced.from
+    items.push(['replaced', at === null ? t('notice.dbLost') : t('notice.dbReplaced', { date: new Date(at).toLocaleString(lang, { dateStyle: 'medium', timeStyle: 'short' }) })])
+  }
   const open = items.filter(([k]) => !closed.includes(k))
   if (!open.length) return null
   return (

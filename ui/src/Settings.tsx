@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import type { EnterMode } from '../../shared/chat/keys.js'
 import type { Key } from '../../shared/i18n/index.js'
-import { KEY_COMMANDS } from '../../shared/keybindings.js'
+import { KEY_COMMANDS, matchChord } from '../../shared/keybindings.js'
 import { SHOWN_DEFS } from '../../shared/settings.js'
 import { MOVED_TABS, OLD_WORDS, SETTINGS_PAGES } from '../../shared/settingsDefs.js'
 import { replaceHash, scrollTo } from './App.js'
@@ -294,7 +294,7 @@ export function Settings({ page: asked, sub, onClose }: { page: string; sub?: st
         !e.metaKey &&
         !e.altKey &&
         !(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable))
-      const find = e.key.toLowerCase() === 'f' && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey
+      const find = matchChord(e, 'mod+f')
       if (!slash && !find) return
       e.preventDefault()
       if (!navRef.current.open && matchMedia('(max-width: 480px)').matches) navRef.current.show()

@@ -15,6 +15,7 @@ const {
   isAllowedBrowserUrl,
   normalizeScrollDirection,
   pageCheckError,
+  sensitivePress,
   trimVisibleText,
 } = require('../dist/shared/browserControl.js')
 
@@ -242,7 +243,7 @@ const DEEP_HELPERS = `
         cur = cur.shadowRoot.activeElement;
         continue;
       }
-      if (cur.tagName && cur.tagName.toUpperCase() === 'IFRAME') {
+      if (/^I?FRAME$/i.test(cur.tagName || '')) {
         try {
           const cd = cur.contentDocument;
           if (cd && cd.activeElement) {
@@ -561,8 +562,65 @@ function locateRefScript(ref, focus) {
       editable,
       textField,
       isSelect,
-      password: inputType === 'password',
     };
+  })()`
+}
+
+// What pressing `key` ('Click', 'Enter', 'Space'), or writing ('Type'), would set off, for shared/browserControl.ts sensitivePress. No ref: whatever has the focus.
+function pressTargetScript(ref, key) {
+  return `(() => {
+    ${DEEP_HELPERS}
+    const key = ${JSON.stringify(key)};
+    const el = ${ref ? `findByRef(${JSON.stringify(ref)})` : 'deepActiveElement()'};
+    if (!el) return null;
+    const tagOf = (e) => (e.tagName || '').toLowerCase();
+    const attr = (e, n) => (e.getAttribute(n) || '').trim();
+    const words = (n) => ((n && (n.innerText || n.textContent)) || '').trim().slice(0, 120);
+    const typeOf = (e) => tagOf(e) === 'input' ? (attr(e, 'type') || 'text').toLowerCase() : '';
+    const isButton = (e) => /^(button|submit|reset|image)$/.test(typeOf(e));
+    const multiline = tagOf(el) === 'textarea' || Boolean(el.isContentEditable);
+    const text = (e) => tagOf(e) === 'textarea' || e.isContentEditable || (tagOf(e) === 'input' && !isButton(e) && !/^(checkbox|radio|file|range|color)$/.test(typeOf(e)));
+    const describe = (e) => {
+      const root = e.getRootNode();
+      const by = attr(e, 'aria-labelledby').split(/\\s+/).filter(Boolean).map((id) => words(root.getElementById && root.getElementById(id))).join(' ').trim();
+      const pic = e.querySelector('img[alt]');
+      const label = attr(e, 'aria-label') || by || words(e.labels && e.labels[0]) || attr(e, 'title') || attr(e, 'alt') || (isButton(e) ? e.value || '' : '') || (pic ? attr(pic, 'alt') : '');
+      const own = text(e) ? '' : words(e); // what is written in a field is not its name
+      return { tag: tagOf(e), type: typeOf(e), label, text: own, placeholder: attr(e, 'placeholder') || attr(e, 'aria-placeholder') || attr(e, 'data-placeholder'), href: label || own ? '' : e.href || '',
+        hint: [attr(e, 'autocomplete'), attr(e, 'name'), attr(e, 'id')].join(' ') };
+    };
+    if (key === 'Click') return { element: describe(el) };
+    if (/^i?frame$/.test(tagOf(el)) && !el.contentDocument) return key === 'Space' ? null : { unseen: true };
+    if (key === 'Type') return text(el) ? { element: describe(el), write: true } : null;
+    if (el === el.ownerDocument.body && !multiline) return null;
+    const field = text(el) || (tagOf(el) === 'input' && !isButton(el));
+    if (key === 'Space') return text(el) || /^(a|select)$/.test(tagOf(el)) ? null : { element: describe(el) };
+    if (tagOf(el) === 'select' || (key === 'Shift+Enter' && multiline)) return null; // there it is only a new line
+    if (!field) return { element: describe(el) };
+    const search = typeOf(el) === 'search' || /^(searchbox|combobox)$/.test(attr(el, 'role')) || attr(el, 'enterkeyhint') === 'search' || Boolean(el.closest('[role=search],search'));
+    const isPress = (e) => tagOf(e) === 'button' || isButton(e) || attr(e, 'role') === 'button';
+    const form = el.form || el.closest('form');
+    let all = form ? [...form.elements, ...form.querySelectorAll('input[type=image],[role=button]')].filter(isPress) : [];
+    // No form: the page's script decides what Enter does, most likely the button beside the field.
+    // ponytail: a box with many buttons is a list or a toolbar, not the field's own; read the page's key listeners if one gets through.
+    if (!form && !search && !/search|filter|busca|pesquis|filtr/i.test(Object.values(describe(el)).join(' '))) {
+      const parentOf = (n) => n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
+      const named = (e) => /[a-z\u00c0-\u024f]{2}/i.test(words(e));
+      for (let box = parentOf(el); box; box = parentOf(box)) {
+        const found = [...box.querySelectorAll('button,input,[role=button]')].filter(isPress);
+        if (!found.length) continue;
+        if (found.length > 6) break;
+        all = found;
+        if (found.some(named)) break;
+      }
+    }
+    const submit = form && all.find((e) => /^(submit|image)$/.test(e.type));
+    return { element: describe(el), enter: {
+      submit: submit ? describe(submit) : null,
+      others: multiline || !submit ? all.filter((e) => e !== submit).map(describe) : [],
+      multiline,
+      search,
+    } };
   })()`
 }
 
@@ -810,22 +868,11 @@ async function dispatchRealClick(view, x, y, check) {
   }
 }
 
-// The field that would take the text, inside shadow roots and frames too; null in a frame of another site.
-const FOCUS_SCRIPT = `(() => {
-  for (let root = document; ;) {
-    const el = root.activeElement;
-    if (el?.shadowRoot?.activeElement) root = el.shadowRoot;
-    else if (el?.tagName !== 'IFRAME' && el?.tagName !== 'FRAME') return { password: el?.tagName === 'INPUT' && el.type === 'password' };
-    else if (el.contentDocument) root = el.contentDocument;
-    else return null;
-  }
-})()`
-
 /** Before anything is written: `check` with the field that has the focus right now. */
 async function checkFocus(view, check) {
-  const field = await evalValue(view, FOCUS_SCRIPT)
+  const field = await evalValue(view, pressTargetScript(null, 'Type'))
   // What is there cannot be seen, and Electron's insertText crashes the app.
-  if (!field) throw new Error('focus_in_cross_site_frame')
+  if (field?.unseen) throw new Error('focus_in_cross_site_frame')
   check(field)
 }
 
@@ -921,10 +968,14 @@ function showAgentCursorScript(loc, agent, kind) {
 const KEY_CODES = { ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', ' ': 'Space' }
 const MODIFIERS = { alt: 'alt', option: 'alt', control: 'control', ctrl: 'control', meta: 'meta', cmd: 'meta', command: 'meta', shift: 'shift' }
 
-async function dispatchKeyCombo(view, rawKey, check) {
+function splitKeyCombo(rawKey) {
   const parts = String(rawKey || '').split('+').map((s) => s.trim()).filter(Boolean)
-  if (!parts.length) return
-  const main = parts.pop()
+  return { main: parts.pop(), parts }
+}
+
+async function dispatchKeyCombo(view, rawKey, check) {
+  const { main, parts } = splitKeyCombo(rawKey)
+  if (!main) return
   const modifiers = parts.map((p) => MODIFIERS[p.toLowerCase()]).filter(Boolean)
   const keyCode = KEY_CODES[main] ?? main
   const typed = !modifiers.length && (main.length === 1 || main === 'Enter' || main === 'Space')
@@ -952,10 +1003,20 @@ async function runBrowserCdp(view, req, shotsDir) {
   st.activeAction = action
 
   // The page that is open right now, looked at again before each press, key, text or file.
-  const check = (loc) => {
+  // `target` is what would be pressed or written in, as read on the page itself: a name the agent gave, an old ref or a key says nothing of it.
+  const check = (target) => {
     const error = pageCheckError(req, view.getURL())
     if (error) throw new Error(error)
-    if (loc?.password && !req.sensitive) throw new Error('password_field: stopped before typing. Call browser_read and use browser_type with the ref of the field, so the person can be asked')
+    const hit = sensitivePress(target, view.getURL())
+    if (hit && hit.reason !== req.sensitive && !req.approved?.includes(hit.reason)) throw new Error(`sensitive:${hit.reason}:${hit.label}`)
+  }
+  const guard = async (ref, key) => check(await evalValue(view, pressTargetScript(ref, key)))
+  // Typing can change what Enter does. The text is already there, so this one is not asked and repeated.
+  const submit = async () => {
+    await guard(null, 'Enter').catch((err) => {
+      throw /^sensitive:/.test(err?.message) ? new Error('typed_not_sent: the text is in the field, but it was not sent. Use browser_key with Enter, so the person can be asked') : err
+    })
+    await dispatchKeyCombo(view, 'Enter', check)
   }
   const interrupted = () => action.interrupted || ac.signal.aborted || view.isDestroyed()
 
@@ -1109,6 +1170,7 @@ async function runBrowserCdp(view, req, shotsDir) {
       const loc = await evalValue(view, locateRefScript(ref, false))
       if (interrupted()) return { ok: false, error: 'interrupted' }
       if (!loc?.ok) return { ok: false, error: 'ref_not_found' }
+      await guard(ref, 'Click')
       const beforeUrl = view.getURL()
       const beforeMut = await markMutations(view)
       try { await evalValue(view, showAgentCursorScript(loc, req.agent, 'click')) } catch {}
@@ -1133,7 +1195,8 @@ async function runBrowserCdp(view, req, shotsDir) {
       const loc = await evalValue(view, locateRefScript(ref, true))
       if (interrupted()) return { ok: false, error: 'interrupted' }
       if (!loc?.ok) return { ok: false, error: 'ref_not_found' }
-      check(loc)
+      await guard(ref, loc.textField || loc.editable ? 'Type' : 'Click')
+      if (req.submit === true) await guard(ref, 'Enter')
       const beforeUrl = view.getURL()
       const beforeMut = await markMutations(view)
       try { await evalValue(view, showAgentCursorScript(loc, req.agent, 'type')) } catch {}
@@ -1143,9 +1206,7 @@ async function runBrowserCdp(view, req, shotsDir) {
         if (text.length > 0) {
           await dispatchText(view, text, check)
         }
-        if (req.submit === true) {
-          await dispatchKeyCombo(view, 'Enter', check)
-        }
+        if (req.submit === true) await submit()
       })
       if (interrupted()) return { ok: false, error: 'interrupted' }
       const settled = await settle(view, ac.signal, beforeUrl, beforeMut)
@@ -1161,6 +1222,8 @@ async function runBrowserCdp(view, req, shotsDir) {
       const beforeUrl = view.getURL()
       const beforeMut = await markMutations(view)
       const filled = []
+      const last = req.submit === true ? await resolveRef(view, fields[fields.length - 1]) : null
+      if (last) await guard(last, 'Enter')
       for (const f of fields) {
         if (interrupted()) return { ok: false, error: 'interrupted' }
         const hasRef = typeof f?.ref === 'string' && f.ref.trim().length > 0
@@ -1173,7 +1236,7 @@ async function runBrowserCdp(view, req, shotsDir) {
         const loc = await evalValue(view, locateRefScript(ref, true))
         if (interrupted()) return { ok: false, error: 'interrupted' }
         if (!loc?.ok) return { ok: false, error: 'ref_not_found' }
-        check(loc)
+        await guard(ref, loc.textField || loc.editable ? 'Type' : 'Click')
         try { await evalValue(view, showAgentCursorScript(loc, req.agent, 'type')) } catch {}
         await withAgentInput(st, async () => {
           await dispatchRealClick(view, loc.x, loc.y, check)
@@ -1187,9 +1250,7 @@ async function runBrowserCdp(view, req, shotsDir) {
         filled.push(ref)
       }
       if (req.submit === true) {
-        await withAgentInput(st, async () => {
-          await dispatchKeyCombo(view, 'Enter', check)
-        })
+        await withAgentInput(st, submit)
       }
       if (interrupted()) return { ok: false, error: 'interrupted' }
       const settled = await settle(view, ac.signal, beforeUrl, beforeMut)
@@ -1248,6 +1309,7 @@ async function runBrowserCdp(view, req, shotsDir) {
         ? req.label.trim()
         : (typeof req.value === 'string' ? req.value.trim() : '')
       if (!want) return { ok: false, error: 'bad_request' }
+      await guard(ref, 'Click')
       await withAgentInput(st, async () => {
         await dispatchRealClick(view, loc.x, loc.y, check)
       })
@@ -1277,6 +1339,9 @@ async function runBrowserCdp(view, req, shotsDir) {
       const optLoc = await evalValue(view, locateRefScript(picked.ref, false))
       if (interrupted()) return { ok: false, error: 'interrupted' }
       if (!optLoc?.ok) return { ok: false, error: 'ref_not_found' }
+      await guard(picked.ref, 'Click').catch((err) => {
+        throw /^sensitive:/.test(err?.message) ? new Error(`sensitive_option: the list is open, nothing was chosen. Use browser_click with ref ${picked.ref}, so the person can be asked`) : err
+      })
       const optBeforeUrl = view.getURL()
       const optBeforeMut = await markMutations(view)
       try { await evalValue(view, showAgentCursorScript(optLoc, req.agent, 'click')) } catch {}
@@ -1294,6 +1359,8 @@ async function runBrowserCdp(view, req, shotsDir) {
       const key = typeof req.key === 'string' ? req.key.trim() : ''
       if (!key) return { ok: false, error: 'bad_request' }
       if (interrupted()) return { ok: false, error: 'interrupted' }
+      const { main = '', parts } = splitKeyCombo(key)
+      if (/^(enter|return|numpadenter|space)$/i.test(main)) await guard(null, /^space$/i.test(main) ? 'Space' : /^shift$/i.test(parts.join('+')) ? 'Shift+Enter' : 'Enter')
       const beforeUrl = view.getURL()
       const beforeMut = await markMutations(view)
       await withAgentInput(st, async () => {

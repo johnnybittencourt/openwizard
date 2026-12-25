@@ -7,7 +7,7 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { HttpError, readJson, type RouteCtx } from './api.js'
 import { createActions } from './actions.js'
-import { bareOrigin, commit, cpHarness, git, gitEnv, rmTemp, snapshotGitState, tempRepo } from './gitkit.js'
+import { bareOrigin, commit, cpHarness, git, gitEnv, rmTemp, snapshotGitState, tempRepo, trap } from './gitkit.js'
 import { discard, listWorktrees, worktreeRoutes } from './worktree.js'
 import { worktreeDir } from './rows.js'
 
@@ -81,6 +81,7 @@ test('worktree refusals: no commits yet, a folder without Git, bad input; the pr
   const unborn = tempRepo()
   const plain = tempRepo({ init: false })
   const repo = tempRepo({ files: { 'a.txt': 'a' }, commit: true })
+  const moved = `${repo}-moved`
   try {
     const p1 = k.project(unborn, 'p-unborn', 'Vazio')
     assert.deepEqual(await k.post({ projectId: p1.id, conversationId: 'c1', text: 'x' }), { status: 409, body: { error: 'no_commits' } })
@@ -98,9 +99,11 @@ test('worktree refusals: no commits yet, a folder without Git, bad input; the pr
     assert.equal(r.body.branch, 'wt/c5', 'nothing left of the text: the conversation id')
     commit(r.body.cwd, 'in the worktree') // the agent's commits stay on its branch
     assert.equal(git(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
+    fs.renameSync(repo, moved) // with the app open: its repository was already looked up
+    assert.deepEqual(await k.post({ projectId: p3.id, conversationId: 'c6', text: 'x' }), { status: 409, body: { error: 'project_folder_missing' } })
   } finally {
     await k.h.close()
-    for (const d of [unborn, plain, repo]) rmTemp(d)
+    for (const d of [unborn, plain, repo, moved]) rmTemp(d)
   }
 })
 
@@ -194,6 +197,31 @@ test('a copy taken back goes whole, also when Git holds on to it; its branch goe
   }
 })
 
+test('a new worktree runs no filter or hook the repository itself names; one the person set for the computer still runs', async () => {
+  const k = await kit()
+  const repo = tempRepo({ files: { 'a.txt': 'a\n', '.gitattributes': '*.txt filter=own\n' }, commit: true })
+  const globalConfig = gitEnv.GIT_CONFIG_GLOBAL!
+  try {
+    const p = k.project(repo, 'proj-filter01', 'Zip'), t = trap(repo)
+    git(repo, 'config', 'filter.own.smudge', t.cmd)
+    git(repo, 'config', 'filter.own.required', 'true')
+    git(repo, 'config', 'hook.x.command', t.cmd)
+    for (const e of ['post-checkout', 'reference-transaction', 'post-index-change']) git(repo, 'config', '--add', 'hook.x.event', e)
+    const r = await k.post({ projectId: p.id, conversationId: 'conv-00000001', text: 'um' })
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    assert.equal(t.ran(), false)
+    assert.equal(fs.readFileSync(path.join(r.body.cwd, 'a.txt'), 'utf8').trim(), 'a')
+    git(repo, 'config', '--remove-section', 'filter.own')
+    fs.writeFileSync(globalConfig, `[filter "own"]\n\tsmudge = "${t.cmd}"\n`)
+    assert.equal((await k.post({ projectId: p.id, conversationId: 'conv-00000002', text: 'dois' })).status, 200)
+    assert.equal(t.ran(), true)
+  } finally {
+    fs.writeFileSync(globalConfig, '')
+    await k.h.close()
+    rmTemp(repo)
+  }
+})
+
 test('worktree list parsing', () => {
   const m = listWorktrees('worktree /r\nHEAD abc\nbranch refs/heads/main\n\nworktree /w/x\nHEAD def\ndetached\nlocked initializing\n\nworktree /b\nbare\nlocked\n')
   assert.equal(m.size, 3)
@@ -223,6 +251,15 @@ test('"start from the origin": only when chosen; the fetched remote tip is the s
     assert.equal(git(r.body.cwd, 'rev-parse', 'HEAD'), pushed)
     assert.equal(r.body.base, `origin/main@${pushed.slice(0, 7)}`)
     assert.equal(fs.existsSync(path.join(r.body.cwd, 'b.txt')), false)
+    // The setting fetches by itself: no program the repository names. A choice made for this one chat is the person's.
+    const t = trap(repo)
+    git(repo, 'config', 'remote.origin.uploadpack', t.end)
+    const named = await k.post({ projectId: p.id, conversationId: 'conv-00000004', text: 'quatro' })
+    assert.equal(git(named.body.cwd, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'HEAD'))
+    assert.equal(t.ran(), false)
+    await k.post({ projectId: p.id, conversationId: 'conv-00000005', text: 'cinco', fromOrigin: true })
+    assert.equal(t.ran(), true)
+    git(repo, 'config', '--unset', 'remote.origin.uploadpack')
     git(repo, 'remote', 'set-url', 'origin', path.join(path.dirname(origin), 'gone.git'))
     const off = await k.post({ projectId: p.id, conversationId: 'conv-00000003', text: 'tres' })
     assert.equal(git(off.body.cwd, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'HEAD'), 'a failed fetch falls back to HEAD')
@@ -245,6 +282,25 @@ test('submodules of a new worktree follow the setting: recursive by default, non
     const p = k.project(repo, 'proj-submod01', 'Sub')
     const on = await k.post({ projectId: p.id, conversationId: 'conv-00000001', text: 'um' })
     assert.equal(fs.existsSync(path.join(on.body.cwd, 'lib', 's.txt')), true)
+    const t = trap(repo)
+    git(repo, 'config', 'submodule.lib.update', `!${t.end}`)
+    const named = await k.post({ projectId: p.id, conversationId: 'conv-00000003', text: 'tres' })
+    assert.equal(named.status, 200)
+    assert.equal(t.ran(), false, 'a program the repository names to update it')
+    git(repo, 'config', '--unset', 'submodule.lib.update')
+    git(repo, 'config', 'remote.origin.uploadpack', t.end)
+    const netNamed = await k.post({ projectId: p.id, conversationId: 'conv-00000004', text: 'quatro' })
+    assert.equal(netNamed.status, 200)
+    assert.equal(t.ran(), false, 'a network program the repository names during submodule update')
+    assert.equal(fs.existsSync(path.join(netNamed.body.cwd, 'lib', 's.txt')), false)
+    git(repo, 'config', '--unset', 'remote.origin.uploadpack')
+    // A clean superproject with a hostile submodule config under .git/modules/lib/config must not run it either.
+    git(path.join(repo, '.git', 'modules', 'lib'), 'config', 'filter.evil.smudge', t.cmd)
+    const subNamed = await k.post({ projectId: p.id, conversationId: 'conv-00000005', text: 'cinco' })
+    assert.equal(subNamed.status, 200)
+    assert.equal(t.ran(), false, 'a filter named inside .git/modules/lib/config')
+    assert.equal(fs.existsSync(path.join(subNamed.body.cwd, 'lib', 's.txt')), false)
+    git(path.join(repo, '.git', 'modules', 'lib'), 'config', '--remove-section', 'filter.evil')
     setPrefs(k, { worktreeSubmodules: 'none' })
     const off = await k.post({ projectId: p.id, conversationId: 'conv-00000002', text: 'dois' })
     assert.equal(fs.existsSync(path.join(off.body.cwd, 'lib', 's.txt')), false)

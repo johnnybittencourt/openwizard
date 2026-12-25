@@ -10,6 +10,7 @@ import type { Bin } from './model.js'
 import { killTree, spawnCli } from './procs.js'
 import { redact } from './redact.js'
 import { folderKey, within } from './rows.js'
+import { LFS, NET_RUNS } from './staysHere.js'
 
 export type GitErrorCode = 'missing' | 'git_old' | 'timeout' | 'untrusted' | 'failed' | 'too_big' | 'closed'
 export class GitError extends Error {
@@ -20,7 +21,9 @@ export class GitError extends Error {
 export type GitRunOpts = { cwd: string; env?: Record<string, string> /* after the scrub */; input?: string | Buffer
   timeoutMs?: number /* default 30 s */; maxBytes?: number /* stdout cap, default 64 MiB */
   cut?: boolean /* over maxBytes: return what fits with cut=true instead of throwing too_big */
-  magic?: boolean /* pathspec magic on (default: GIT_LITERAL_PATHSPECS=1) */; ok?: number[] /* exit codes that are not errors */ }
+  magic?: boolean /* pathspec magic on (default: GIT_LITERAL_PATHSPECS=1) */; ok?: number[] /* exit codes that are not errors */
+  noFilters?: Pick<Repo, 'gitDir' | 'commonDir'> /* reads the app makes by itself: no conversion program named by this repository's own config runs */
+  unattended?: true /* network nobody asked for: refused (untrusted) where the repository's own config names a program for it */ }
 export type GitOut = { stdout: Buffer; stderr: string; code: number; cut?: boolean }
 /** Where a folder's restore points live. shadow = a private bare repo in the data dir (folder without Git). */
 export type Repo = { root: string; gitDir: string; commonDir: string; shadow: boolean }
@@ -67,6 +70,58 @@ export const SHADOW_EXCLUDE = 'node_modules/\n.venv/\n__pycache__/\ndist/\nbuild
 // Shadow trees keep the bytes as they are on disk (no EOL conversion, no filters): restoring one = its blob.
 const SHADOW_ATTRIBUTES = '* -text -filter -ident -working-tree-encoding\n'
 const MIN = [2, 30] as const
+const GIT_CRYPT = /^"?git-crypt"? (?:clean|smudge)(?: --key-name=[\w-]+)?$/
+
+type Runs = { net: boolean /* a program for the network */; update: boolean /* a submodule's */; hooks: string[]; filters: string[] /* -c that turn them off */ }
+const NO_RUNS: Runs = { net: false, update: false, hooks: [], filters: [] }
+/** What the person clicks keeps the repository's own transport and login. */
+const ASKED = new Set(['push', 'fetch', 'ls-remote', 'commit', 'checkout'])
+/** The text of a config that may name a program (a wide net: Git itself then says what is set, and where). */
+const MAY_RUN = /filter|include|\[\s*(?:hook|protocol|http)\b|sshcommand|askpass|gitproxy|alternaterefs|uploadpack|\bvcs\b|credential|remote-|\blfs\b/i
+const NAMED_HELPER = /^(?:|manager|manager-core|store|cache|wincred|osxkeychain|libsecret|!gh auth git-credential)$/
+const SSH_KEY = /^ssh(?: -i (?:(?![\\/]{2})[\w.~:/\\-]+|"(?![\\/]{2})[\w.~:/\\ -]+"|'(?![\\/]{2})[\w.~:/\\ -]+')| -o ?(?:IdentitiesOnly|BatchMode)=(?:yes|no)| -F ?\/dev\/null)*$/i
+/** A network setting people do keep in one repository: another SSH key or user, a login keeper that comes with Git. */
+const plainNet = (k: string, v: string): boolean => k === 'protocol.version' ? true : k === 'core.sshcommand' ? SSH_KEY.test(v) : k.endsWith('.uploadpack') ? v === 'git-upload-pack'
+  : /^credential\..*helper$/s.test(k) ? NAMED_HELPER.test(v) : /^credential\.(?:.*\.)?(?:username|usehttppath|provider|interactive)$/s.test(k)
+const readText = (f: string): string => { try { return fs.readFileSync(f, 'utf8') } catch { return '' } }
+/** A git dir and the one it shares (a worktree's). */
+const gitDirs = (dir: string): string[] => {
+  const common = readText(path.join(dir, 'commondir')).trim()
+  return common ? [path.resolve(dir, common), dir] : [dir]
+}
+/** Every repository around a folder: which one Git picks depends on what is whole, so all of them count. */
+function gitDirsAbove(cwd: string): string[] {
+  const out: string[] = []
+  for (let d = real(cwd); ; d = path.dirname(d)) {
+    const at = path.join(d, '.git'), st = fs.statSync(at, { throwIfNoEntry: false })
+    if (st?.isDirectory()) out.push(...gitDirs(at))
+    else if (st) out.push(...gitDirs(path.resolve(d, /^gitdir: (.*?)\r?\n?$/s.exec(readText(at))?.[1] ?? '.git')))
+    if (fs.existsSync(path.join(d, 'HEAD')) && fs.existsSync(path.join(d, 'config'))) out.push(...gitDirs(d)) // a bare one, or inside .git
+    if (path.dirname(d) === d) return out
+  }
+}
+/** Existing submodule git dirs under `<gitDir>/modules`, walked recursively (nested submodules too). */
+function submoduleGitDirs(dirs: string[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  let left = 500
+  const walk = (at: string) => {
+    if (left-- <= 0) return
+    let entries: fs.Dirent[] = []
+    try { entries = fs.readdirSync(at, { withFileTypes: true }) } catch { return }
+    for (const e of entries) {
+      if (!e.isDirectory() && !e.isSymbolicLink()) continue
+      const p = path.join(at, e.name)
+      const rp = real(p)
+      if (seen.has(rp)) continue
+      seen.add(rp)
+      if (fs.existsSync(path.join(p, 'config')) && fs.existsSync(path.join(p, 'HEAD'))) out.push(p)
+      walk(p)
+    }
+  }
+  for (const d of dirs) walk(path.join(d, 'modules'))
+  return out
+}
 
 export function createGit(o: { bin: Bin | null; findGit?: () => Bin | null /* looks again while Git is missing */; retryMs?: number; dataDir: string; chatsDir: string; worktreesDir: string; home: string
   platform?: NodeJS.Platform /* tests: macOS stub detection */; xcodeSelect?: Bin /* default xcode-select */
@@ -80,6 +135,7 @@ export function createGit(o: { bin: Bin | null; findGit?: () => Bin | null /* lo
   const pending = new Set<Promise<unknown>>()
   const locks = new Map<string, Promise<unknown>>()
   const repos = new Map<string, Promise<Repo | { skip: string }>>()
+  const asked = new Map<string, { text: string; at: number; runs: Promise<Runs> }>() // by the repository's folders
   let closed = false
   let bin = o.bin
   let avail: ReturnType<Git['available']> | undefined
@@ -141,14 +197,67 @@ export function createGit(o: { bin: Bin | null; findGit?: () => Bin | null /* lo
     if (!bin) return Promise.reject(new GitError('missing'))
     fs.mkdirSync(hooks, { recursive: true })
     return spawnRaw(bin, ['-c', `core.hooksPath=${hooks}`, '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'core.longpaths=true',
-      '-c', 'core.quotepath=off', '-c', 'color.ui=false', '--no-optional-locks', ...args], ro)
+      '-c', 'core.quotepath=off', '-c', 'color.ui=false', '-c', 'core.pager=cat', '-c', 'log.showSignature=false', '--no-optional-locks', ...args], ro)
   }
   const run = async (args: string[], ro: GitRunOpts): Promise<GitOut> => {
     if (isAppleStub()) {
       const a = await available()
       if (!a.ok && a.code === 'missing') throw new GitError('missing')
     }
-    return exec(args, ro)
+    const own = await repoRuns(args, ro)
+    if ((ro.unattended && own.net) || (args[0] === 'submodule' && own.update)) throw new GitError('untrusted')
+    if (args[0] === 'submodule') {
+      const baseDirs = ro.noFilters ? [ro.noFilters.commonDir, ro.noFilters.gitDir] : ro.env?.GIT_DIR ? gitDirs(ro.env.GIT_DIR) : gitDirsAbove(ro.cwd)
+      for (const sub of submoduleGitDirs(baseDirs)) {
+        const subText = [path.join(sub, 'config'), path.join(sub, 'config.worktree')].map(readText).join('\n')
+        if (!MAY_RUN.test(subText) && !/update\s*=\s*!/i.test(subText)) continue
+        const subRuns = await askRuns({ cwd: ro.cwd, env: { ...ro.env, GIT_DIR: sub } })
+        if (subRuns.net || subRuns.update || subRuns.hooks.length || subRuns.filters.length) throw new GitError('untrusted')
+      }
+    }
+    const off = [...own.hooks, ...(ro.noFilters ? own.filters : [])]
+    if (ASKED.has(args[0]!) && !ro.unattended) return exec([...off, ...args], ro)
+    // Any reading call fetches what a partial clone lacks, through the transport the repository names.
+    return exec(['-c', 'protocol.ext.allow=never', '-c', 'protocol.fd.allow=never', ...off, ...args], own.net ? { ...ro, env: { ...ro.env, GIT_NO_LAZY_FETCH: '1', GIT_LFS_SKIP_SMUDGE: '1' } } : ro)
+  }
+  /** The programs this repository's own config names (a folder can arrive with its .git inside), and the -c that turn them off.
+   *  What the person set for the whole computer always stays. filters: large files and git-crypt keep working; never off for a
+   *  commit, it would store other bytes. Git is asked only when the text of the config can hold one. */
+  async function repoRuns(args: string[], ro: GitRunOpts): Promise<Runs> {
+    const dirs = ro.noFilters ? [ro.noFilters.commonDir, ro.noFilters.gitDir] : ro.env?.GIT_DIR ? gitDirs(ro.env.GIT_DIR) : gitDirsAbove(ro.cwd)
+    const text = dirs.flatMap((d) => [path.join(d, 'config'), path.join(d, 'config.worktree')]).map(readText).join('\n')
+    if (!MAY_RUN.test(text) && args[0] !== 'submodule') return NO_RUNS
+    const key = dirs.join('\0')
+    const had = asked.get(key)
+    // An included file can change on its own.
+    if (had?.text === text && (Date.now() - had.at < 1_000 || !/include/i.test(text))) return had.runs
+    const runs = askRuns(ro)
+    asked.set(key, { text, at: Date.now(), runs })
+    runs.catch(() => { if (asked.get(key)?.runs === runs) asked.delete(key) })
+    return runs
+  }
+  async function askRuns(ro: GitRunOpts): Promise<Runs> {
+    const all = (await exec(['config', '--includes', '--show-scope', '-z', '--get-regexp',
+      '^(filter|hook|core|credential|remote|alias|http|protocol|lfs|submodule)\\.'], { cwd: ro.cwd, env: ro.env, ok: [0, 1] })).stdout.toString().split('\0')
+    const hooks = new Set<string>(), filters = new Set<string>(), lfs = new Set<string>()
+    let net = false, update = false, extension = false
+    for (let i = 0; i + 1 < all.length; i += 2) {
+      const [name = '', ...rest] = all[i + 1]!.split('\n')
+      const value = rest.join('\n'), k = name.toLowerCase()
+      const filter = /^filter\.(.*)\.(?:clean|smudge|process)$/s.exec(name)?.[1]
+      if (filter !== undefined && LFS.test(value)) lfs.add(filter)
+      if (!/^(?:local|worktree)$/.test(all[i]!)) continue
+      if (filter !== undefined && value && !LFS.test(value) && !GIT_CRYPT.test(value)) filters.add(filter)
+      const hook = /^hook\.(.*)\.[^.]+$/s.exec(name)?.[1]
+      if (hook !== undefined) hooks.add(hook)
+      extension ||= k.startsWith('lfs.extension.')
+      update ||= /^submodule\..*\.update$/s.test(k) && value.startsWith('!')
+      net ||= NET_RUNS.test(k) && !plainNet(k, value)
+    }
+    if (extension) for (const n of lfs) filters.add(n)
+    if ([...filters, ...hooks].some((n) => n.includes('='))) throw new GitError('untrusted') // -c cannot name it
+    return { net, update, hooks: [...hooks].flatMap((n) => ['-c', `hook.${n}.enabled=false`]),
+      filters: [...filters].flatMap((n) => ['clean=', 'smudge=', 'process=', 'required=false'].flatMap((v) => ['-c', `filter.${n}.${v}`])) }
   }
 
   const available: Git['available'] = () => {

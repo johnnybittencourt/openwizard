@@ -365,7 +365,7 @@ export function Changes({ convId, focus, comments, onComment, fullscreen, onFull
         </div>
       )}
       {preview ? (
-        <FilePreview convId={convId} path={preview} wrap={prefs.wrap} onWrap={() => setPrefs({ wrap: !prefs.wrap })} onBack={() => (setPreview(null), requestAnimationFrame(() => section(preview) && focusBlock(preview)))}
+        <FilePreview convId={convId} path={preview} root wrap={prefs.wrap} onWrap={() => setPrefs({ wrap: !prefs.wrap })} onBack={() => (setPreview(null), requestAnimationFrame(() => section(preview) && focusBlock(preview)))}
           canComment={canComment} cards={cards} onComment={addComment} />
       ) : (
         <div className="dv-main">

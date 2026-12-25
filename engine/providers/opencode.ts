@@ -12,6 +12,7 @@ import { MS, OUTWARD, type QuestionView, type Caps, type Failure, type Level, ty
 import { freePort, killTree, lines, spawnCli, stderrTail } from '../procs.js'
 import { classify, failure } from '../failure.js'
 import { redact } from '../redact.js'
+import { projectNotes } from '../trust.js'
 import { sseLines } from './openai.js'
 import { answerList, CANCEL_NOTE, clip, outTail, questionViews, todoViews } from './claude.js'
 
@@ -25,15 +26,17 @@ const LENT = { '*': 'deny', '**': 'deny', question: 'allow' }
 /** How opencode names a server's tools: `<server>_<tool>`. */
 const toolPrefix = (server: string) => `${server.replace(/[^\w-]/g, '_')}_`
 
+/** The one switch that keeps a folder's .claude and .agents skills out takes the person's own with it: these bring them back. */
+const OWN_SKILLS = ['~/.claude/skills', '~/.agents/skills']
 /** OPENCODE_CONFIG_CONTENT for a level. Questions are allowed: they reach the composer as a question (question.asked).
  *  It runs a server's tools with nobody asked unless told: below full each one asks (the app answers for its own open ones, ADR-056).
  *  Our MCP servers go in its `mcp` block (command and args as one list).
  *  ponytail: no external_directory allow rule for attachments until a recording proves the key; the approval card shows. */
-export function opencodeConfig(level: Level, mcp: readonly McpServer[] = [], lent?: true): string {
+export function opencodeConfig(level: Level, mcp: readonly McpServer[] = [], lent?: true, guest?: boolean, untrusted?: boolean): string {
   const permission = lent ? LENT : level === 'full' ? 'allow'
-    : { edit: level === 'edits' ? 'allow' : 'ask', bash: 'ask', webfetch: 'ask', external_directory: 'ask', question: 'allow',
+    : { ...(guest && { '*_*': 'deny' }), edit: level === 'edits' ? 'allow' : 'ask', bash: 'ask', webfetch: 'ask', external_directory: 'ask', question: 'allow',
       ...Object.fromEntries(mcp.map((m) => [`${toolPrefix(m.name)}*`, 'ask'])) }
-  return JSON.stringify({ permission, ...(mcp.length && { mcp: Object.fromEntries(mcp.map((m) => [m.name,
+  return JSON.stringify({ permission, ...(untrusted && { skills: { paths: OWN_SKILLS } }), ...(mcp.length && { mcp: Object.fromEntries(mcp.map((m) => [m.name,
     { ...(m.url ? { type: 'remote', url: m.url, headers: m.headers ?? {} }
       : { type: 'local', command: [m.command ?? '', ...(m.args ?? [])], environment: m.env ?? {} }), enabled: true, ...(m.waitMs && { timeout: m.waitMs }) }])) }) })
 }
@@ -71,7 +74,7 @@ function shownAs(perm: string, meta: Record<string, any>, patterns: unknown, kno
 
 const caps: Caps = { verified: true, resume: true, steer: 'restart', interruptAck: true, approvals: true,
   compact: 'handoff' /* summarize needs a model with quota to prove */, usage: 'per_turn', effort: false,
-  process: 'per_folder_level', respawnOn: ['level'] /* the level lives in the server's config: another level, another server */,
+  process: 'per_folder_level', respawnOn: ['level', 'untrusted'] /* the level lives in the server's config: another level, another server */,
   plan: true /* the plan agent, per prompt */, questions: true /* question.asked (opencode-serve-question) */ }
 
 const isQuota = (st: any) => st.action?.reason === 'free_tier_limit' || /quota|free usage|usage limit/i.test(`${st.message} ${st.action?.message ?? ''}`)
@@ -98,7 +101,8 @@ async function startServer(o: OpenOpts, key: string): Promise<Server> {
     const auth = 'Basic ' + Buffer.from(`opencode:${password}`).toString('base64')
     o.secrets.add(password)
     o.secrets.add(auth.slice(6))
-    const env = { ...o.bin.env, OPENCODE_SERVER_PASSWORD: password, OPENCODE_CONFIG_CONTENT: opencodeConfig(o.level, o.mcp ?? [], o.lent),
+    const env = { ...o.bin.env, OPENCODE_SERVER_PASSWORD: password, OPENCODE_CONFIG_CONTENT: opencodeConfig(o.level, o.mcp ?? [], o.lent, o.guest, o.untrusted),
+      ...(o.untrusted && { OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_EXTERNAL_SKILLS: '1' }), // neither its opencode.json, its .opencode nor its .claude and .agents skills (engine/trust.ts)
       ...(o.lent && lentEnv(o.cwd, o.env)) }
     const proc = spawnCli({ ...o.bin, env }, opencodeServeArgs(port), { cwd: o.cwd, env: o.env })
     const tail = stderrTail(proc.stderr)
@@ -160,7 +164,7 @@ async function startServer(o: OpenOpts, key: string): Promise<Server> {
 
 async function getServer(o: OpenOpts): Promise<Server> {
   // Our MCP server names its conversation, so a conversation that has it gets a server of its own.
-  const key = `${o.cwd}\0${o.level}\0${o.lent ?? ''}\0${o.mcp?.map((m) => JSON.stringify(m)).join() ?? ''}`
+  const key = `${o.cwd}\0${o.level}\0${o.lent ?? ''}\0${o.untrusted ?? ''}\0${o.guest ?? ''}\0${o.mcp?.map((m) => JSON.stringify(m)).join() ?? ''}`
   let p = servers.get(key)
   if (!p) servers.set(key, (p = startServer(o, key)))
   let s: Server
@@ -183,6 +187,9 @@ function release(s: Server) {
 
 async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<ProviderSession> {
   const emit = (e: ProviderEvent) => emitRaw(redact(e, o.secrets))
+  // Without the project's config, opencode leaves its notes out too: they go as text.
+  const notes = o.untrusted ? projectNotes(o.cwd, ['AGENTS.md']) || projectNotes(o.cwd, ['CLAUDE.md']) : ''
+  const system = [o.systemPrompt, notes].filter(Boolean).join('\n\n')
   let srv = await getServer(o)
   const http = async (method: string, path: string, body?: unknown) => {
     let r: Response
@@ -431,7 +438,7 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
     get pid() {
       return srv.proc.pid
     },
-    spawned: { model: o.model, level: o.level },
+    spawned: { model: o.model, level: o.level, ...(o.untrusted && { untrusted: true as const }) },
     async send(i: TurnInput) {
       if (drain) await drain.done
       if (retired) throw failure('session_lost', 'opencode session never went idle after the abort', { code: 'drain_timeout' })
@@ -454,7 +461,7 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
       try {
         // A plan turn goes to the plan agent; any other prompt names none, so the person's default agent answers it.
         const r = await http('POST', `/session/${sid}/prompt_async`, { ...(model ? { model } : {}), ...(i.plan && { agent: 'plan' }),
-          parts: [{ type: 'text', text: i.text }], ...(o.systemPrompt ? { system: o.systemPrompt } : {}) })
+          parts: [{ type: 'text', text: i.text }], ...(system ? { system } : {}) })
         if (r.status === 404) throw failure('session_lost', 'opencode session not found', { code: '404', source: 'status' })
         if (r.status >= 300) throw httpFail(r, 'prompt')
       } catch (e) {

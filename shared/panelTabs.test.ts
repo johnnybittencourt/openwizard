@@ -42,6 +42,12 @@ test('a file from the chat gets a tab per path beside the Arquivos tree; agents 
   assert.equal(P.agentOpen(s, 'file', s.rev).applied, false)
 })
 
+test('a file named from the repository root has its own tab, kept across a restart; a path without that mark stays as it was', () => {
+  const s = P.openFile(P.openFile(P.openFile(P.initial(), 'a.md'), 'a.md', { root: true }), 'a.md', { root: true })
+  assert.deepEqual(s.tabs.map((x) => [x.url, x.root]), [['a.md', undefined], ['a.md', true]])
+  assert.deepEqual(P.sanitize(JSON.parse(JSON.stringify(s))).tabs.map((x) => x.root), [undefined, true])
+})
+
 test('projectPath: what the agent wrote, as a path inside the conversation folder', () => {
   assert.equal(P.projectPath('docs/a.md', 'C:\\proj'), 'docs/a.md')
   assert.equal(P.projectPath('./docs\\a.md', 'C:\\proj'), 'docs/a.md')

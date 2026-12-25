@@ -368,6 +368,10 @@ test('one server per (folder, level), shared and ref-counted; never --pure; the 
   }
   assert.equal(JSON.parse(opencodeConfig('full', servers)).permission, 'allow')
   assert.equal(JSON.parse(opencodeConfig('full')).permission, 'allow')
+  // A guest's request: no server of the owner's own opencode config, whose allow rules come before ours (the last match wins).
+  const guest = JSON.parse(opencodeConfig('ask', servers.slice(0, 1), undefined, true)).permission
+  assert.deepEqual([guest['*_*'], guest['openwizard_*'], guest.external_directory], ['deny', 'ask', 'ask'])
+  assert.deepEqual([Object.keys(guest)[0], Object.keys(Object.assign({ 'notion_*': 'allow' }, guest))[1]], ['*_*', '*_*'])
   // Our MCP server in opencode's mcp block (opencode 1.19.6 `mcp list` showed it connected); none: no block.
   assert.deepEqual(JSON.parse(opencodeConfig('ask', [{ name: 'openwizard', command: 'node', args: ['mcp.js'], env: { A: 'b' } }])).mcp,
     { openwizard: { type: 'local', command: ['node', 'mcp.js'], environment: { A: 'b' }, enabled: true } })
@@ -407,7 +411,7 @@ test('server-wide events (the 10 s heartbeat) are not proof of life for a turn',
   await s.send(turn('oi'))
   await new Promise((r) => setTimeout(r, 300))
   assert.deepEqual(x.events.map((e) => e.t).filter((t) => t !== 'exit'), ['session', 'ack'])
-  assert.deepEqual(opencode.caps.respawnOn, ['level'], 'a level change reopens on the server for the new level')
+  assert.deepEqual(opencode.caps.respawnOn, ['level', 'untrusted'], 'a level change, or an answer about the folder, reopens on another server')
 })
 
 test('OpenCode ContextOverflowError during compaction completes after session.compacted, skips summary text, and fails if idle without compaction', async (t) => {

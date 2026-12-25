@@ -6,11 +6,11 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { fixedClock } from './clock.js'
-import { appendEvent, decodeEvent, onCommit, openDb, readEvents, SCHEMA_VERSION, tx } from './db.js'
+import { appendEvent, decodeEvent, onCommit, openDb, readEvents, SCHEMA_VERSION, trimDeltas, tx } from './db.js'
 import { armFailpoint, Crash, EVENT_TYPES, failpoint } from './model.js'
 import { estimate } from './usage.js'
 
-const DROP_GRANTED = 'DROP INDEX turns_ended; ALTER TABLE share_requests DROP COLUMN mentions; DROP INDEX attention_granted; ALTER TABLE attention DROP COLUMN granted;'
+const DROP_GRANTED = 'DROP INDEX messages_last; DROP INDEX turns_ended; ALTER TABLE share_requests DROP COLUMN mentions; DROP INDEX attention_granted; ALTER TABLE attention DROP COLUMN granted;'
 /** Undoes the last migrations: a test that goes back to an older version starts here. */
 const DROP_CONV_INDEXES = DROP_GRANTED + ['turns_conv', 'deliveries_conv', 'attention_conv', 'tool_calls_recent', 'messages_do_chat'].map((x) => ` DROP INDEX ${x};`).join('')
 const version = (db: DatabaseSync): number => (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
@@ -36,6 +36,38 @@ test('file db: reopen keeps data, newer schema refused', (t) => {
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`)
   db.close()
   assert.throws(() => openDb(file), /newer than this app knows/)
+})
+
+test('the newest date of a chat comes from an index, never from its texts', () => {
+  const db = openDb(':memory:')
+  const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT max(created_at) FROM messages m WHERE m.conversation_id = 'c' AND m.kind = 'text' AND m.deleted_batch IS NULL`).all()
+  assert.match(JSON.stringify(plan), /USING INDEX messages_last/)
+  db.close()
+})
+
+test('opening says when it is going to take long: an older schema or the one-time clean-up, not a new or a current database', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-db-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'engine.db')
+  const opening = () => {
+    let slow = 0
+    const db = openDb(file, () => slow++)
+    return { db, slow }
+  }
+  const first = opening()
+  assert.equal(first.slow, 0, 'new')
+  first.db.close()
+  const same = opening()
+  assert.equal(same.slow, 0, 'current')
+  same.db.exec(`DELETE FROM kv WHERE key = 'typed.hidden'`)
+  same.db.close()
+  const typed = opening()
+  assert.ok(typed.slow > 0, 'clean-up of a current database')
+  typed.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`)
+  typed.db.close()
+  const old = opening()
+  assert.ok(old.slow > 0, 'older schema')
+  old.db.close()
 })
 
 test('tx commits, rolls back on throw, refuses nesting', () => {
@@ -105,6 +137,9 @@ test('migration 2: a v1 db keeps its events; E1 tables, triggers and FULL sync a
   assert.equal(readEvents(db)[0]?.type, 'old')
   assert.throws(() => db.exec('UPDATE events SET type = 1'), /events_append_only/)
   assert.throws(() => db.exec('DELETE FROM events'), /events_append_only/)
+  db.exec(`INSERT INTO events (stream, type, at, data) VALUES ('s', 'message.delta', 1, '{}')`)
+  db.exec(`DELETE FROM events WHERE type = 'message.delta'`) // the one kind that may go: its text is in the message
+  assert.deepEqual(readEvents(db).map((e) => e.type), ['old'])
 
   db.exec(`INSERT INTO receipts VALUES ('c1', 'message.send', 'h', '{}', 0);
     INSERT INTO agents (id, name, provider, created_at) VALUES ('a1', 'A', 'claude', 0);
@@ -155,7 +190,7 @@ test('first_turn_id migration: an older retried delivery keeps the earliest turn
     ALTER TABLE deliveries DROP COLUMN target; ALTER TABLE conversations DROP COLUMN auto_settle; ALTER TABLE conversations DROP COLUMN settled_at; ALTER TABLE conversations DROP COLUMN imported_at;
     DROP TABLE joined_shares; ALTER TABLE shares DROP COLUMN owner_name;
     ALTER TABLE agents DROP COLUMN peer_person_id; DROP TABLE peer_links; DROP TABLE share_audit; DROP TABLE share_requests; DROP TABLE share_people; DROP TABLE share_invites; DROP TABLE shares;
-    DROP TABLE helper_usage; ALTER TABLE projects DROP COLUMN team; ALTER TABLE conversations DROP COLUMN account_id; DROP TABLE provider_models; DROP TABLE login_prefs; DROP INDEX conversations_title_pending; ALTER TABLE conversations DROP COLUMN title_pending; ALTER TABLE conversations DROP COLUMN snoozed_at; ALTER TABLE conversations DROP COLUMN snoozed_until; ALTER TABLE conversations DROP COLUMN model; ALTER TABLE conversations DROP COLUMN deleted_at; ALTER TABLE conversations DROP COLUMN pinned_at; ALTER TABLE messages DROP COLUMN author_device_id; DROP TABLE pairing_codes; DROP TABLE devices; DROP TABLE pr_viewed; DROP TABLE pr_review_guides; DROP TABLE conv_prs; ALTER TABLE conversations DROP COLUMN channel; ALTER TABLE agents DROP COLUMN persona; ALTER TABLE agents DROP COLUMN account_id; DROP TABLE accounts; DROP TABLE routine_runs; DROP TABLE routines; ALTER TABLE deliveries DROP COLUMN first_turn_id; PRAGMA user_version = ${SCHEMA_VERSION - 33};`) // back before it and the later ones
+    DROP TABLE helper_usage; ALTER TABLE projects DROP COLUMN team; ALTER TABLE conversations DROP COLUMN account_id; DROP TABLE provider_models; DROP TABLE login_prefs; DROP INDEX conversations_title_pending; ALTER TABLE conversations DROP COLUMN title_pending; ALTER TABLE conversations DROP COLUMN snoozed_at; ALTER TABLE conversations DROP COLUMN snoozed_until; ALTER TABLE conversations DROP COLUMN model; ALTER TABLE conversations DROP COLUMN deleted_at; ALTER TABLE conversations DROP COLUMN pinned_at; ALTER TABLE messages DROP COLUMN author_device_id; DROP TABLE pairing_codes; DROP TABLE devices; DROP TABLE pr_viewed; DROP TABLE pr_review_guides; DROP TABLE conv_prs; ALTER TABLE conversations DROP COLUMN channel; ALTER TABLE agents DROP COLUMN persona; ALTER TABLE agents DROP COLUMN account_id; DROP TABLE accounts; DROP TABLE routine_runs; DROP TABLE routines; ALTER TABLE deliveries DROP COLUMN first_turn_id; PRAGMA user_version = ${SCHEMA_VERSION - 35};`) // back before it and the later ones
   db.close()
   db = openDb(file)
   t.after(() => (db.close(), fs.rmSync(dir, { recursive: true, force: true })))
@@ -204,7 +239,7 @@ test('per-project sharing migration: whole-app member grants and conversation sh
     CREATE TABLE rests (provider TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL, until INTEGER NOT NULL, strikes INTEGER NOT NULL DEFAULT 1, detail TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, PRIMARY KEY (provider, model));
     ALTER TABLE deliveries DROP COLUMN target;
     ALTER TABLE conversations DROP COLUMN auto_settle;
-    PRAGMA user_version = ${SCHEMA_VERSION - 12};`)
+    PRAGMA user_version = ${SCHEMA_VERSION - 14};`)
   db.close()
   db = openDb(file)
   t.after(() => (db.close(), fs.rmSync(dir, { recursive: true, force: true })))
@@ -229,7 +264,7 @@ test('rests per-account migration: keeps existing rows as default login and allo
     CREATE TABLE rests (provider TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL, until INTEGER NOT NULL,
       strikes INTEGER NOT NULL DEFAULT 1, detail TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, PRIMARY KEY (provider, model));
     INSERT INTO rests (provider, model, reason, until, strikes, detail, at) VALUES ('codex', '', 'limit', 999999, 2, 'cap', 100);
-    PRAGMA user_version = ${SCHEMA_VERSION - 9};`)
+    PRAGMA user_version = ${SCHEMA_VERSION - 11};`)
   db.close()
   db = openDb(file)
   t.after(() => (db.close(), fs.rmSync(dir, { recursive: true, force: true })))
@@ -359,7 +394,7 @@ test('imported usage migration: cache tokens leave the input once, estimated cos
     { id: 'import:pt:unpriced', input: 300, cost: null, basis: null, ref: null },
   ]
   const before = rows()
-  db.exec(`${DROP_GRANTED} PRAGMA user_version = ${SCHEMA_VERSION - 4}`)
+  db.exec(`${DROP_GRANTED} PRAGMA user_version = ${SCHEMA_VERSION - 6}`)
   db.prepare("INSERT INTO kv (key, value) VALUES ('settings', ?)").run('{"lang":"en","attentionTtlMs":600000}') // the next migration: the old default was saved
   // Interrupted: a failure half way leaves every row as it was, and the next opening does it all.
   db.exec(`CREATE TRIGGER stop_here BEFORE UPDATE ON usage WHEN OLD.turn_id = 'import:pt:rep' BEGIN SELECT RAISE(ABORT, 'stop'); END`)
@@ -374,4 +409,17 @@ test('imported usage migration: cache tokens leave the input once, estimated cos
     db = openDb(file)
     assert.deepEqual(rows(), want)
   }
+})
+
+test('trimDeltas: cut halfway and called again it still removes every old text chunk, and nothing else', async (t) => {
+  const db = openDb(':memory:')
+  t.after(() => db.close())
+  const add = db.prepare('INSERT INTO events (stream, type, at, data) VALUES (?, ?, 0, ?)')
+  tx(db, () => { for (let i = 1; i <= 7_000; i++) add.run('conv:c1', i % 1_000 ? 'message.delta' : 'turn.slow', '{}') })
+  const left = () => ({ ...db.prepare(`SELECT sum(type = 'message.delta') chunks, sum(type <> 'message.delta') others FROM events`).get() })
+  let batches = 1
+  await trimDeltas(db, 500, () => batches-- > 0)
+  assert.deepEqual(left(), { chunks: 4_995, others: 7 })
+  await trimDeltas(db, 500, () => true)
+  assert.deepEqual(left(), { chunks: 499, others: 7 })
 })

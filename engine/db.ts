@@ -611,14 +611,20 @@ const MIGRATIONS: (string | ((db: Db) => void))[] = [
   `ALTER TABLE share_requests ADD COLUMN mentions TEXT;`,
   // Who else worked since a turn began, asked at every file change.
   `CREATE INDEX turns_ended ON turns (ended_at);`,
+  // The newest text of each chat, for the sidebar: created_at is stored after the text, so without it every text was read.
+  `CREATE INDEX messages_last ON messages (conversation_id, created_at) WHERE kind = 'text' AND deleted_batch IS NULL;`,
+  // Old text chunks may go (trimDeltas): the message row got the same text in the same commit. Every other event stays append only.
+  `DROP TRIGGER events_no_delete;
+   CREATE TRIGGER events_no_delete BEFORE DELETE ON events WHEN OLD.type <> 'message.delta' BEGIN SELECT RAISE(ABORT,'events_append_only'); END;`,
 ]
 
 export const SCHEMA_VERSION = MIGRATIONS.length
 
 /** Once: what agents typed into pages before 1.1.1 (a password among it) leaves the calls, the approvals and their events.
  *  No schema step: 1.1.0 still opens this file. secure_delete: the old text is overwritten, not only unlinked. */
-function forgetTyped(db: Db): void {
+function forgetTyped(db: Db, onSlow?: () => void): void {
   if (!db.prepare(`SELECT 1 FROM sqlite_master WHERE name = 'attention'`).get() || db.prepare(`SELECT 1 FROM kv WHERE key = 'typed.hidden'`).get()) return
+  onSlow?.()
   const parse = (s: string): unknown => {
     try {
       return JSON.parse(s)
@@ -667,8 +673,9 @@ function forgetTyped(db: Db): void {
 }
 
 /** Opens (creating if needed) and migrates the engine db. `file` may be ":memory:". The folder must exist.
- *  Safe when two processes open the same file at once (desktop app and `npm start` sharing a data dir). */
-export function openDb(file: string): Db {
+ *  Safe when two processes open the same file at once (desktop app and `npm start` sharing a data dir).
+ *  onSlow: an existing database is about to be changed, which with a lot of data takes minutes and blocks this thread. */
+export function openDb(file: string, onSlow?: () => void): Db {
   const db = new DatabaseSync(file)
   try {
     // busy_timeout first: switching a fresh file to WAL needs a lock another opener may hold.
@@ -677,10 +684,13 @@ export function openDb(file: string): Db {
     // FULL: a committed turn survives power loss (5-20 ms per commit on Windows, accepted).
     db.exec('PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL')
     // Version read inside the write lock: whoever waited on another opener's migration sees it done.
+    let made = false
     tx(db, () => {
       const version = Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
       if (version > SCHEMA_VERSION)
         throw new Error(`${file}: database schema v${version} is newer than this app knows (v${SCHEMA_VERSION}). Update the app.`)
+      made = version === 0
+      if (!made && version < SCHEMA_VERSION) onSlow?.()
       for (let v = version; v < SCHEMA_VERSION; v++) {
         const m = MIGRATIONS[v]!
         if (typeof m === 'string') db.exec(m)
@@ -690,12 +700,18 @@ export function openDb(file: string): Db {
       // Idempotent repair (no schema step): the limit banner's "use <AI>" once rewrote a built-in agent's provider (Codex became Claude).
       if (db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agents'`).get()) db.exec(`UPDATE agents SET provider = id, model = NULL WHERE id IN ('claude','codex','gemini','antigravity','opencode') AND persona IS NULL AND provider <> id`)
     })
-    forgetTyped(db)
+    forgetTyped(db, made ? undefined : onSlow)
     return db
   } catch (e) {
     db.close()
     throw e
   }
+}
+
+/** SQLite's own code of an error (13 = disk full, 11 = damaged...), undefined for anything else. */
+export const sqliteCode = (e: unknown): number | undefined => {
+  const n = (e as { errcode?: unknown } | null)?.errcode
+  return typeof n === 'number' ? n & 0xff : undefined
 }
 
 const listeners = new WeakMap<Db, Set<() => void>>()
@@ -770,6 +786,22 @@ export function appendEvent(db: Db, clock: Clock, e: { stream: string; type: str
     .prepare('INSERT INTO events (stream, type, at, data) VALUES (?, ?, ?, ?)')
     .run(e.stream, e.type, clock.now(), JSON.stringify(e.data ?? null))
   return Number(r.lastInsertRowid)
+}
+
+/** Deletes the text chunks no screen can ask for any more (all but the newest `keep` events), a small commit at a time while go() says so.
+ *  Outside tx(): waking its listeners at every batch would put off the engine's own tick. Cut halfway, the next call starts from the same mark: what is gone costs it nothing. */
+export async function trimDeltas(db: Db, keep: number, go: () => boolean): Promise<void> {
+  const BATCH = 2_000
+  const { top, mark } = db.prepare(`SELECT (SELECT max(seq) FROM events) top, (SELECT value FROM kv WHERE key = 'events.trimmed') mark`).get() as { top: number | null; mark: string | null }
+  const last = (top ?? 0) - keep
+  const drop = db.prepare(`DELETE FROM events WHERE seq > ? AND seq <= ? AND type = 'message.delta'`)
+  const save = db.prepare(`INSERT INTO kv (key, value) VALUES ('events.trimmed', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`)
+  for (let at = Number(mark ?? 0); at < last && go(); await new Promise((ok) => setImmediate(ok))) {
+    const to = Math.min(at + BATCH, last)
+    drop.run(at, to)
+    if (to === last) save.run(String(to)) // not at every batch: that is one more disk sync each
+    at = to
+  }
 }
 
 /** Events in seq order, optionally one stream, after a seq, capped. */

@@ -7,7 +7,7 @@ import { fixedClock } from './clock.js'
 import { openDb, tx, type Db } from './db.js'
 import { checkInvariants } from './invariants.js'
 import { armFailpoint, crashed, DEFAULT_SETTINGS, MS, type Caps, type Delivery, type Facts, type OpenOpts,
-  type ProviderEvent, type ProviderSession, type Turn, type TurnInput } from './model.js'
+  type ProviderAdapter, type ProviderEvent, type ProviderSession, type Turn, type TurnInput } from './model.js'
 import { onLost, type LostCtx } from './recovery.js'
 import { knownSecrets } from './redact.js'
 import { Coalescer, createRuntime, type Runtime } from './runtime.js'
@@ -31,7 +31,7 @@ afterEach(async () => {
 type FakeSession = ProviderSession & { emit(e: ProviderEvent): void; sent: TurnInput[]; interrupts: number
   answers: [string, { allow: boolean }][]; closed: boolean }
 
-function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delegates?: boolean } = {}) {
+function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delegates?: boolean; cwd?: string; peer?: boolean } = {}) {
   const dir = tempDir()
   const db = openDb(path.join(dir, 'engine.db'))
   const clock = fixedClock(START)
@@ -43,6 +43,7 @@ function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delega
   const calls: string[] = []
   const run = (sql: string, ...a: (string | number | null)[]) => db.prepare(sql).run(...a)
   // Just enough of the store's Facts for the runtime to drive real rows.
+  const login: { account?: string } = {}, extra: Partial<OpenOpts> = {}
   const facts: Facts = {
     claimStart: (id) => tx(db, () => {
       if (!run(`UPDATE effects SET state = 'running' WHERE id = ? AND state = 'pending'`, id).changes) return null
@@ -53,9 +54,9 @@ function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delega
         VALUES (?, ?, 'c1:a1', 'a1', 'c1', 's1', 'claude', 'normal', ?, 'starting', ?)`, turnId, p.deliveryIds[0], level, clock.now())
       run(`UPDATE deliveries SET turn_id = ? WHERE id = ?`, turnId, p.deliveryIds[0])
       const text = (db.prepare(`SELECT m.text FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.id = ?`).get(p.deliveryIds[0]) as { text: string }).text
-      const open: OpenOpts = { sessionRowId: 's1', nativeId: 'u1', started: true, cwd: '.', level, systemPrompt: '', env: {},
-        bin: { command: 'store-bin', args: [] }, secrets: new Set() }
-      return { turnId, open, input: { turnId, deliveryIds: p.deliveryIds, text, level }, sent: { deliveryIds: p.deliveryIds, seenN: 0 } }
+      const open: OpenOpts = { sessionRowId: 's1', nativeId: 'u1', started: true, cwd: o.cwd ?? '.', level, systemPrompt: '', env: {},
+        bin: { command: 'store-bin', args: [] }, secrets: new Set(), ...extra }
+      return { turnId, open, ...login, input: { turnId, deliveryIds: p.deliveryIds, text, level }, sent: { deliveryIds: p.deliveryIds, seenN: 0 } }
     }),
     markSent: (t, s) => tx(db, () => (s.deliveryIds.forEach((d) => run(`INSERT INTO sends VALUES (?, 's1', ?, ?)`, d, t, clock.now())), calls.push('markSent'), true)),
     effectDone: (id, err) => tx(db, () => {
@@ -91,14 +92,14 @@ function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delega
     slow: () => void calls.push('slow'),
     quiet: (_, since) => void calls.push(`quiet:${since}`),
     todos: (_, items) => void calls.push(`todos:${items.map((x) => x.state).join(',')}`),
+    requestGone: (_, id) => void calls.push(`requestGone:${id}`),
     steerRefused: (_, ids) => void calls.push(`steerRefused:${ids.join(',')}`),
     cpOpen: () => false, cpSet: () => {}, cpRaw: () => {}, toolCp: () => {}, rewindSet: () => {}, rewindDone: () => {},
     rewindUndone: () => {}, action: () => {}, answeredAhead: () => false,
   }
   const opens: OpenOpts[] = []
   const sessions: FakeSession[] = []
-  const rt = createRuntime({ db, clock, facts, settings: () => DEFAULT_SETTINGS, sleepGapMs: o.sleepGapMs ?? Infinity, cp: o.cp, delegates: () => o.delegates === true,
-    bins: { claude: { command: 'fake', args: [] } }, adapters: { claude: { id: 'claude', caps: o.caps ?? CAPS, async open(oo, emit) {
+  const adapter: ProviderAdapter = { id: 'claude', caps: o.caps ?? CAPS, async open(oo, emit) {
       opens.push(oo)
       const s: FakeSession = { pid: 1, spawned: { model: oo.model, level: oo.level, effort: oo.effort }, emit, sent: [], interrupts: 0,
         answers: [], closed: false,
@@ -106,11 +107,21 @@ function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delega
         answer: async (id, d) => void s.answers.push([id, d]), close: async () => void (s.closed = true) }
       sessions.push(s)
       return s
-    } } } })
+    } }
+  const rt = createRuntime({ db, clock, facts, settings: () => DEFAULT_SETTINGS, sleepGapMs: o.sleepGapMs ?? Infinity, cp: o.cp, delegates: () => o.delegates === true,
+    bins: { claude: { command: 'fake', args: [] } }, adapters: { claude: adapter },
+    adapterFor: () => (o.peer ? { ...adapter } : undefined) })
   open.push({ dir, db, rt })
   let n = 0
+  const settled = async () => {
+    await new Promise((r) => setImmediate(r))
+    // openCli stats o.cwd asynchronously on libuv's threadpool: wait for it to finish opening or fail.
+    const end = Date.now() + 2_000
+    while (rt.live.get('s1')?.state === 'opening' && Date.now() < end) await new Promise((r) => setImmediate(r))
+    await settle()
+  }
   /** A queued person message the scheduler turned into a startTurn effect. */
-  const send = async (text = 'oi') => {
+  const send = async (text = 'oi', waitOpen = true) => {
     const i = ++n
     run(`INSERT INTO messages (id, conversation_id, author, text, created_at) VALUES (?, 'c1', 'person', ?, ?)`, `m${i}`, text, clock.now())
     run(`INSERT INTO deliveries (id, message_id, conversation_id, agent_id, lane, sender_kind, root_id, state, created_at, updated_at)
@@ -118,7 +129,7 @@ function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delega
     const id = Number(run(`INSERT INTO effects (kind, lane, payload, created_at, updated_at) VALUES ('startTurn', 'c1:a1', ?, ?, ?)`,
       JSON.stringify({ deliveryIds: [`d${i}`], provider: 'claude' }), clock.now(), clock.now()).lastInsertRowid)
     rt.wake()
-    await settle()
+    await (waitOpen ? settled() : settle())
     return { d: `d${i}`, t: `t${id}`, s: sessions.at(-1)! }
   }
   const effect = async (kind: 'interrupt' | 'answer', payload: object) => {
@@ -130,7 +141,7 @@ function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delega
   const dl = (id: string) => db.prepare('SELECT * FROM deliveries WHERE id = ?').get(id) as Delivery
   const advance = (ms: number) => (clock.advance(ms), rt.tick(), check())
   const check = () => assert.deepEqual(checkInvariants(db, rt.live), [])
-  return { facts, db, clock, rt, calls, opens, sessions, send, effect, turn, dl, advance, check }
+  return { login, extra, facts, db, clock, rt, calls, opens, sessions, send, settled, effect, turn, dl, advance, check }
 }
 
 test('Coalescer: one flush per 100 ms window, at once at 8 KiB, nothing after cancel', () => {
@@ -169,6 +180,127 @@ test('Coalescer: a word split across two windows is flushed whole (redaction see
   } finally {
     mock.timers.reset()
   }
+})
+
+test('disk full: a piece of the reply that could not be saved waits, in order, and a finished turn still ends as finished', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const h = harness()
+    const a = await h.send()
+    const full = () => Object.assign(new Error('database or disk is full'), { errcode: 13 })
+    const { text, ended } = h.facts
+    const once = (fn: () => void) => () => { h.facts.text = text; h.facts.ended = ended; fn() }
+    a.s.emit({ t: 'ack' })
+    h.facts.text = once(() => { throw full() })
+    a.s.emit({ t: 'text', delta: 'um ' })
+    mock.timers.tick(100)
+    a.s.emit({ t: 'text', delta: 'dois ' })
+    mock.timers.tick(1_000)
+    const said = () => h.calls.filter((x) => x.startsWith('text:')).map((x) => x.slice(5)).join('')
+    assert.equal(said(), 'um dois ')
+    // The text of the end cannot be saved, then the end itself; the CLI leaves meanwhile.
+    h.facts.text = () => { throw full() }
+    a.s.emit({ t: 'text', delta: 'fim' })
+    a.s.emit({ t: 'end', outcome: 'completed' })
+    a.s.emit({ t: 'exit', code: 0, signal: null, stderrTail: '' })
+    assert.equal(h.turn(a.t).state, 'running')
+    h.facts.text = text
+    h.facts.ended = once(() => { throw full() })
+    h.advance(1_000)
+    assert.equal(h.turn(a.t).state, 'running')
+    h.advance(1_000)
+    assert.deepEqual([h.turn(a.t).state, said()], ['completed', 'um dois fim'])
+    // Anything else that fails is not kept: it would never pass.
+    const b = await h.send()
+    assert.notEqual(b.s, a.s, 'the process that left is not used again')
+    b.s.emit({ t: 'ack' })
+    h.facts.text = once(() => { throw new Error('bug') })
+    b.s.emit({ t: 'text', delta: 'x ' })
+    b.s.emit({ t: 'end', outcome: 'completed' })
+    assert.equal(h.turn(b.t).state, 'completed')
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test('Coalescer: while saving fails, only the timer tries again, not every piece that arrives', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    let tries = 0, full = true
+    const out: string[] = []
+    const c = new Coalescer((s) => { tries++; if (full) throw new Error('full'); out.push(s) }, 100, 10)
+    for (let i = 0; i < 50; i++) c.push('0123456789 ')
+    assert.equal(tries, 1)
+    full = false
+    mock.timers.tick(1_000)
+    mock.timers.tick(200)
+    assert.equal(out.join(''), '0123456789 '.repeat(50))
+    c.push('0123456789 ')
+    assert.equal(out.at(-1), '0123456789 ', 'and at once again after that')
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test('disk full: a turn whose process died ends as soon as it can be saved; nothing more is sent into one that already ended', async () => {
+  const h = harness()
+  const full = () => { throw Object.assign(new Error('full'), { errcode: 13 }) }
+  const { lost, ended } = h.facts
+  const a = await h.send()
+  a.s.emit({ t: 'ack' })
+  h.facts.lost = full
+  a.s.emit({ t: 'exit', code: 1, signal: null, stderrTail: 'x' })
+  assert.equal(h.turn(a.t).state, 'running')
+  h.facts.lost = lost
+  h.advance(1_000)
+  assert.notEqual(h.turn(a.t).state, 'running')
+  assert.equal(h.rt.live.size, 0)
+
+  const b = await h.send()
+  b.s.emit({ t: 'ack' })
+  h.facts.ended = full
+  b.s.emit({ t: 'end', outcome: 'completed' })
+  h.facts.ended = ended
+  await h.effect('interrupt', { turnId: b.t }) // a steer and an answer look for the live turn the same way
+  assert.equal(b.s.interrupts, 0)
+  h.advance(1_000)
+  assert.equal(h.turn(b.t).state, 'completed')
+})
+
+test('closing saves the last words the AI wrote; a crash does not', async () => {
+  for (const [how, want] of [['close', 'falta uma palavra'], ['abandon', '']] as const) {
+    const h = harness()
+    const a = await h.send()
+    a.s.emit({ t: 'ack' })
+    a.s.emit({ t: 'text', delta: 'falta uma palavra' })
+    await h.rt[how]()
+    assert.equal(h.calls.filter((x) => x.startsWith('text:')).map((x) => x.slice(5)).join(''), want, how)
+    assert.equal(h.turn(a.t).state, 'running')
+  }
+})
+
+test('a folder that is gone opens no CLI here, but a guest\'s AI has the folder on their machine', async () => {
+  const dir = tempDir()
+  try {
+    const cwd = path.join(dir, 'gone')
+    const here = harness({ cwd })
+    const { t } = await here.send()
+    assert.deepEqual([here.opens.length, JSON.parse(here.turn(t).failure!).code], [0, 'cwd_unavailable'])
+    const guest = harness({ cwd, peer: true })
+    await guest.send()
+    assert.equal(guest.opens.length, 1)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an app that closes while the folder is being checked opens no CLI', async () => {
+  const h = harness()
+  void h.send('oi', false)
+  while (!h.rt.live.has('s1')) await new Promise((r) => setImmediate(r))
+  await h.rt.close()
+  await new Promise((r) => setTimeout(r, 100)) // the check answers from another thread
+  assert.equal(h.opens.length, 0)
 })
 
 test('a turn: open with our bin and secrets, markSent before the write, coalesced text, end; the process is reused', async () => {
@@ -229,15 +361,31 @@ test('a level change respawns the process and waits for the old close() before o
   a.s.emit({ t: 'ack' })
   a.s.emit({ t: 'end', outcome: 'completed' })
   h.db.exec(`UPDATE agents SET level = 'full'`)
-  await h.send()
+  await h.send(undefined, false)
   assert.equal(h.opens.length, 1, 'new process waits until old close() settles')
   releaseClose()
-  await settle()
+  await h.settled()
   assert.equal(h.opens.length, 2)
   const b = h.sessions.at(-1)!
   assert.equal(a.s.closed, true)
   assert.notEqual(b, a.s)
   assert.equal(b.spawned.level, 'full')
+})
+
+test('a process that never finishes closing does not hold the next message', async (t) => {
+  const h = harness()
+  const a = await h.send()
+  a.s.close = () => new Promise<void>(() => {}) // something it started still holds its pipes
+  a.s.emit({ t: 'ack' })
+  a.s.emit({ t: 'end', outcome: 'completed' })
+  h.db.exec(`UPDATE agents SET level = 'full'`)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await h.send(undefined, false)
+  assert.equal(h.opens.length, 1)
+  t.mock.timers.tick(MS.closeGrace + 1_000)
+  await h.settled()
+  assert.equal(h.opens.length, 2)
+  t.mock.timers.reset()
 })
 
 test('exact future limitInfo resetsAt beats rounded reset time from limit failure text', async () => {
@@ -257,6 +405,58 @@ test('exact future limitInfo resetsAt beats rounded reset time from limit failur
   b.s.emit({ t: 'limitInfo', status: 'rejected', resetsAt: h2.clock.now() - 60_000 })
   b.s.emit({ t: 'end', outcome: 'failed', failure: { class: 'limit', message: 'hit your limit', resetsAt: future, source: 'text' } })
   assert.equal(JSON.parse(h2.turn(b.t).failure!).resetsAt, future)
+})
+
+test('a login that changed: the next turn opens the CLI again and resumes; another login, or a running turn, is left alone', async () => {
+  const h = harness()
+  const { s } = await h.send()
+  s.emit({ t: 'ack' })
+  h.rt.relogin('claude', 'work')
+  s.emit({ t: 'end', outcome: 'completed' })
+  await h.send('dois')
+  assert.equal(h.opens.length, 1)
+  s.emit({ t: 'ack' })
+  h.rt.relogin('claude', null)
+  assert.equal(s.closed, false, 'the running turn goes on')
+  s.emit({ t: 'limitInfo', status: 'ok', windows: [{ mins: 300, usedPercent: 99, resetsAt: null }] })
+  assert.ok(!h.calls.some((x) => x.startsWith('limits:')), 'its usage is of the login of before')
+  s.emit({ t: 'end', outcome: 'completed' })
+  await h.send('três')
+  assert.equal(h.opens.length, 2)
+  assert.equal(s.closed, true)
+  assert.equal(h.opens[1]!.nativeId, 'u1')
+
+  h.opens.length = 0
+  h.sessions.at(-1)!.emit({ t: 'ack' })
+  h.sessions.at(-1)!.emit({ t: 'end', outcome: 'completed' })
+  h.login.account = 'work'
+  await h.send('quatro')
+  assert.equal(h.opens.length, 1, 'the chat moved to another account: never the process of the old one')
+})
+
+test("a guest's turn never runs in the process that was opened with the owner's connectors, nor the owner's in hers", async () => {
+  const h = harness({ caps: { ...CAPS, respawnOn: [] } })
+  const turn = async () => {
+    const a = await h.send()
+    a.s.emit({ t: 'ack' })
+    a.s.emit({ t: 'end', outcome: 'completed' })
+    await settle()
+    return a.s
+  }
+  const own = await turn()
+  h.extra.guest = true
+  const hers = await turn()
+  assert.deepEqual([own.closed, hers === own, await turn() === hers], [true, false, true])
+  delete h.extra.guest
+  h.extra.mcp = [{ name: 'notion', command: 'x' }]
+  assert.notEqual(await turn(), hers)
+  assert.equal(h.opens.length, 3)
+  // The connector was turned off meanwhile: the process that was opened with it still has it.
+  delete h.extra.mcp
+  h.extra.guest = true
+  assert.equal(h.opens[2]!.mcp?.length, 1)
+  await turn()
+  assert.equal(h.opens.length, 4)
 })
 
 test('without respawnOn level, a level change reaches the next send in the same process', async () => {
@@ -668,7 +868,8 @@ test('answers reach the session; todos and a handed-back steer become facts', as
   assert.deepEqual(a.s.answers, [['q1', { allow: true, note: undefined, answers: [{ id: '0', choices: ['Verde'] }] }]])
   a.s.emit({ t: 'todos', items: [{ text: 'a', state: 'done' }, { text: 'b', state: 'pending' }] })
   a.s.emit({ t: 'steerRefused', deliveryIds: ['d9'] })
-  assert.deepEqual(h.calls.filter((c) => /^(todos|steerRefused)/.test(c)), ['todos:done,pending', 'steerRefused:d9'])
+  a.s.emit({ t: 'requestGone', id: 'q1' })
+  assert.deepEqual(h.calls.filter((c) => /^(todos|steerRefused|requestGone)/.test(c)), ['todos:done,pending', 'steerRefused:d9', 'requestGone:q1'])
 })
 
 test('what an agent types into a page never reaches the facts: input, summary and result, however the CLI names the tool', async () => {

@@ -194,31 +194,34 @@ export function ProjectTree({ convId, changed, onOpen, activePath = null }: { co
 /** The tree's search: file names (letters in order) or lines holding the text, each opening the file. */
 function Found({ convId, q, mode, onOpen }: { convId: string; q: string; mode: 'names' | 'text'; onOpen(path: string, line?: number): void }) {
   const t = useT()
-  const [names, setNames] = useState<string[] | null>(null)
-  const [hits, setHits] = useState<{ path: string; line: number; text: string }[] | null>(null)
+  const [names, setNames] = useState<{ files: string[]; cut: boolean } | null>(null)
+  const [hits, setHits] = useState<{ list: { path: string; line: number; text: string }[]; cut: boolean } | null>(null)
   useEffect(() => {
     let live = true
     const left = new AbortController() // the engine stops a search nobody waits for
     const id = setTimeout(() => {
-      if (mode === 'names') void getJson<{ files: string[] }>(`/api/conversations/${enc(convId)}/quickopen?q=${enc(q)}`).then((r) => live && setNames(r.body?.files ?? []))
-      else void getJson<{ hits: typeof hits }>(`/api/conversations/${enc(convId)}/grep?q=${enc(q)}`, left.signal).then((r) => live && setHits(r.body?.hits ?? []))
+      if (mode === 'names') void getJson<{ files: string[]; cut?: boolean }>(`/api/conversations/${enc(convId)}/quickopen?q=${enc(q)}`, left.signal)
+        .then((r) => live && setNames({ files: r.body?.files ?? [], cut: !!r.body?.cut }))
+      else void getJson<{ hits: { path: string; line: number; text: string }[]; cut?: boolean }>(`/api/conversations/${enc(convId)}/grep?q=${enc(q)}`, left.signal)
+        .then((r) => live && setHits({ list: r.body?.hits ?? [], cut: !!r.body?.cut }))
     }, 150)
     return () => (live = false, clearTimeout(id), left.abort())
   }, [q, mode, convId])
   if (mode === 'names') return (
     <div className="tree" data-testid="tree-found">
-      {names?.map((p) => (
+      {names?.files.map((p) => (
         <button key={p} type="button" className="tree-row" title={p} onClick={() => onOpen(p)}>
           <span className={`tree-ext kind-${fileKind(p)}`}>{ext(p).slice(0, 3) || '·'}</span>
           <span className="tree-name">{p.slice(p.lastIndexOf('/') + 1)}</span>
           {p.includes('/') && <span className="tree-dir">{p.slice(0, p.lastIndexOf('/'))}</span>}
         </button>
       ))}
-      {names && !names.length && <EmptyState compact icon={<SearchIcon size={16} />} title={t('qo.none')} variant="no-results" />}
+      {names?.cut && <p className="muted tree-cut" data-testid="tree-cut">{t('qo.partial')}</p>}
+      {names && !names.files.length && <EmptyState compact icon={<SearchIcon size={16} />} title={t('qo.none')} variant="no-results" />}
     </div>
   )
-  const byFile = new Map<string, NonNullable<typeof hits>>()
-  for (const h of hits ?? []) byFile.set(h.path, [...(byFile.get(h.path) ?? []), h])
+  const byFile = new Map<string, { path: string; line: number; text: string }[]>()
+  for (const h of hits?.list ?? []) byFile.set(h.path, [...(byFile.get(h.path) ?? []), h])
   return (
     <div className="tree" data-testid="tree-found">
       {[...byFile].map(([p, list]) => (
@@ -236,7 +239,8 @@ function Found({ convId, q, mode, onOpen }: { convId: string; q: string; mode: '
           ))}
         </div>
       ))}
-      {hits && !hits.length && <EmptyState compact icon={<SearchIcon size={16} />} title={t(q.length < 2 ? 'tree.short' : 'qo.none')} variant="no-results" />}
+      {hits?.cut && <p className="muted tree-cut" data-testid="tree-cut">{t('qo.partial')}</p>}
+      {hits && !hits.list.length && <EmptyState compact icon={<SearchIcon size={16} />} title={t(q.length < 2 ? 'tree.short' : 'qo.none')} variant="no-results" />}
     </div>
   )
 }
@@ -246,13 +250,15 @@ export function QuickOpen({ convId, onPick, onClose }: { convId: string; onPick(
   const t = useT()
   const [q, setQ] = useState('')
   const [hits, setHits] = useState<string[]>([])
+  const [cut, setCut] = useState(false)
   const [i, setI] = useState(0)
   const list = useRef<HTMLUListElement>(null)
   useEffect(() => {
     let live = true
-    const id = setTimeout(() => void getJson<{ files: string[] }>(`/api/conversations/${enc(convId)}/quickopen?q=${enc(q)}`)
-      .then((r) => live && (setHits(r.body?.files ?? []), setI(0))), q ? 60 : 0)
-    return () => (live = false, clearTimeout(id))
+    const left = new AbortController()
+    const id = setTimeout(() => void getJson<{ files: string[]; cut?: boolean }>(`/api/conversations/${enc(convId)}/quickopen?q=${enc(q)}`, left.signal)
+      .then((r) => live && (setHits(r.body?.files ?? []), setCut(!!r.body?.cut), setI(0))), q ? 60 : 0)
+    return () => (live = false, clearTimeout(id), left.abort())
   }, [q, convId])
   useEffect(() => list.current?.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest' }), [i])
   const onKey = (e: KeyboardEvent) => {
@@ -280,6 +286,7 @@ export function QuickOpen({ convId, onPick, onClose }: { convId: string; onPick(
           })}
           {!hits.length && <li className="qo-none muted">{t('qo.none')}</li>}
         </ul>
+        {cut && q && <p className="muted qo-cut" data-testid="qo-cut">{t('qo.partial')}</p>}
       </div>
     </div>
   )

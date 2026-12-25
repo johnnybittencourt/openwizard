@@ -342,6 +342,56 @@ test('project from an existing folder: the same folder is the same project; a fo
   })
 })
 
+test('a project whose folder is gone: said plainly, nothing made in its place, no rest; then moved or taken off the list', async () => {
+  const codex = provider()
+  await withEngine({ codex }, async (te) => {
+    const at = (name: string) => path.join(te.dir, name)
+    const cwdOf = (id: string) => row(te, 'SELECT cwd FROM conversations WHERE id = ?', id).cwd as string
+    fs.mkdirSync(at('site'))
+    accepted(te.cmd('project.create', { projectId: 'p1', folder: at('site') }))
+    accepted(te.cmd('conversation.create', { conversationId: 'old', agentId: 'a1', projectId: 'p1' }))
+    accepted(te.cmd('conversation.create', { conversationId: 'wt', agentId: 'a1', projectId: 'p1', cwd: at('elsewhere') }))
+    send(te, 'm1', 'oi', { conv: 'old' })
+    await settle(te)
+    fs.renameSync(at('site'), at('site2'))
+
+    assert.equal(refused(te.cmd('conversation.create', { conversationId: 'new', agentId: 'a1', projectId: 'p1' })), 'project_folder_missing')
+    assert.equal(fs.existsSync(at('site')), false)
+    await te.restart() // no AI left open
+    codex.opens.length = 0
+    send(te, 'm2', 'e agora?', { conv: 'old' })
+    await settle(te)
+    const turn = row(te, `SELECT t.state, t.failure, d.state d FROM turns t JOIN deliveries d ON d.turn_id = t.id WHERE d.message_id = 'm2'`)
+    assert.deepEqual([turn.state, (JSON.parse(turn.failure as string) as { code: string }).code, turn.d], ['failed', 'cwd_unavailable', 'failed'])
+    assert.deepEqual([rows(te, 'SELECT 1 FROM rests').length, codex.opens.length], [0, 0])
+    send(te, 'm3', 'oi')
+    await settle(te)
+    assert.equal(row(te, `SELECT state FROM deliveries WHERE message_id = 'm3'`).state, 'done', 'the other chats go on')
+
+    // The new folder was opened as a second project meanwhile: taken off the list, it gives the folder up.
+    accepted(te.cmd('project.create', { projectId: 'p2', folder: at('site2') }))
+    assert.equal(refused(te.cmd('project.update', { projectId: 'p1', folder: at('site2') })), 'folder_taken')
+    accepted(te.cmd('project.update', { projectId: 'p2', archived: true }))
+    assert.equal(te.engine.state().projects.find((p) => p.id === 'p2')!.archived, true)
+    assert.ok(fs.existsSync(at('site2')), 'nothing on disk goes')
+
+    codex.scripts.push([{ t: 'ack' }]) // a turn that goes on
+    send(te, 'm4', 'espera', { conv: 'wt' })
+    await until(() => row(te, `SELECT state FROM deliveries WHERE message_id = 'm4'`).state === 'running', 'running')
+    assert.equal(refused(te.cmd('project.update', { projectId: 'p1', folder: at('site2') })), 'busy')
+    accepted(te.cmd('turn.stop', { turnId: row(te, `SELECT turn_id id FROM deliveries WHERE message_id = 'm4'`).id as string }))
+    await until(() => (te.advance(1_000), row(te, `SELECT state FROM deliveries WHERE message_id = 'm4'`).state !== 'running'), 'stopped')
+
+    accepted(te.cmd('project.update', { projectId: 'p1', folder: at('site2') }))
+    assert.equal(te.engine.state().projects.find((p) => p.id === 'p1')!.folder, at('site2'))
+    assert.deepEqual([cwdOf('old'), cwdOf('wt')], [at('site2'), at('elsewhere')])
+    codex.opens.length = 0
+    send(te, 'm5', 'e agora?', { conv: 'old' })
+    await settle(te)
+    assert.deepEqual(codex.opens.map((o) => [o.cwd, o.started]), [[at('site2'), false]])
+  })
+})
+
 test('read marks are monotonic; unread counts only visible agent text', async () => {
   await withEngine({ codex: provider() }, async (te) => {
     const db = te.engine.db
@@ -685,6 +735,34 @@ test('flows: agent -> approval -> agent -> notify, each agent fed the last resul
   })
 })
 
+test('flows: an edit that changes what a waiting run already reached stops it; a new last step does not', async () => {
+  const codex = provider([reply('um'), reply('dois'), reply('três'), reply('quatro')])
+  await withEngine({ codex }, async (te) => {
+    const [a, ok, b, n] = [{ id: 'a', kind: 'agent', prompt: 'Pesquise.' }, { id: 'ok', kind: 'approval', question: 'Seguir?' },
+      { id: 'b', kind: 'agent', prompt: 'Resuma.' }, { id: 'n', kind: 'notify', title: 'Pronto' }] as const
+    accepted(te.cmd('routine.create', { routineId: 'f1', name: 'F', agentId: 'a1', schedule: '0 9 * * 1', steps: [a, ok, b] }))
+    const run = () => te.engine.state().routines!.find((x) => x.id === 'f1')!.runs![0]!
+    const toApproval = async (runId: string) => {
+      accepted(te.cmd('routine.run', { routineId: 'f1', runId }))
+      await settle(te)
+      te.tick()
+      assert.equal(run().state, 'waiting')
+    }
+    await toApproval('run1')
+    accepted(te.cmd('routine.update', { routineId: 'f1', steps: [a, ok, { ...b, prompt: 'Resuma em uma linha.' }, n] }))
+    assert.equal(run().state, 'waiting')
+    accepted(te.cmd('routine.decide', { runId: 'run1', allow: true }))
+    await settle(te)
+    te.tick()
+    assert.deepEqual([run().state, run().steps.map((x) => x.state)], ['done', ['done', 'approved', 'done', 'sent']])
+
+    await toApproval('run2')
+    accepted(te.cmd('routine.update', { routineId: 'f1', steps: [a, b] }))
+    assert.equal(run().state, 'stopped')
+    assert.equal(refused(te.cmd('routine.decide', { runId: 'run2', allow: true })), 'not_waiting')
+  })
+})
+
 test('our MCP server: from a chat, an agent manages routines and talks to the other chats of its project through the local API', async () => {
   const codex = provider([reply('rotina'), reply('recebido'), reply('a API usa JSON'), reply('x'.repeat(24_010)), // run_routine, send_to_chat, ask_chat
     [{ t: 'ack' }, { t: 'tool', phase: 'start', id: 't1', name: 'Bash', kind: 'command' }, { t: 'end', outcome: 'failed', failure: { class: 'refused', message: 'sem limite', source: 'status' } }], [{ t: 'ack' }, { t: 'end', outcome: 'completed' }],
@@ -831,10 +909,10 @@ test('worker sub-chats: start_worker creates a child chat with channel.worker_of
 
       const started = await tool('start_worker', { title: 'Repro test', task: 'Reproduza o bug no parser.' })
       assert.equal(started.isError, undefined)
-      assert.equal(started.content[0]!.text, 'Started "Repro test". Its result will come back to this chat when it finishes.')
-
       const child = te.engine.state().conversations.find((c) => c.id !== 'c1')!
       assert.ok(child, 'worker conversation created')
+      assert.equal(started.content[0]!.text, `Started "Repro test" [taskId ${child.id}]. Its result will come back to this chat when it finishes.`)
+      assert.equal(JSON.parse((await tool('task_status', { taskId: child.id })).content[0]!.text).taskId, child.id)
       assert.equal(child.agentId, parent.agentId)
       assert.equal(child.projectId, parent.projectId)
       assert.equal(child.cwd, parent.cwd)
@@ -968,6 +1046,29 @@ test('segundo cérebro: memoria.md goes with a session\'s first turn only, never
   })
 })
 
+test('plan usage of a second account stays its own: the main one keeps its numbers', async () => {
+  const turn = (usedPercent: number): ProviderEvent[] => [{ t: 'ack' }, { t: 'limitInfo', status: 'ok', windows: [{ mins: 300, usedPercent, resetsAt: null }] },
+    { t: 'text', delta: 'ok' }, { t: 'end', outcome: 'completed' }]
+  const codex = provider([turn(10), turn(42)])
+  await withEngine({ codex }, async (te) => {
+    send(te, 'm1', 'oi')
+    await settle(te)
+    accepted(te.cmd('account.create', { accountId: 'work', provider: 'codex', label: 'Trabalho' }))
+    accepted(te.cmd('agent.update', { agentId: 'a1', accountId: 'work' }))
+    send(te, 'm2', 'olá')
+    await settle(te)
+    const used = () => {
+      const s = te.engine.state()
+      return [s.providers.find((p) => p.id === 'codex')!.limits, s.accounts![0]!.limits].map((ws) => (ws ?? []).map((w) => w.usedPercent))
+    }
+    assert.deepEqual(used(), [[10], [42]])
+    // Signed in again, maybe with another account: the reading of before is not its own.
+    assert.deepEqual(await te.engine.signIn!('codex', 'work'), { ok: true })
+    await until(() => !used()[1]!.length, 'the old reading goes')
+    assert.deepEqual(used(), [[10], []])
+  })
+})
+
 test('plan usage survives a restart: the footer is not empty until the next turn', async () => {
   const codex = provider([[{ t: 'ack' }, { t: 'limitInfo', status: 'ok', windows: [{ mins: 300, usedPercent: 42, resetsAt: null }] },
     { t: 'text', delta: 'ok' }, { t: 'end', outcome: 'completed' }]])
@@ -993,6 +1094,32 @@ test('bots: an agent with a persona is a bot; the persona changes or clears; bad
     assert.equal(bot().persona, null)
     assert.equal(refused(te.cmd('agent.update', { agentId: 'bot1', persona: '{nope' })), 'bad_persona')
     assert.equal(refused(te.cmd('agent.update', { agentId: 'bot1', persona: '[1]' })), 'bad_persona')
+  })
+})
+
+test('a delegated task no AI is left to run: its coordinator is told, once', async () => {
+  const codex = provider()
+  await withEngine({ codex, opencode: provider() }, async (te) => {
+    const back = () => rows(te, `SELECT text FROM messages WHERE conversation_id = 'c1' AND id LIKE 'worker:%'`).map((r) => String(r.text))
+    const task = (id: string) => {
+      accepted(te.cmd('conversation.create', { conversationId: id, agentId: 'b1', cwd: path.join(te.dir, 'work', 'c1'), channel: JSON.stringify({ worker_of: 'c1', task: id }) }))
+      send(te, `m-${id}`, '[Do chat "c1"]\nfaça', { conv: id })
+    }
+    accepted(te.cmd('agent.create', { agentId: 'b1', name: 'Bia', provider: 'opencode', model: 'm' }))
+    te.engine.db.prepare(`INSERT INTO rests (provider, reason, until, at) VALUES ('opencode', 'limit', ?, 0)`).run(te.engine.clock.now() + 60_000)
+    task('revisar')
+    task('cancelada')
+    accepted(te.cmd('task.stop', { conversationId: 'cancelada' }))
+    accepted(te.cmd('login.update', { login: 'default:opencode', enabled: false }))
+    assert.deepEqual(back(), [])
+    te.advance(61_000)
+    await settle(te)
+    assert.equal(back().length, 1)
+    assert.match(back()[0]!, /^\[Do chat "revisar"\]\nSub-chat "revisar" falhou: Nenhuma IA/)
+    assert.match(codex.got().at(-1)!, /falhou: Nenhuma IA/, 'and it goes on from there')
+    te.advance(61_000)
+    await settle(te)
+    assert.equal(back().length, 1)
   })
 })
 
@@ -1056,13 +1183,19 @@ test('typing opens the AI ahead: the send takes it as it is, nothing is written 
     const chats = path.join(te.dir, 'chats')
     const cmds = (conversationId: string, ...before: { type: string; payload: object }[]) => [...before,
       { type: 'message.send', payload: { conversationId, messageId: 'typing', text: '…' } }].map((x, i) => ({ id: `${conversationId}-${i}`, ...x }))
-    const warm = async (...a: Parameters<typeof cmds>) => (te.engine.warm!(cmds(...a)), await new Promise((r) => setTimeout(r, 10)))
+    /** Waits for the AI to be open; `opened` false: one is open already, so nothing more should happen. */
+    const warm = async (conv: string, before: Parameters<typeof cmds>[1][] = [], opened = true) => {
+      const n = sessions.length
+      te.engine.warm!(cmds(conv, ...before))
+      if (opened) await until(() => sessions.length > n, `${conv} open`)
+      await new Promise((r) => setTimeout(r, 10))
+    }
     const seq = () => Number(row(te, 'SELECT max(seq) n FROM events').n)
     const native = (conv: string) => row(te, `SELECT provider_session_id id FROM sessions WHERE conversation_id = '${conv}'`).id
 
     const before = seq()
     await warm('c1')
-    await warm('c1')
+    await warm('c1', [], false)
     assert.equal(opens.length, 1)
     assert.deepEqual([seq(), rows(te, 'SELECT 1 FROM messages').length, rows(te, 'SELECT 1 FROM sessions').length], [before, 0, 0])
     send(te, 'm1', 'hi')
@@ -1070,12 +1203,12 @@ test('typing opens the AI ahead: the send takes it as it is, nothing is written 
     assert.equal(opens.length, 1, 'the send took the open one')
     assert.deepEqual(sessions[0]!.sent.map((i) => i.text), ['hi'])
     assert.equal(native('c1'), 'thr-1', 'what it said while it waited still counts')
-    await warm('c1')
+    await warm('c1', [], false)
     assert.equal(opens.length, 1, 'already open')
 
     // A chat that does not exist yet: the engine knows it only once it is sent.
     const create = { type: 'conversation.create', payload: { conversationId: 'c2', agentId: 'a1' } }
-    await warm('c2', create)
+    await warm('c2', [create])
     assert.equal(opens.length, 2)
     assert.equal(rows(te, `SELECT 1 FROM conversations WHERE id = 'c2'`).length, 0)
     accepted(te.cmd('conversation.create', { conversationId: 'c2', agentId: 'a1' }))
@@ -1098,13 +1231,14 @@ test('typing opens the AI ahead: the send takes it as it is, nothing is written 
     send(te, 'm4', 'x', { conv: 'c4' })
     await settle(te)
     assert.deepEqual([opens.length, sessions[5]!.sent.length], [6, 1])
-    await warm('c5', { type: 'conversation.create', payload: { conversationId: 'c5', agentId: 'a1' } })
+    await warm('c5', [{ type: 'conversation.create', payload: { conversationId: 'c5', agentId: 'a1' } }])
     assert.ok(fs.existsSync(path.join(chats, 'c5')))
     te.advance(MS.warm)
     await until(() => sessions[6]!.closed && !fs.existsSync(path.join(chats, 'c5')), 'the unused one closed')
 
     // The oldest gives way: never more than MAX.warm waiting.
-    for (let i = 0; i <= MAX.warm; i++) await warm(`d${i}`, { type: 'conversation.create', payload: { conversationId: `d${i}`, agentId: 'a1' } })
+    for (let i = 0; i <= MAX.warm; i++) await warm(`d${i}`, [{ type: 'conversation.create', payload: { conversationId: `d${i}`, agentId: 'a1' } }])
+    await until(() => sessions[7]!.closed, 'the oldest closed')
     assert.deepEqual(sessions.slice(7).map((x) => x.closed), [true, ...Array<boolean>(MAX.warm).fill(false)])
   })
   assert.ok(sessions.every((x) => x.closed), 'none is left behind when the engine closes')

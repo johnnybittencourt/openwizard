@@ -7,9 +7,9 @@ import path from 'node:path'
 import test from 'node:test'
 import { type ApiEngine, makeApi } from './api.js'
 import { fixedClock } from './clock.js'
-import { appendEvent, openDb, tx } from './db.js'
-import { buildSessionCookie, createPairingCode, redeemPairingCode } from './devices.js'
-import { DEFAULT_SETTINGS } from './model.js'
+import { appendEvent, openDb, trimDeltas, tx } from './db.js'
+import { buildSessionCookie, createPairingCode, redeemPairingCode, sha256Hex } from './devices.js'
+import { DEFAULT_SETTINGS, MAX } from './model.js'
 import { startServer } from './server.js'
 import { command, conversationSnapshot, state, type StoreCtx, usageReport } from './store.js'
 
@@ -192,8 +192,14 @@ test('events: replay after Last-Event-ID, conversation filter, live after commit
 test('events: a client too far behind gets a reset', async (t) => {
   const s = await setup(t)
   tx(s.db, () => {
-    for (let i = 0; i < 10_002; i++) appendEvent(s.db, s.ctx.clock, { stream: 'engine', type: 'engine.closing', data: {} })
+    for (let i = 0; i < 10_002; i++) appendEvent(s.db, s.ctx.clock, { stream: i < 5 ? 'engine' : 'conv:c9', type: i % 2 ? 'engine.closing' : 'message.delta', data: {} })
   })
+  await trimDeltas(s.db, MAX.sseBacklog, () => true)
+  assert.equal(s.db.prepare('SELECT min(seq) n FROM events').get()!.n, 2, 'only a chunk nobody can ask for is gone')
+  const near = sse(s.port, '/api/events?after=2&conversation=c0', s.auth) // the oldest cursor still served misses nothing
+  await near.until(() => near.frames.length >= 3)
+  assert.deepEqual(near.frames.map((f) => f.id), ['3', '4', '5'])
+  near.close()
   const r = sse(s.port, '/api/events?after=0', s.auth)
   await r.until(() => r.frames.length > 0)
   assert.deepEqual([r.frames[0]!.event, JSON.parse(r.frames[0]!.data!)], ['reset', { seq: 10_002 }])
@@ -251,6 +257,10 @@ test('teams: cookie-authenticated message.send stores author_device_id and view 
   const open = async (folder: string) => (await s.cmd('project.create', { projectId: 'p-open', folder })).receipt
   assert.equal((await open(os.homedir())).error.code, 'folder_home')
   assert.equal((await open(import.meta.dirname)).status, 'accepted')
+  const move = async (folder: string) => (await s.cmd('project.update', { projectId: 'p-open', folder })).receipt
+  assert.equal((await move(os.homedir())).error.code, 'folder_home', 'a new folder passes the same checks')
+  assert.equal((await move(path.dirname(import.meta.dirname))).result.folder, path.dirname(import.meta.dirname))
+  assert.equal((await move(import.meta.dirname)).status, 'accepted')
   assert.equal((s.db.prepare(`SELECT name FROM projects WHERE id = 'p-open'`).get() as { name: string }).name, path.basename(import.meta.dirname))
 
   const memberSend = await s.post(
@@ -360,6 +370,8 @@ test("an agent never changes an agent nor answers for the person; what it sends 
   }
   const opened = await s.post({ id: 'u7', type: 'project.create', payload: { projectId: 'p9', folder: import.meta.dirname } }, headers)
   assert.deepEqual([opened.status, opened.body], [403, '{"error":"owner_only"}'], 'an agent opens no folder as a project')
+  const moved = await s.post({ id: 'u8', type: 'project.update', payload: { projectId: 'p9', archived: true } }, headers)
+  assert.deepEqual([moved.status, moved.body], [403, '{"error":"owner_only"}'])
   const say = (id: string) => s.post({ id, type: 'message.send', payload: { conversationId: 'c2', messageId: id, text: 'oi' } }, headers)
   const origin = (id: string) => (s.db.prepare('SELECT origin FROM deliveries WHERE message_id = ?').get(id) as { origin: string }).origin
   await say('n1')
@@ -429,4 +441,100 @@ test('behind a proxy, the try limit counts the address the proxy saw, not the on
   for (let i = 0; i < 11; i++) last.push((await s.req('POST', '/api/pair/redeem', { headers: { 'content-type': 'application/json', 'x-forwarded-for': `198.51.100.${i}, 203.0.113.10` }, body: '{"code":"NOPE"}' })).status)
   assert.equal(last.at(-1), 429)
   assert.notEqual(last[9], 429)
+})
+
+test('search messages: accent- and case-blind, words in any order, excludes archived/deleted, caps at 20 newest-first chats, owner only', async (t) => {
+  const s = await setup(t)
+  const { agentToken } = await import('./agentToken.js')
+  await s.cmd('agent.create', { agentId: 'a1', name: 'Ana', provider: 'claude' })
+  await s.cmd('conversation.create', { conversationId: 'c-hit', agentId: 'a1', title: 'Outro assunto', cwd: os.tmpdir() })
+  await s.cmd('conversation.create', { conversationId: 'c-arch', agentId: 'a1', title: 'Arquivado' })
+  await s.cmd('conversation.create', { conversationId: 'c-del', agentId: 'a1', title: 'Excluido' })
+  await s.cmd('conversation.create', { conversationId: 'c-msgdel', agentId: 'a1', title: 'Msg apagada' })
+  await s.cmd('message.send', { conversationId: 'c-hit', messageId: 'm-hit', text: 'AÇÃO urgente no projeto' })
+  await s.cmd('message.send', { conversationId: 'c-arch', messageId: 'm-arch', text: 'AÇÃO urgente arquivada' })
+  await s.cmd('message.send', { conversationId: 'c-del', messageId: 'm-del', text: 'AÇÃO urgente apagada' })
+  await s.cmd('message.send', { conversationId: 'c-msgdel', messageId: 'm-msgdel', text: 'AÇÃO urgente removida' })
+  await s.cmd('conversation.archive', { conversationId: 'c-arch', archived: true })
+  await s.cmd('conversation.delete', { conversationId: 'c-del' })
+  s.db.exec("UPDATE deliveries SET state = 'done' WHERE message_id = 'm-msgdel'") // a message still in the queue cannot be deleted
+  assert.equal((await s.cmd('message.delete', { conversationId: 'c-msgdel', messageId: 'm-msgdel', batchId: 'b-del' })).receipt.status, 'accepted')
+
+  for (const q of ['ação', 'acao', 'urgente acao']) {
+    const r = await s.req('GET', `/api/search/messages?q=${encodeURIComponent(q)}`)
+    assert.equal(r.status, 200, q)
+    assert.equal(r.headers['cache-control'], 'no-store')
+    const { hits } = JSON.parse(r.body) as { hits: { chatId: string; chatTitle: string; snippet: string }[] }
+    assert.deepEqual(hits.map((h) => h.chatId), ['c-hit'], q)
+    assert.equal(hits[0]!.chatTitle, 'Outro assunto')
+    assert.ok(hits[0]!.snippet.includes('AÇÃO urgente'))
+  }
+
+  // At most 20 chats, one hit per chat, newest first.
+  for (let i = 1; i <= 25; i++) {
+    await s.cmd('conversation.create', { conversationId: `c-n${i}`, agentId: 'a1', title: `Chat ${i}` })
+    await s.cmd('message.send', { conversationId: `c-n${i}`, messageId: `m-n${i}-a`, text: `primeiro cometa ${i}` })
+    await s.cmd('message.send', { conversationId: `c-n${i}`, messageId: `m-n${i}-b`, text: `segundo cometa ${i}` })
+  }
+  const manyRes = JSON.parse((await s.req('GET', '/api/search/messages?q=cometa')).body) as { hits: { chatId: string; snippet: string }[] }
+  assert.equal(manyRes.hits.length, 20)
+  assert.equal(new Set(manyRes.hits.map((h) => h.chatId)).size, 20, 'one hit per chat')
+  assert.equal(manyRes.hits[0]!.chatId, 'c-n25', 'newest chat first')
+  assert.equal(manyRes.hits.at(-1)!.chatId, 'c-n6')
+  assert.ok(manyRes.hits[0]!.snippet.includes('segundo cometa 25'), 'newest message in chat wins')
+
+  // An imported chat: its rows are the last ones written, its messages are old. Every page of a long chat is read.
+  const search = async (q: string) => (JSON.parse((await s.req('GET', `/api/search/messages?q=${encodeURIComponent(q)}`)).body) as { hits: { chatId: string; snippet: string; find: string }[] }).hits
+  const add = s.db.prepare("INSERT INTO messages (id, conversation_id, author, text, created_at) VALUES (?, ?, 'person', ?, ?)")
+  await s.cmd('conversation.create', { conversationId: 'c-old', agentId: 'a1', title: 'Importado' })
+  add.run('old-0', 'c-old', 'falava de cometa e de xaxim', 1000)
+  for (let i = 1; i <= 120; i++) add.run(`old-${i}`, 'c-old', 'nada', 1000 + i)
+  assert.deepEqual((await search('xaxim')).map((h) => h.chatId), ['c-old'])
+  assert.equal((await search('cometa')).some((h) => h.chatId === 'c-old'), false, 'older than the 20 newest')
+  add.run('hit-old', 'c-old', 'pitanga antiga', 2000)
+  await s.cmd('message.send', { conversationId: 'c-hit', messageId: 'hit-new', text: 'pitanga nova' })
+  add.run('hit-older', 'c-n1', 'pitanga mais antiga', 1500)
+  assert.deepEqual((await search('pitanga')).map((h) => h.chatId), ['c-hit', 'c-old', 'c-n1'], 'by date, not by row')
+
+  // What the Find bar gets: the query when the message holds it as written, else its longest word.
+  assert.deepEqual((await search('urgente no')).map((h) => h.find), ['urgente no'])
+  assert.deepEqual((await search('no urgente')).map((h) => h.find), ['urgente'])
+
+  // Only what the person sees: no worker sub-chat, no routine, no address behind a link.
+  await s.cmd('conversation.create', { conversationId: 'c-worker', agentId: 'a1', title: 'Ajudante' })
+  s.db.prepare("UPDATE conversations SET channel = ? WHERE id = 'c-worker'").run(JSON.stringify({ worker_of: 'c-hit' }))
+  add.run('w-1', 'c-worker', 'jabuticaba', 3000)
+  add.run('l-1', 'c-hit', 'veja [aqui](https://exemplo.test/jabuticaba)', 3000)
+  assert.deepEqual(await search('jabuticaba'), [])
+  await s.cmd('routine.create', { routineId: 'r1', name: 'Diaria', agentId: 'a1', prompt: 'graviola', schedule: '0 9 * * *' })
+  const flow = s.db.prepare("SELECT conversation_id id FROM routines WHERE id = 'r1'").get() as { id: string }
+  add.run('r-1', flow.id, 'graviola', 3000)
+  assert.deepEqual(await search('graviola'), [])
+
+  // Owner only: guest gets 403, AI token gets 403, non-guest member device is refused (401), owner paired device is allowed.
+  await s.cmd('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c-hit' })
+  const share = JSON.parse((await s.req('POST', '/api/shares', { headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'project', targetId: 'p1', scopes: ['view', 'chat'] }) })).body) as { id: string }
+  const inv = JSON.parse((await s.req('POST', `/api/shares/${share.id}/invite`, { headers: { 'content-type': 'application/json' }, body: '{}' })).body) as { url: string }
+  const joinRes = await s.req('POST', '/api/share/join', { headers: { authorization: '', 'content-type': 'application/json', 'x-openwizard': '1' },
+    body: JSON.stringify({ code: inv.url.split('#')[1], name: 'Maria', deviceName: 'Chrome' }) })
+  const guestCookie = String([joinRes.headers['set-cookie']].flat()[0] ?? '').split(';')[0] ?? ''
+  assert.equal((await s.req('GET', '/api/search/messages?q=acao', { headers: { authorization: '', cookie: guestCookie } })).status, 403)
+  assert.equal((await s.req('GET', '/api/search/messages?q=acao', { headers: { authorization: `Bearer ${agentToken(s.token, 'c-hit', 'a1')}` } })).status, 403)
+
+  const memberTok = randomBytes(32).toString('base64url')
+  s.db.prepare(`INSERT INTO devices (id, name, role, session_hash, created_at, last_seen_at) VALUES ('d-mem', 'Old', 'member', ?, 0, 0)`).run(sha256Hex(memberTok))
+  const memberCookie = buildSessionCookie(memberTok, false).split(';')[0] ?? ''
+  assert.equal((await s.req('GET', '/api/search/messages?q=acao', { headers: { authorization: '', cookie: memberCookie } })).status, 401)
+
+  const { code } = createPairingCode(s.db, 'owner', Date.now())
+  const ownerDev = redeemPairingCode(s.db, code, 'Phone', Date.now())
+  assert.ok(ownerDev.ok)
+  const ownerCookie = buildSessionCookie(ownerDev.sessionToken, false).split(';')[0] ?? ''
+  assert.equal((await s.req('GET', '/api/search/messages?q=acao', { headers: { authorization: '', cookie: ownerCookie } })).status, 200)
+
+  // The search query is never stored in events.
+  await s.req('GET', '/api/search/messages?q=consulta-secreta-xyz')
+  const eventsJson = JSON.stringify(s.db.prepare('SELECT data FROM events').all())
+  assert.equal(eventsJson.includes('consulta-secreta-xyz'), false)
 })

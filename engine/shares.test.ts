@@ -32,7 +32,7 @@ async function setup(t: test.TestContext, kit?: EngineKit) {
   const db = openDb(path.join(dir, 'engine.db'))
   const clock = fixedClock(Date.now())
   const ctx: StoreCtx = { db, clock, env: {}, chatsDir: path.join(dir, 'chats'), settings: () => DEFAULT_SETTINGS,
-    caps: () => undefined, bin: () => undefined, closing: () => false }
+    caps: () => undefined, bin: () => undefined, closing: () => false, replaced: { from: 1 } }
   const engine: ApiEngine = { db, clock, command: (c, auth) => command(ctx, c, auth), state: () => state(ctx),
     snapshot: (id, before) => conversationSnapshot(ctx, id, before), usage: (q) => usageReport(ctx, q), ...(kit && { kit }) }
   const hub = createPeerHub({ db, clock, caps: () => claude.caps })
@@ -152,6 +152,7 @@ test('invites: one use, expiry, a usable name; the guest is shut in the shared p
   assert.deepEqual(st.conversations.map((c: { id: string }) => c.id), ['c1'], 'only the shared project')
   assert.deepEqual(st.projects.map((p: { id: string; folder: string }) => [p.id, p.folder]), [['p1', '']], 'never a folder of the owner')
   assert.equal(st.conversations[0].cwd, '')
+  assert.equal(st.engine.replaced, undefined, 'the owner\'s damaged database is not the guest\'s news')
   assert.deepEqual(st.agents.map((a: { id: string }) => a.id), ['a1'])
   assert.deepEqual([st.providers, st.accounts, st.routines], [[], [], []])
   assert.deepEqual([st.caller.guest.name, st.caller.guest.scopes, st.caller.guest.title], ['Maria', ['view'], 'Site'])
@@ -788,6 +789,8 @@ test('events from another machine are checked like any input', () => {
   assert.equal(cleanEvent({ t: 'limitInfo', status: 'ok' }), null)
   assert.equal(cleanEvent({ t: 'tool', phase: 'start' }), null)
   assert.equal(cleanEvent('x'), null)
+  assert.equal(cleanEvent({ t: 'requestGone' }), null)
+  assert.deepEqual(cleanEvent({ t: 'requestGone', id: 'q'.repeat(300), evil: 1 }), { t: 'requestGone', id: 'q'.repeat(200) })
   assert.deepEqual(cleanEvent({ t: 'tool', phase: 'end', id: 'u1', name: 'Bash', kind: 'shell?', ok: true, output: 'y'.repeat(20_000) }),
     { t: 'tool', phase: 'end', id: 'u1', name: 'Bash', kind: 'other', ok: true, output: 'y'.repeat(8_192) })
   assert.deepEqual(cleanEvent({ t: 'usage', usage: { input: 10, costUsd: Infinity, model: 'm', evil: 'x' } }), { t: 'usage', usage: { input: 10, model: 'm' } })

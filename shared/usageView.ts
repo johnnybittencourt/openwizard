@@ -1,5 +1,5 @@
 // Usage page ordering and formatting: which quota to show first and how numbers read. Pure, no DOM.
-import { type LimitWindow, PROVIDERS, type ProviderId, type UsageReport, type UsageTokens } from './views.js'
+import { type HelperUsageKind, type LimitWindow, PROVIDERS, type ProviderId, type UsageReport, type UsageTokens } from './views.js'
 
 export const money = (n: number) => `US$ ${n < 10 ? n.toFixed(2) : Math.round(n).toLocaleString()}`
 export const tokens = (n: number) =>
@@ -82,6 +82,22 @@ export function buildPeriodColumns(periods: readonly string[], rows: NonNullable
     })
     return { period, bands, total: bands.reduce((s, b) => s + b.value, 0) }
   })
+}
+
+/** Where a usage window starts: the first of the periods enumeratePeriods draws, so the totals match the chart.
+ *  ponytail: one zone offset for the whole window; a clock change inside it can move one hour. */
+export function windowStart(now: number, days: number, tzOffsetMin: number): number {
+  const off = Math.trunc(tzOffsetMin) * 60_000
+  const [unit, n] = days === 1 ? [3_600_000, 24] : [86_400_000, days]
+  return Math.floor((now + off) / unit) * unit - (n - 1) * unit - off
+}
+
+/** What the app itself spent (titles, suggestions, commits): real calls only, null when there were none. */
+export function helperSpend(h: UsageReport['helper']): { calls: number; tokens: number; costUsd: number; kinds: { kind: HelperUsageKind; calls: number }[] } | null {
+  const calls = h ? h.totals.calls - h.totals.cached : 0
+  if (!h || calls <= 0) return null
+  return { calls, tokens: totalTokens(h.totals), costUsd: h.totals.costUsd,
+    kinds: h.byKind.map((k) => ({ kind: k.kind, calls: k.calls - k.cached })).filter((k) => k.calls > 0) }
 }
 
 /** Local period keys ending at `now`: hours ("YYYY-MM-DDTHH") for the 24h window, else days, oldest first. */

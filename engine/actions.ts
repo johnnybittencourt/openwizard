@@ -52,7 +52,17 @@ export function npmCli(env: NodeJS.ProcessEnv = process.env): Bin | null {
 const commandOf = (pm: Pm, name: string) => (name === 'install' ? `${pm} install` : `${pm} run ${name}`)
 
 type Run = { proc: ChildProcess | null; view: ActionView; buf: string; end: number; stop: boolean; exited: Promise<void> }
-type ShellRun = { proc: ChildProcess | null; command: string; startedAt: number; state: 'running' | 'exited' | 'stopped'; code: number | null; buf: string; timedOut: boolean }
+type ShellRun = { proc: ChildProcess | null; command: string; startedAt: number; state: 'running' | 'exited' | 'stopped'; code: number | null; buf: string; timedOut: boolean; stopped: boolean }
+
+/** Kills a running child tree; on POSIX still signals its process group if the leader already exited with a background child holding pipes open. */
+function killAction(p: ChildProcess): void {
+  if (p.exitCode === null && p.signalCode === null) killTree(p)
+  else if (process.platform !== 'win32' && p.pid !== undefined) {
+    try {
+      process.kill(-p.pid, 'SIGKILL')
+    } catch {}
+  }
+}
 export type CommandRunResult = {
   command: string
   state: 'exited' | 'stopped'
@@ -80,6 +90,8 @@ export type Actions = {
   runCommand(conversationId: string, cwd: string, command: string, opts?: { timeoutMs?: number }): Promise<CommandRunResult | { error: string }>
   /** Latest redacted terminal output for the conversation (from a named action, most recent action, or last terminal_send). */
   latestOutput(conversationId: string, preferredAction?: string): LatestTerminalOutput | null
+  /** Stops every running action and terminal command belonging to one conversation (e.g. when the chat is deleted). */
+  stopFor(conversationId: string): void
   stopAll(): void // engine close/abandon
 }
 
@@ -156,7 +168,7 @@ export function createActions(d: { db: Db; facts: Pick<Facts, 'action'>; reaper?
       if (!r) return null
       if (r.proc) {
         r.stop = true
-        killTree(r.proc)
+        killAction(r.proc)
         await Promise.race([r.exited, new Promise((ok) => setTimeout(ok, 5_000))])
       }
       return r.view
@@ -190,9 +202,9 @@ export function createActions(d: { db: Db; facts: Pick<Facts, 'action'>; reaper?
       if (p.pid !== undefined && d.reaper) {
         const pid = p.pid
         d.reaper.add(pid)
-        p.once('exit', () => d.reaper?.del(pid))
+        if (process.platform === 'win32') p.once('exit', () => d.reaper?.del(pid)) // POSIX: in finish(), its group may outlive it
       }
-      const entry: ShellRun = { proc: p, command, startedAt: Date.now(), state: 'running', code: null, buf: '', timedOut: false }
+      const entry: ShellRun = { proc: p, command, startedAt: Date.now(), state: 'running', code: null, buf: '', timedOut: false, stopped: false }
       shells.set(conversationId, entry)
       let totalChars = 0
       const add = (s: string) => {
@@ -209,6 +221,8 @@ export function createActions(d: { db: Db; facts: Pick<Facts, 'action'>; reaper?
           settled = true
           clearTimeout(timer)
           entry.proc = null
+          // Its group is gone or was just killed: a child that left the group may hold the pipes for days, and the pid be reused.
+          if (process.platform !== 'win32' && p.pid !== undefined) d.reaper?.del(p.pid)
           entry.state = state
           entry.code = code
           resolve({
@@ -222,11 +236,11 @@ export function createActions(d: { db: Db; facts: Pick<Facts, 'action'>; reaper?
         }
         const timer = setTimeout(() => {
           entry.timedOut = true
-          if (entry.proc) killTree(entry.proc)
+          if (entry.proc) killAction(entry.proc)
           finish('stopped', null)
         }, timeoutMs)
         timer.unref?.()
-        p.once('close', (code) => finish(entry.timedOut ? 'stopped' : 'exited', entry.timedOut ? null : code))
+        p.once('close', (code) => finish(entry.timedOut || entry.stopped ? 'stopped' : 'exited', entry.timedOut || entry.stopped ? null : code))
       })
     },
     latestOutput(conversationId, preferredAction) {
@@ -271,10 +285,16 @@ export function createActions(d: { db: Db; facts: Pick<Facts, 'action'>; reaper?
       }
       return null
     },
+    stopFor(conversationId) {
+      const mine = runs.get(conversationId)
+      if (mine) for (const r of mine.values()) if (r.proc) (r.stop = true), killAction(r.proc)
+      const s = shells.get(conversationId)
+      if (s?.proc) (s.stopped = true), killAction(s.proc)
+    },
     stopAll() {
       closed = true
-      for (const m of runs.values()) for (const r of m.values()) if (r.proc) (r.stop = true), killTree(r.proc)
-      for (const s of shells.values()) if (s.proc) killTree(s.proc)
+      for (const m of runs.values()) for (const r of m.values()) if (r.proc) (r.stop = true), killAction(r.proc)
+      for (const s of shells.values()) if (s.proc) (s.stopped = true), killAction(s.proc)
     },
   }
 }

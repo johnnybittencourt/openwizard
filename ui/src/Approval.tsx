@@ -3,9 +3,10 @@ import { Fragment, useEffect, useId, useRef, useState, type KeyboardEvent } from
 import { askedServerTool } from '../../shared/agentTools.js'
 import { BRAND } from '../../shared/brand.js'
 import { grantFor } from '../../shared/chat/grants.js'
+import { approvalKey, isTypingKey } from '../../shared/chat/keys.js'
 import { isRisky, riskLevel } from '../../shared/chat/risky.js'
 import { editStats, middleEllipsis, relative, toolInput, toolTitle, toolVerb } from '../../shared/chat/tools.js'
-import type { AgentView, AttentionView } from '../../shared/views.js'
+import type { AgentView, AttentionView, Level } from '../../shared/views.js'
 import type { Key } from '../../shared/i18n/index.js'
 import { useT } from './i18n.js'
 import { BanIcon, CheckIcon, EyeIcon, GlobeIcon, HammerIcon, PencilIcon, RoutinesIcon, ShieldIcon, TerminalIcon } from './icons.js'
@@ -16,7 +17,9 @@ import { describe } from './Routines.js'
 import { answer, useStore } from './store.js'
 
 const HOLD = 800
-const isEditable = (el: EventTarget | null): boolean => el instanceof HTMLElement && !!el.closest('input, textarea, select, [contenteditable="true"]')
+const isEditable = (el: EventTarget | null): boolean => el instanceof HTMLElement && (el.isContentEditable || !!el.closest('input, textarea, select'))
+let typedAt = -Infinity // the last key that was part of a text, anywhere in the window
+addEventListener('keydown', (e) => { if (isTypingKey(e, isEditable(e.target))) typedAt = e.timeStamp }, true)
 
 type Decision = { decision: 'allow' | 'deny'; note?: string; chat?: boolean }
 type T = ReturnType<typeof useT>
@@ -25,19 +28,19 @@ type T = ReturnType<typeof useT>
 const DOES: Record<string, (i: Record<string, unknown>) => { title: Key; what?: unknown }> = {
   create_routine: (i) => ({ title: 'card.do.createRoutine', what: i.name }), run_routine: (i) => ({ title: 'card.do.runRoutine', what: i.routine }),
   set_routine_enabled: (i) => ({ title: i.enabled === false ? 'card.do.pauseRoutine' : 'card.do.resumeRoutine', what: i.routine }),
-  delegate_task: (i) => ({ title: 'card.do.delegate', what: i.agent }), start_worker: () => ({ title: 'card.do.worker' }),
+  pass_work: (i) => ({ title: 'card.do.passWork', what: i.agent }), delegate_task: (i) => ({ title: 'card.do.delegate', what: i.agent }), start_worker: () => ({ title: 'card.do.worker' }),
   task_cancel: () => ({ title: 'card.do.cancelTask' }), ask_chat: (i) => ({ title: 'card.do.askChat', what: i.chat }),
   send_to_chat: (i) => ({ title: 'card.do.sendChat', what: i.chat }), open_chat: (i) => ({ title: 'card.do.openChat', what: i.agent }),
   forget: () => ({ title: 'card.do.forget' }), notes_append: () => ({ title: 'card.do.notes' }),
   browser_click: (i) => (i.target ? { title: 'card.do.click', what: i.target } : { title: 'card.do.browser' }),
   browser_type: (i) => (i.target ? { title: 'card.do.type', what: i.target } : { title: 'card.do.fill' }),
   browser_fill: () => ({ title: 'card.do.fill' }), browser_select: (i) => (i.target ? { title: 'card.do.select', what: i.target } : { title: 'card.do.fill' }),
-  browser_key: (i) => ({ title: 'card.do.key', what: i.key }), browser_upload: () => ({ title: 'card.do.upload' }),
+  browser_key: (i) => ({ title: 'card.do.key', what: i.target ? `${i.key}: ${i.target}` : i.key }), browser_upload: () => ({ title: 'card.do.upload' }),
 }
-const LABEL: Record<string, Key> = { name: 'card.f.name', title: 'card.f.title', schedule: 'card.f.when', prompt: 'card.f.ask', task: 'card.f.ask', message: 'card.f.message',
+const LABEL: Record<string, Key> = { name: 'card.f.name', title: 'card.f.title', schedule: 'card.f.when', prompt: 'card.f.ask', task: 'card.f.ask', access: 'card.f.access', message: 'card.f.message',
   text: 'card.f.text', query: 'card.f.query', steps: 'card.f.steps', value: 'card.f.text', values: 'card.f.text', fields: 'card.f.text', files: 'card.fFile', path: 'card.fFile' }
 /** Handles and switches between the program and the app: nothing the person could judge. */
-const INTERNAL = new Set(['ref', 'tabid', 'taskid', 'wait', 'quiet', 'expectsite', 'agent', 'target', 'chat', 'routine', 'enabled', 'key'])
+const INTERNAL = new Set(['ref', 'tabid', 'taskid', 'wait', 'quiet', 'expectsite', 'agent', 'target', 'chat', 'routine', 'enabled', 'key', 'agentid'])
 
 /** The input as short lines, label and value, instead of the program's own notation. */
 function inputRows(input: unknown, own: boolean, t: T): [string, string][] {
@@ -47,7 +50,7 @@ function inputRows(input: unknown, own: boolean, t: T): [string, string][] {
   return Object.entries(input).flatMap(([k, v]): [string, string][] => {
     if (v == null || v === '' || (own && (INTERNAL.has(k.toLowerCase()) || typeof v === 'boolean'))) return []
     const label = LABEL[k] ? t(LABEL[k]) : k.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase())
-    return [[label, own && k === 'schedule' ? describe(String(v), t) : plain(v)]]
+    return [[label, own && k === 'schedule' ? describe(String(v), t) : own && k === 'access' ? t(`hdr.level.${v as Level}`) : plain(v)]]
   })
 }
 
@@ -55,7 +58,7 @@ function inputRows(input: unknown, own: boolean, t: T): [string, string][] {
 function effect(a: AttentionView, cwd: string, t: T) {
   const served = askedServerTool(a.detail)
   const tool = served?.tool ?? a.detail?.tool ?? '', input = served ? served.input : a.detail?.input
-  const own = served?.server === BRAND.id || (!served && (tool.startsWith('browser_') || tool === 'notes_append'))
+  const own = served?.server === BRAND.id || (!served && (tool.startsWith('browser_') || tool === 'notes_append' || tool === 'pass_work'))
   const does = own ? DOES[tool]?.((input ?? {}) as Record<string, unknown>) : undefined
   if ((served || does) && tool !== 'browser_navigate') return { kind: 'tool', title: does?.title, what: does?.what == null ? '' : String(does.what),
     tool: served && !own ? toolTitle(`mcp__${served.server}__${tool}`) : toolTitle(tool).replace(/_/g, ' '), rows: inputRows(input, own, t) } as const
@@ -155,11 +158,8 @@ export function Approval({ attention: a, agent, cwd, convId }: { attention: Atte
   const grant = guest || risky || a.kind !== 'approval' ? null : grantFor(a, cwd)
   const covers = grant && grantText(grant, t)
 
-  useEffect(() => { // take focus from an empty composer, never from text being typed
-    if (!mine) return
-    const f = document.activeElement
-    if (f instanceof HTMLTextAreaElement && f.dataset.testid === 'composer-input' && !f.value.trim()) card.current?.focus()
-  }, [])
+  const [said, setSaid] = useState('') // announced, never focused: the next letter typed must not answer it
+  useEffect(() => void (mine && setSaid(card.current?.querySelector('.ap-title')?.textContent ?? '')), [])
   useEffect(() => () => { clearTimeout(holdT.current); clearTimeout(armT.current) }, [])
 
   const decide = async (d: Decision) => {
@@ -195,19 +195,13 @@ export function Approval({ attention: a, agent, cwd, convId }: { attention: Atte
     if (!mine) return
     const onDown = (e: globalThis.KeyboardEvent) => {
       const cur = keyState.current
-      if (e.defaultPrevented || cur.busy || cur.refusing || e.ctrlKey || e.metaKey || e.altKey) return
-      if (isEditable(e.target) || document.querySelector('dialog[open]')) return
-      if (e.key === 'r' || e.key === 'R') {
-        e.preventDefault()
-        setRefusing(true)
-      } else if (e.key === 'a' || e.key === 'A') {
-        e.preventDefault()
-        if (cur.risky) { if (!e.repeat) cur.startHold() }
-        else void cur.decide({ decision: 'allow' })
-      } else if (cur.chat && (e.key === 'c' || e.key === 'C')) {
-        e.preventDefault()
-        void cur.decide({ decision: 'allow', chat: true })
-      }
+      if (e.defaultPrevented) return
+      const act = approvalKey(e, { ...cur, editable: isEditable(e.target), dialog: !!document.querySelector('dialog[open]'), sinceTyped: e.timeStamp - typedAt })
+      if (!act) return
+      e.preventDefault()
+      if (act === 'refuse') setRefusing(true)
+      else if (act === 'hold') cur.startHold()
+      else if (act !== 'ignore') void cur.decide({ decision: 'allow', ...(act === 'chat' && { chat: true }) })
     }
     const onUp = (e: globalThis.KeyboardEvent) => {
       if ((e.key === 'a' || e.key === 'A') && keyState.current.risky) keyState.current.endHold()
@@ -234,7 +228,7 @@ export function Approval({ attention: a, agent, cwd, convId }: { attention: Atte
   const cardKeys = (e: KeyboardEvent) => {
     if (decided || waits) return
     if (e.key === 'Escape') { e.stopPropagation(); setRefusing(!refusing) }
-    else if (e.key === 'Enter' && e.target === e.currentTarget && !risky && !refusing) void decide({ decision: 'allow' })
+    else if (e.key === 'Enter' && !e.repeat && e.target === e.currentTarget && !risky && !refusing) void decide({ decision: 'allow' })
   }
 
   const title = fx.kind === 'command' ? t('card.command', { agent: agent.name })
@@ -253,6 +247,7 @@ export function Approval({ attention: a, agent, cwd, convId }: { attention: Atte
       <div className="ap-head">
         <span className="ap-icon" aria-hidden="true"><KindIcon size={14} /></span>
         <span id={`${id}-t`} className="ap-title">{title}</span>
+        <span className="card-sr" role="status">{said}</span>
         <span className="ap-risk" data-risk={risk} data-testid="approval-risk">
           <ShieldIcon size={11} />
           {t(`card.risk.${risk}`)}
@@ -354,10 +349,10 @@ export function Approval({ attention: a, agent, cwd, convId }: { attention: Atte
             <>
               <button type="button" className="btn ap-btn" disabled={busy} onClick={() => void decide({ decision: 'allow' })} data-testid="approve">
                 <span>{busy ? t('card.waiting') : t('card.allowOnce')}</span>
+                {!busy && <kbd className="ap-kbd" aria-hidden="true">A</kbd>}
               </button>
               <button type="button" className="btn ap-btn ap-primary" disabled={busy} onClick={() => void decide({ decision: 'allow', note: 'allow_site' })} data-testid="approve-site">
                 <span>{busy ? t('card.waiting') : t('card.allowSite')}</span>
-                {!busy && <kbd className="ap-kbd ap-kbd-primary" aria-hidden="true">A</kbd>}
               </button>
             </>
           ) : (

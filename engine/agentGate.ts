@@ -7,10 +7,16 @@ import { BOT_CALL_REFUSAL } from '../shared/agentTools.js'
 import { channelNode, parseTeam, resolveTeam } from '../shared/team.js'
 import { workerParent } from './mcpTools.js'
 import { openMemory } from './brain/memory.js'
+import { guestOfAgent } from './store.js'
 
 type Lane = { conversationId: string; agentId: string }
 const CHAT = /^\/api\/conversations\/([^/]+)(?:\/(.+))?$/
 const CHAT_POSTS = /^(?:agent\/[a-z-]+|m365|browser|panel)$/
+/** What a guest's request still reaches through the owner's AI: the project's chats, its tasks and, to read, its notes and board. The rest
+ *  (browser, panel, terminal, notepad, whatever is added later) is the owner's own. m365 and memory refuse it in their own words. */
+const GUEST_CHAT_POSTS = /^(?:agent\/(?:chat-read|chat-search|chat-open|progress|delegate|ask|task-[a-z]+)|m365)$/
+const GUEST_REFUSAL = "This is the project owner's own: it is not used on a guest's request."
+const GUEST_NOTE_REFUSAL = "Notes and cards are not written on a guest's request. Use propose_note: the project's owner approves it."
 const BRAIN_GETS: ReadonlySet<string> = new Set(['search', 'board', 'note'])
 const BRAIN_POSTS: ReadonlySet<string> = new Set(['append', 'card', 'propose', 'note'])
 const COMMANDS: ReadonlySet<string> = new Set(['message.send', 'conversation.create', 'routine.create', 'routine.run', 'routine.update'])
@@ -18,6 +24,14 @@ const has = (o: Record<string, unknown>, keys: string): boolean => Object.keys(o
 
 /** Before the body is read: null when this address is the agent's to call, else the refusal. */
 export function refusedRoute(db: Db, me: Lane, method: string, url: URL): string | null {
+  return refusedAgent(db, me, method, url) ?? (guestOfAgent(db, me.conversationId, me.agentId) !== null ? refusedGuest(method, url.pathname) : null)
+}
+function refusedGuest(method: string, p: string): string | null {
+  const chat = CHAT.exec(p)?.[2]
+  if (p === '/api/look' || (chat !== undefined && !(method === 'POST' && GUEST_CHAT_POSTS.test(chat)))) return GUEST_REFUSAL
+  return method === 'POST' && p.startsWith('/api/brain/') && p !== '/api/brain/propose' ? GUEST_NOTE_REFUSAL : null
+}
+function refusedAgent(db: Db, me: Lane, method: string, url: URL): string | null {
   const p = url.pathname
   const post = method === 'POST', get = method === 'GET'
   if (p === '/api/mcp' || (get && p === '/api/state') || (post && (p === '/api/commands' || p === '/api/look'))) return null

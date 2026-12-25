@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, useSyncExternalStore, type MouseEvent, typ
 import { drafts } from '../../shared/chat/drafts.js'
 import { friendlyStep } from '../../shared/chat/rows.js'
 import type { Key } from '../../shared/i18n/index.js'
+import { matchChord } from '../../shared/keybindings.js'
 import type { AgentView, ConversationEntry, ConversationPrView, StateView } from '../../shared/views.js'
 import { inEditorOrTerminal, Pop } from './App.js'
 import { BotAvatar, parseChannel, parsePersona, type BotExpr, type BotPersona } from './BotAvatar.js'
@@ -87,7 +88,7 @@ type Side = { open: boolean; close(): void; show(): void; closeButton: ReactNode
 export type ConvActions = {
   openPanel(tab: PanelTab): void
   openQuickOpen(): void
-  openFind(): void
+  openFind(q?: string, n?: number): void /* filled in, at that message */
   openCreateSkill(): void
   toggleSplit(): void
   splitWith(id: string): void /* a chosen chat beside this one */
@@ -331,7 +332,7 @@ export function Sidebar({
     if (modalOpen) return
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.defaultPrevented || inEditorOrTerminal(e.target)) return
-      if (e.key.toLowerCase() !== 'k' || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return
+      if (!matchChord(e, 'mod+k')) return
       e.preventDefault()
       setGoing(true)
     }
@@ -546,15 +547,14 @@ export function Sidebar({
     addEventListener('pointercancel', onCancel)
   }
   // Snoozed and settled chats leave the project's main list for a folded row at its end (a project with chats never looks
-  // empty); chats without a project, or whose project is not listed, get their own folded sections below the tree.
+  // empty); chats without a project get their own folded sections below the tree. Those of a project taken off the list leave with it.
   const now = Date.now()
   const prefs = s?.settings.prefs
   const away = (c: ConversationEntry) => !parseChannel(c.channel)
   const snoozedChats = allChats.filter((c) => away(c) && effectiveSnoozed(c, now)).sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0))
   const settledChats = allChats.filter((c) => away(c) && effectiveSettled(c, prefs, now)).sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0))
   const awayIds = new Set([...snoozedChats, ...settledChats].map((c) => c.id))
-  const listedProjects = new Set(groups.map((g) => g.id))
-  const loose = (c: ConversationEntry) => c.projectId === null || !listedProjects.has(c.projectId)
+  const loose = (c: ConversationEntry) => c.projectId === null || !s?.projects.some((p) => p.id === c.projectId)
   const awayKinds = [['snoozed', snoozedChats], ['settled', settledChats]] as const
   const nextWake = snoozedChats.length ? Math.min(...snoozedChats.map((c) => c.snoozedUntil ?? Infinity)) : Infinity
   const currentEntry = current ? allChats.find((c) => c.id === current) : undefined
@@ -685,6 +685,7 @@ export function Sidebar({
             s={s}
             current={current}
             convActions={convActions}
+            onOpenThen={onOpenThen}
             onClose={(refocus) => {
               setGoing(false)
               if (refocus) requestAnimationFrame(() => gotoBtn.current?.focus())

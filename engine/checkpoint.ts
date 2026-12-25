@@ -120,6 +120,8 @@ function keepTree(commit: string, tree: string): string {
   return tree
 }
 
+/** An index that may list a repository inside this one: its mode (160000) in the file, or the entries kept in another file. */
+const MAY_NEST = /\0\0\xe0\0|link/
 /** One snapshot of the working tree: list, size/secret filter, add into a temp index, write-tree, raw blobs, commit + ref.
  *  Serialized per common dir; the budget starts once the lock is held. raw: false skips the exact-bytes records (display-only captures).
  *  onRead: called once every file of the folder was read; nothing after it looks at the folder. */
@@ -136,8 +138,9 @@ export function capture(git: Git, repo: Repo, o: { parent?: string | null; paren
     const tmp = path.join(git.dirs.checkpoints, 'tmp')
     fs.mkdirSync(tmp, { recursive: true })
     const index = path.join(tmp, `${randomUUID()}.index`)
-    const g = (args: string[], x: { input?: string; magic?: boolean; ok?: number[]; env?: Record<string, string> } = {}) =>
-      retryGitBusy(() => git.run(args, { ...opts(repo, { GIT_INDEX_FILE: index, ...x.env }), timeoutMs: left(), input: x.input, magic: x.magic, ok: x.ok }), rem)
+    const g = (args: string[], x: { input?: string; magic?: boolean; ok?: number[]; env?: Record<string, string>; noFilters?: Repo } = {}) =>
+      retryGitBusy(() => git.run(args, { ...opts(repo, { GIT_INDEX_FILE: index, ...x.env }), timeoutMs: left(), input: x.input, magic: x.magic, ok: x.ok, noFilters: x.noFilters }), rem)
+    const noFilters = repo.shadow ? undefined : repo
     const out = async (args: string[], x?: Parameters<typeof g>[1]) => (await g(args, x)).stdout.toString().trim()
     try {
       const real = path.join(repo.gitDir, 'index')
@@ -151,7 +154,7 @@ export function capture(git: Git, repo: Repo, o: { parent?: string | null; paren
       const mine = (p: string) => ours.some((d) => p === d || p.startsWith(d + '/'))
       // Changed ("C ", deleted included) and untracked ("? ") paths in one call.
       const [last, ls] = await both(o.parentFromRef && o.ref ? tip(git, repo, o.ref, left) : null,
-        g(['ls-files', '-z', '-t', '-m', '-o', '--exclude-standard']))
+        g(['ls-files', '-z', '-t', '-m', '-o', '--exclude-standard'], { noFilters }))
       let parent = o.parent !== undefined ? o.parent : last ?? o.parentFromRef?.fallback ?? null
       const listed = zsplit(ls.stdout).map((e) => [e[0], e.slice(2)] as const)
         .filter(([, p]) => !mine(p))
@@ -168,9 +171,12 @@ export function capture(git: Git, repo: Repo, o: { parent?: string | null; paren
         else (kept.push(p), (total += st.size))
       }
       if (big.length > LIMITS.bigList || total > LIMITS.totalBytes) return { skip: 'too_big' as const }
-      const specs = ['.', ...[...big.map((b) => b.path), ...secret, ...ours].map((p) => `:(exclude,literal)${p}`)]
+      // `add` looks inside a repository within this one, where that one's own filters would run; where it stands only matters when it moved.
+      const still = noFilters && changed.size && fs.existsSync(index) && MAY_NEST.test(fs.readFileSync(index, 'latin1')) ? zsplit((await g(['ls-files', '-s', '-z'])).stdout).filter((e) => e.startsWith('160000 '))
+        .map((e) => e.slice(e.indexOf('\t') + 1)).filter((p) => !changed.has(p)) : []
+      const specs = ['.', ...[...big.map((b) => b.path), ...secret, ...ours, ...still].map((p) => `:(exclude,literal)${p}`)]
       const adding = changed.size
-        ? g(['-c', 'core.safecrlf=false', 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: specs.join('\0'), magic: true }) : null
+        ? g(['-c', 'core.safecrlf=false', 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: specs.join('\0'), magic: true, noFilters }) : null
       // Exact bytes of every changed file: EOL conversion and filters make Git's clean blob differ from the disk, and even an
       // LF file equal to its clean blob would come back CRLF through autocrlf. A restore writes these; files unchanged since
       // the real index follow the index size rule (rewind.ts bytesFor).
@@ -182,7 +188,7 @@ export function capture(git: Git, repo: Repo, o: { parent?: string | null; paren
       const blobs = ids?.split(/\r?\n/)
       const raw: RawRow[] = blobs ? hashable.map((p, i) => ({ path: p, blob: blobs[i]! })) : []
       o.onRead?.()
-      const tree = await out(['write-tree'])
+      const tree = await out(['write-tree'], { noFilters }) // it reads again a file as new as the index
       if (repo.shadow) await retryGitBusy(() => copyIndex(index, real), rem) // our own index: the next capture only re-reads what changed
       if (parent && !trees.has(parent)) {
         const r = await g(['rev-parse', '--verify', '-q', `${parent}^{tree}`], { ok: [0, 1] })

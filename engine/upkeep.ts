@@ -77,7 +77,10 @@ export async function sweepWorktrees(d: Sweeper): Promise<string[]> {
     const settled = effectiveSettled(shell, prefs, now)
     const closed = prs.filter((p) => (p.state === 'closed' || p.state === 'merged') && (p.updatedAt ?? 0) >= last).map((p) => p.updatedAt ?? last)
     const explicit = c.settled_at != null && c.settled_at >= (lastMsg ?? 0) ? c.settled_at : null
-    const status = await gitOut({ git: d.git }, wt.path, ['status', '--porcelain=v1', '--ignored'], { timeoutMs: 60_000, maxBytes: 4 << 20 })
+    const own = await repoAt({ git: d.git }, wt.path)
+    if (!own || own.shadow) continue
+    // Changes inside a submodule count: the folder is about to go with them.
+    const status = await gitOut({ git: d.git }, wt.path, ['status', '--porcelain=v1', '--ignored', '--ignore-submodules=dirty'], { timeoutMs: 60_000, maxBytes: 4 << 20, noFilters: own })
     if (status.code !== 0) continue
     const lines = status.out.split(/\r?\n/).filter(Boolean)
     const sha = /@([0-9a-f]{7,40})$/.exec(wt.base)?.[1]
@@ -90,6 +93,9 @@ export async function sweepWorktrees(d: Sweeper): Promise<string[]> {
     const repo = await repoAt({ git: d.git }, project.folder)
     if (!repo || repo.shadow) continue
     if (d.git.isLocked(rootKey(repo.root))) continue
+    // A live chat works in this folder: another one, or this one brought back. Asked last: Git took its time above.
+    if (many<{ id: string; cwd: string }>(d.db, 'SELECT id, cwd FROM conversations WHERE deleted_at IS NULL')
+      .some((o) => (o.id !== c.id || c.deleted_at !== null) && (folderKey(o.cwd) === folderKey(wt.path) || inside(wt.path, o.cwd)))) continue
     const removed = await d.git.locked(rootKey(repo.root), async () => (await gitOut({ git: d.git }, repo.root, ['worktree', 'remove', '--force', '--force', wt.path], { timeoutMs: 120_000 })).code === 0)
     if (!removed) continue
     tx(d.db, () => {
@@ -109,7 +115,8 @@ export const fetchEveryMs = (prefs: Values | undefined): number => Math.round(Nu
 
 /** Repositories (folder keys) whose last fetches failed: not again before `until`. */
 export type FetchWaits = Map<string, { until: number; ms: number }>
-/** `git fetch` in every project's repository (a busy one is skipped); a failure (offline, no login) doubles that repository's
+/** `git fetch` in every project's repository (a busy one is skipped); a failure (offline, no login, a repository that
+ *  names its own program for it) doubles that repository's
  *  wait, up to 15 min or the interval if longer. */
 export async function fetchProjects(d: Pick<Sweeper, 'db' | 'git' | 'clock' | 'settings'>, waits: FetchWaits = new Map()): Promise<number> {
   let n = 0
@@ -126,7 +133,7 @@ export async function fetchProjects(d: Pick<Sweeper, 'db' | 'git' | 'clock' | 's
     // Its own lock, not the root's: a click landing during a background fetch waits for it (underLock) instead of a 409
     // git_busy, and the chip is not shown busy for it. A click taken meanwhile wins: the fetch skips.
     const r = await d.git.locked(fetchKey(repo.root), async () => d.git.isLocked(rootKey(repo.root)) ? null
-      : gitOut({ git: d.git }, repo.root, ['fetch', '--quiet', '--all', '--no-tags'], { timeoutMs: 120_000 }))
+      : gitOut({ git: d.git }, repo.root, ['fetch', '--quiet', '--all', '--no-tags', '--no-recurse-submodules', '--no-auto-maintenance'], { timeoutMs: 120_000, unattended: true }))
     if (!r) continue
     if (r.code === 0) (waits.delete(key), n++)
     else {

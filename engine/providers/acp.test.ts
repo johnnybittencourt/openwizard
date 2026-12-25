@@ -52,6 +52,7 @@ test('gemini argv follows the level and the model', () => {
   assert.deepEqual(geminiArgs({ level: 'ask' }), ['--acp', '--approval-mode', 'default'])
   assert.deepEqual(geminiArgs({ level: 'edits', model: 'm' }), ['--acp', '-m', 'm', '--approval-mode', 'auto_edit', '--skip-trust'])
   assert.deepEqual(geminiArgs({ level: 'full' }).slice(-2), ['yolo', '--skip-trust'])
+  assert.ok(!geminiArgs({ level: 'full', untrusted: true }).includes('--skip-trust'), 'the person was not asked yet about what the folder brings')
 })
 
 test('no login: session/new is refused and open rejects with auth', async () => {

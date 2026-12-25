@@ -64,6 +64,8 @@ export type BrowserElement = {
   selected?: boolean
   editable?: boolean
   focused?: boolean
+  /** Of a field, what the page calls it: autocomplete, name and id. */
+  hint?: string
 }
 
 export type RawInteractiveElement = {
@@ -88,8 +90,10 @@ export type RawInteractiveElement = {
 export type BrowserPageCheck = {
   /** The site (origin) approved. */
   expectSite?: string
-  /** The person was asked for this very action; typing in a password field needs it. */
+  /** The person was asked for this very action; typing in a password or payment field needs it. */
   sensitive?: BrowserSensitiveReason
+  /** Other reasons the person said yes to for the same action. */
+  approved?: BrowserSensitiveReason[]
 }
 
 export type BrowserActionRequest = BrowserPageCheck & (
@@ -233,6 +237,9 @@ const PASSWORD_RE = /\b(password|passwd|senha|passcode|secret|pin)\b/i
 const PAYMENT_RE = /\b(pay|pagar|payment|pagamento|checkout|buy\s+now|comprar|finalizar\s+compra|place\s+order|confirm\s+order|credit\s+card|cart[aã]o|cvv|cvc|pix|boleto|billing|subscribe|assinar)\b/i
 const DELETE_RE = /\b(delete\s+account|excluir\s+conta|apagar\s+conta|remover\s+conta|encerrar\s+conta|cancelar\s+conta|permanently\s+delete|permanently\s+remove|delete|excluir|apagar|destroy)\b/i
 const SEND_RE = /\b(send\s+email|enviar\s+e-?mail|send\s+message|enviar\s+mensagem|send|enviar|publish|publicar|post|postar|tweet)\b/i
+// Card fields by how pages name them (autocomplete cc-*, cardNumber, numero_cartao), read as words. "ID card" is no payment.
+const CARD_FIELD_RE = /\bcc ?(?:name|given|additional|family|number|num|exp\w*|month|year|csc|cvv|cvc|type)\d*\b|\b(?:cvv2?|cvc2?|csc)\b|(?<!\bid )\bcard ?(?:number|num|no|holder|cvv|cvc|csc|code|exp\w*)\d*\b|\b(?:credit|debit) ?card|\b(?:numero|num|validade|codigo) ?(?:do )?cartao\d*\b|\bcartao ?(?:numero|num|validade|codigo)\d*\b/
+const namesCard = (el: Partial<BrowserElement>) => CARD_FIELD_RE.test([el.label, el.text, el.placeholder, el.hint].join(' ').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[^a-z0-9]+/gi, ' ').toLowerCase())
 
 function elementTextOf(el?: Partial<BrowserElement> | null): string {
   if (!el) return ''
@@ -264,7 +271,7 @@ export function detectSensitiveBrowserAction(ctx: {
     for (const el of els) {
       if (!el) continue
       if ((el.type ?? '').toLowerCase() === 'password' || PASSWORD_RE.test(elementTextOf(el))) return 'password'
-      if (PAYMENT_RE.test(elementTextOf(el))) return 'payment'
+      if (PAYMENT_RE.test(elementTextOf(el)) || namesCard(el)) return 'payment'
     }
     return null
   }
@@ -278,6 +285,37 @@ export function detectSensitiveBrowserAction(ctx: {
     return null
   }
   return null
+}
+
+/** What a press on the page would really set off, as the desktop reads it there (desktop/browserCdp.cjs). */
+export type PressTarget = {
+  /** What is pressed; for Enter in a field, the field. */
+  element?: Partial<BrowserElement> | null
+  /** The focus is in a frame of another site: nothing can be read. */
+  unseen?: boolean
+  /** Text would go into the element. */
+  write?: boolean
+  /** Enter in a field: `submit` is the button it presses, `others` the other ones of the form, or of the box around a field without one, for a page that sends by script. */
+  enter?: { submit?: Partial<BrowserElement> | null; others?: Partial<BrowserElement>[]; multiline?: boolean; search?: boolean }
+}
+
+/** Why pressing this must always ask, and the name to show the person; null for a harmless one. */
+export function sensitivePress(p: PressTarget | null | undefined, url?: string): { reason: BrowserSensitiveReason; label: string } | null {
+  if (!p) return null
+  if (p.unseen) return { reason: 'send', label: '' }
+  const labelOf = (el?: Partial<BrowserElement> | null) => (el?.label || el?.text || el?.placeholder || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+  const read = (element?: Partial<BrowserElement> | null) => {
+    const reason = detectSensitiveBrowserAction({ op: p.write ? 'type' : 'click', url, element })
+    return reason && { reason, label: labelOf(element) }
+  }
+  if (!p.enter) return read(p.element)
+  const { submit, others = [], multiline, search } = p.enter
+  // Beside a button Enter surely presses, or in a search, one that pays or deletes is not what Enter does.
+  const hit = read(submit) ?? others.map(read).find((x) => x && (x.reason === 'send' || (!submit && !multiline && !search)))
+  if (hit) return hit
+  if (search || labelOf(submit)) return null
+  // A chat box has no button to read: Enter there sends.
+  return multiline ? { reason: 'send', label: labelOf(p.element) } : read(p.element)
 }
 
 /** True when a shell command tries to launch an external/system browser instead of using OpenWizard's in-app browser_* tools. */

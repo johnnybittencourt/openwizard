@@ -23,7 +23,7 @@ function codexWindow(raw: unknown, fallbackMins: number): LimitWindow | null {
   if (!raw || typeof raw !== 'object') return null
   const w = raw as Record<string, unknown>
   const pct = w.usedPercent
-  if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0 || pct > 100) return null
+  if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0) return null
   const mins = typeof w.windowDurationMins === 'number' && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0
     ? Math.round(w.windowDurationMins)
     : fallbackMins
@@ -31,7 +31,7 @@ function codexWindow(raw: unknown, fallbackMins: number): LimitWindow | null {
   const resetsAt = typeof rawReset === 'number' && Number.isFinite(rawReset)
     ? (rawReset < 1e12 ? rawReset * 1000 : rawReset)
     : null
-  return { mins, usedPercent: Math.round(pct), resetsAt }
+  return { mins, usedPercent: Math.min(100, Math.round(pct)), resetsAt }
 }
 
 /** Codex RateLimitSnapshot -> LimitWindow[] (primary -> session window, secondary -> weekly by windowDurationMins). */
@@ -253,6 +253,7 @@ export const codex: ProviderAdapter = {
     const notify = (method: string, p: any) => {
       if (method === 'account/rateLimits/updated') {
         const rl: P.RateLimitSnapshot = p.rateLimits ?? {}
+        if (rl.limitName) return // a separate allowance for one model; the plan's own comes without a name
         const nowMs = Date.now()
         const full = [rl.primary, rl.secondary].filter((w) => w && typeof w.usedPercent === 'number' && w.usedPercent >= 100 && typeof w.resetsAt === 'number' && w.resetsAt * 1000 > nowMs)
         resetsAt = full.length ? Math.max(...full.map((w) => w!.resetsAt! * 1000)) : undefined
@@ -260,6 +261,8 @@ export const codex: ProviderAdapter = {
         if (active) out({ t: 'limitInfo', status: full.length || rl.rateLimitReachedType ? 'rejected' : 'ok', ...(full.length ? { resetsAt } : {}), ...(windows.length ? { windows } : {}) })
         return
       }
+      // Also said after our own answer, which has already left `waiting`.
+      if (method === 'serverRequest/resolved' && waiting.delete(String(p?.requestId))) return out({ t: 'requestGone', id: String(p.requestId) })
       if (p?.item?.type === 'commandExecution') {
         if (method === 'item/started') commands.add(String(p.item.id))
         // codex does not go on by itself when it ends, and a turn for it would spend the plan unasked: only a line in the chat
@@ -397,13 +400,25 @@ export const codex: ProviderAdapter = {
       const agent = (await rpc.request<{ userAgent?: string } | null>('initialize', CODEX_INIT_PARAMS))?.userAgent
       rpc.notify('initialized')
       codexModels = (await rpc.request<P.ModelListResponse>('model/list', {}).catch(() => ({ data: codexModels }))).data
+      let guestOff: Record<string, P.JsonValue> | undefined
+      if (o.guest) {
+        // A guest turn must not see MCP servers, apps or plugins from the owner's own codex config.toml; fail closed if unreadable.
+        const read = await rpc.request<{ config?: { mcp_servers?: Record<string, unknown> } } | null>('config/read', {})
+        const own = new Set((o.mcp ?? []).map((m) => m.name.replace(/[^\w-]/g, '_')))
+        guestOff = {
+          'features.apps': false,
+          'features.plugins': false,
+          ...Object.fromEntries(Object.keys(read?.config?.mcp_servers ?? {}).filter((k) => !own.has(k)).map((k) => [`mcp_servers.${k}.enabled`, false])),
+        }
+      }
+      const config = (guestOff || o.mcp?.length) ? { ...guestOff, ...(o.mcp?.length ? codexMcpConfig(o.mcp, agent) : {}) } : undefined
       if (o.started && o.nativeId) {
         await rpc.request('thread/resume', { threadId: o.nativeId, excludeTurns: true, ...(o.cwd !== given.cwd && { cwd: o.cwd }),
-          ...(o.mcp?.length && { config: codexMcpConfig(o.mcp, agent) }) } satisfies P.ThreadResumeParams).catch((e) => {
+          ...(config && { config }) } satisfies P.ThreadResumeParams).catch((e) => {
           throw e instanceof RpcError && e.code !== undefined ? failure('session_lost', e.message, { code: String(e.code) }) : e
         })
         threadId = o.nativeId
-      } else threadId = (await rpc.request<P.ThreadStartResponse>('thread/start', codexThreadParams(o, agent))).thread.id
+      } else threadId = (await rpc.request<P.ThreadStartResponse>('thread/start', { ...codexThreadParams(o, agent), ...(config && { config }) })).thread.id
     } catch (e) {
       await peer.close() // gone before we report: no orphan, no locked cwd
       throw startFailure(e, peer.tail())

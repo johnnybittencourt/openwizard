@@ -109,7 +109,9 @@ test('parseClaudeUsagePayload: validates rate_limits_available, utilization rang
     { mins: 10_080, usedPercent: 66, resetsAt: Date.parse('2027-01-07T00:00:00.000Z') },
   ])
   assert.equal(parseClaudeUsagePayload({ rate_limits_available: false, rate_limits: { five_hour: { utilization: 10 } } }), null)
-  assert.equal(parseClaudeUsagePayload({ rate_limits_available: true, rate_limits: { five_hour: { utilization: 150 } } }), null)
+  assert.equal(parseClaudeUsagePayload({ rate_limits_available: true, rate_limits: { five_hour: { utilization: -1 } } }), null)
+  assert.deepEqual(parseClaudeUsagePayload({ rate_limits_available: true, rate_limits: { five_hour: { utilization: 104 }, seven_day: { utilization: 40 } } })?.map((w) => w.usedPercent),
+    [100, 40], 'over the plan is full, not unknown')
   assert.equal(parseClaudeUsagePayload(null), null)
 })
 
@@ -292,10 +294,11 @@ test('probes never overlap for the same account', async (t) => {
   assert.equal(readLog(logFile).filter((e) => e.event === 'spawn').length, 2)
 })
 
-test('skips providers with an active turn and skips unsupported providers', async (t) => {
+test('skips a login with an active turn (not the others of that provider) and skips unsupported providers', async (t) => {
   const s = setupStore(t)
   const claudeLog = path.join(s.dir, 'busy-claude.jsonl')
   const codexLog = path.join(s.dir, 'busy-codex.jsonl')
+  const read: string[] = []
   const probe = createUsageProbe({
     bin: (p) =>
       p === 'claude' ? makeBin(FAKE_CLAUDE, { FAKE_USAGE_LOG: claudeLog })
@@ -303,20 +306,52 @@ test('skips providers with an active turn and skips unsupported providers', asyn
       : makeBin(FAKE_CLAUDE, { FAKE_USAGE_LOG: claudeLog }),
     accounts: () => [
       { provider: 'claude', accountId: null },
+      { provider: 'claude', accountId: 'work' },
       { provider: 'codex', accountId: null },
       { provider: 'gemini', accountId: null },
     ],
-    isProviderBusy: (p) => p === 'claude',
-    onLimits: (provider, windows) => s.f.limits(provider, windows),
+    isProviderBusy: (p, accountId) => p === 'claude' && accountId === null,
+    onLimits: (provider, windows, accountId) => {
+      read.push(`${provider}:${accountId}`)
+      s.f.limits(provider, windows, accountId)
+    },
   })
   t.after(() => probe.stop())
 
   await probe.probeAll()
 
-  assert.equal(readLog(claudeLog).length, 0, 'busy claude and unsupported gemini were never spawned')
+  assert.equal(readLog(claudeLog).filter((e) => e.event === 'spawn').length, 1, 'busy claude and unsupported gemini were never spawned')
+  assert.deepEqual(read.sort(), ['claude:work', 'codex:null'])
   assert.equal(readLog(codexLog).filter((e) => e.event === 'spawn').length, 1)
   assert.equal(state(s.ctx).providers.find((p) => p.id === 'claude')?.limits?.length, 0)
   assert.equal(state(s.ctx).providers.find((p) => p.id === 'codex')?.limits?.length, 2)
+})
+
+test('an early reset or a new plan lets go what the limit held, once and only for that login', (t) => {
+  const s = setupStore(t)
+  s.ctx.accountLimits = () => accounts
+  const accounts = new Map<string, LimitWindow[]>()
+  const at = s.clock.now()
+  const rest = (account: string, reason: string) => s.db.prepare(`INSERT OR REPLACE INTO rests (provider, account_id, model, reason, until, at) VALUES ('codex', ?, ?, ?, ?, ?)`)
+    .run(account, reason === 'limit' ? '' : 'm', reason, at + 86_400_000, at)
+  const rests = () => (s.db.prepare('SELECT account_id a, reason r FROM rests ORDER BY a, r').all() as { a: string; r: string }[]).map((x) => `${x.a}:${x.r}`)
+  const now = (usedPercent: number, account: string | null) => s.f.limits('codex', [{ mins: 300, usedPercent, resetsAt: at + 3_600_000 }], account)
+  for (const [login, other] of [[null, 'work'], ['work', null]] as const) {
+    s.db.exec('DELETE FROM rests')
+    for (const a of ['', 'work']) rest(a, 'limit'), rest(a, 'billing')
+    const mine = login ?? ''
+    now(60, login)
+    now(5, login)
+    assert.equal(rests().length, 4, 'not full before: that limit is another one')
+    now(100, login)
+    now(99, login)
+    now(100, other)
+    assert.equal(rests().length, 4)
+    now(100, login)
+    now(5, login)
+    assert.deepEqual(rests(), ['', 'work'].flatMap((a) => (a === mine ? [`${a}:billing`] : [`${a}:billing`, `${a}:limit`])))
+    now(5, other)
+  }
 })
 
 test('stop kills in-flight probes and prevents updating the store', async (t) => {

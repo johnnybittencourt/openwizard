@@ -194,3 +194,30 @@ export function loadErrorKind(description: string): 'refused' | 'dns' | 'timeout
   if (d.includes('PAGE_CRASHED')) return 'crashed'
   return 'other'
 }
+
+/** Asks `read` again every time while coalescing concurrent calls; a failed or undefined read keeps the last value. */
+export function latest<T>(read: () => Promise<T | undefined>): { last(): T | null; ask(): Promise<T | null> } {
+  let value: T | null = null
+  let pending: Promise<T | null> | null = null
+  return {
+    last: () => value,
+    ask() {
+      if (!pending) {
+        pending = Promise.resolve()
+          .then(read)
+          .then(
+            (v) => {
+              pending = null
+              if (v !== undefined) value = v
+              return value
+            },
+            () => {
+              pending = null
+              return value
+            },
+          )
+      }
+      return pending
+    },
+  }
+}

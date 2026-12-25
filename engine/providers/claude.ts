@@ -159,14 +159,14 @@ const toMs = (v: unknown): number | undefined => {
   return undefined
 }
 const WINDOW_MINS: Readonly<Record<string, number>> = { five_hour: 300, seven_day: 10_080 }
-/** rate_limit_info.unifiedWindows -> plan usage. utilization is a 0..1 fraction; anything else is dropped, never guessed. */
+/** rate_limit_info.unifiedWindows -> plan usage. utilization is a 0..1 fraction (a little over 1 with extra usage: full); anything else is dropped, never guessed. */
 export function claudeWindows(u: unknown): LimitWindow[] {
   if (!u || typeof u !== 'object') return []
   return Object.entries(u as Record<string, { utilization?: unknown; resetsAt?: unknown; resets_at?: unknown }>).flatMap(([k, w]) => {
     const mins = WINDOW_MINS[k]
     const f = w?.utilization
-    if (!mins || typeof f !== 'number' || !Number.isFinite(f) || f < 0 || f > 1) return []
-    return [{ mins, usedPercent: Math.round(f * 100), resetsAt: toMs(w.resetsAt ?? w.resets_at) ?? null }]
+    if (!mins || typeof f !== 'number' || !Number.isFinite(f) || f < 0 || f > 2) return []
+    return [{ mins, usedPercent: Math.min(100, Math.round(f * 100)), resetsAt: toMs(w.resetsAt ?? w.resets_at) ?? null }]
   })
 }
 /** Extracts LimitWindow[] from Claude's `rate_limit_event.rate_limit_info` (unifiedWindows or top-level single window). */
@@ -178,8 +178,8 @@ export function claudeRateLimitWindows(info: unknown): LimitWindow[] {
   const key = typeof i.rateLimitType === 'string' ? i.rateLimitType : undefined
   const mins = key ? WINDOW_MINS[key] : undefined
   const f = i.utilization
-  if (!mins || typeof f !== 'number' || !Number.isFinite(f) || f < 0 || f > 1) return []
-  return [{ mins, usedPercent: Math.round(f * 100), resetsAt: toMs(i.resetsAt ?? i.resets_at) ?? null }]
+  if (!mins || typeof f !== 'number' || !Number.isFinite(f) || f < 0 || f > 2) return []
+  return [{ mins, usedPercent: Math.min(100, Math.round(f * 100)), resetsAt: toMs(i.resetsAt ?? i.resets_at) ?? null }]
 }
 
 async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<ProviderSession> {
@@ -362,7 +362,7 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
             detail: { tool: r.tool_name, input: r.input }, ...(r.tool_use_id ? { toolId: String(r.tool_use_id) } : {}) })
         }
         if (r.subtype === 'can_use_tool') {
-          inputs.set(m.request_id, r.input)
+          inputs.set(String(m.request_id), r.input)
           if (r.tool_use_id) asked.set(String(m.request_id), String(r.tool_use_id))
           const input = JSON.stringify(r.input ?? {})
           return emit({ t: 'request', id: String(m.request_id), kind: 'approval', summary: `${r.tool_name}: ${input.length > 300 ? input.slice(0, 300) + '…' : input}`,
@@ -370,6 +370,11 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
         }
         // Every request gets an answer; we offer nothing else (hooks, MCP) over this channel.
         return void write({ type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: 'unsupported' } }).catch(() => {})
+      }
+      case 'control_cancel_request': { // answered elsewhere (a hook of the person's), or its tool was cancelled
+        const id = String(m.request_id)
+        const had = [questions.delete(id), inputs.delete(id), asked.delete(id)].some(Boolean)
+        return emit(had ? { t: 'requestGone', id } : { t: 'signal' })
       }
       case 'control_response':
         if (m.response?.request_id && m.response.request_id === interruptId) return emit({ t: 'interruptAck' })
@@ -426,7 +431,6 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
   function begin() {
     compaction = null
     pending.clear()
-    questions.clear()
     held = null
     said = ''
     sep = false
@@ -598,6 +602,7 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
         return write({ type: 'control_response', response: { subtype: 'success', request_id: requestId,
           response: { behavior: 'allow', updatedInput: { ...q.input, answers } } } })
       }
+      if (!inputs.has(requestId)) return // answered already, or withdrawn while the person's answer was on its way
       const input = inputs.get(requestId)
       inputs.delete(requestId)
       const tool = asked.get(requestId)

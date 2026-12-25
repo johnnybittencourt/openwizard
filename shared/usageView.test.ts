@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildPeriodColumns, enumeratePeriods, left, money, paceLeftPct, parseUsagePrefs, quotaRows, rankProvidersByMetric, runsOutMs, tokens, tone } from './usageView.js'
+import { buildPeriodColumns, enumeratePeriods, helperSpend, left, money, paceLeftPct, parseUsagePrefs, quotaRows, rankProvidersByMetric, runsOutMs, tokens, tone } from './usageView.js'
 
 test('quotaRows drops expired windows and puts the tightest provider first', () => {
   const now = 1_000_000
@@ -11,6 +11,15 @@ test('quotaRows drops expired windows and puts the tightest provider first', () 
     { id: 'd' },
   ], now)
   assert.deepEqual(rows.map((r) => [r.p.id, r.leftPct, r.binding.mins]), [['c', 10, 300], ['a', 50, 10080]])
+})
+
+test('helperSpend counts only real calls, and is null when there were none', () => {
+  const totals = { calls: 3, cached: 3, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 }
+  assert.equal(helperSpend(undefined), null)
+  assert.equal(helperSpend({ byDay: [], byKind: [], totals }), null)
+  const real = { ...totals, calls: 4, input: 100, output: 10, cacheRead: 5, costUsd: 0.02 }
+  assert.deepEqual(helperSpend({ byDay: [], byKind: [{ kind: 'title', ...real }, { kind: 'commit', ...totals }], totals: real }),
+    { calls: 1, tokens: 115, costUsd: 0.02, kinds: [{ kind: 'title', calls: 1 }] })
 })
 
 test('formatting and tones', () => {

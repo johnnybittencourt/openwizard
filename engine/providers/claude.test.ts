@@ -13,8 +13,11 @@ test('claudeWindows: 0..1 utilization becomes percent; unknown windows and out-o
   assert.deepEqual(claudeWindows({ five_hour: { utilization: 0.42, resetsAt: 1793322000 }, seven_day: { utilization: 1793322000 },
     weird: { utilization: 0.5 } }), [{ mins: 300, usedPercent: 42, resetsAt: 1793322000000 }])
   assert.deepEqual(claudeWindows(undefined), [])
+  assert.equal(claudeWindows({ five_hour: { utilization: 1.04 } })[0]?.usedPercent, 100, 'extra usage: full')
   assert.deepEqual(claudeRateLimitWindows({ rateLimitType: 'five_hour', utilization: 0.35, resetsAt: '2027-01-01T05:00:00.000Z' }),
     [{ mins: 300, usedPercent: 35, resetsAt: Date.parse('2027-01-01T05:00:00.000Z') }])
+  assert.equal(claudeRateLimitWindows({ rateLimitType: 'five_hour', utilization: 1.04 })[0]?.usedPercent, 100)
+  assert.deepEqual(claudeRateLimitWindows({ rateLimitType: 'five_hour', utilization: 2.5 }), [])
 })
 
 const dirs: string[] = []
@@ -154,6 +157,37 @@ for (const allow of [false, true])
     assert.equal((events.at(-1) as { permissionDenials?: number }).permissionDenials, allow ? 0 : 1)
     await s.close()
   })
+
+test('a request the CLI withdraws is told once: an approval and a question; an unknown id is only a sign of life', async () => {
+  const ask = (request_id: string, tool_name: string, input: object) => ({ type: 'control_request', request_id, request: { subtype: 'can_use_tool', tool_name, input, tool_use_id: `t-${request_id}` } })
+  const gone = (request_id: string) => ({ type: 'control_cancel_request', request_id })
+  const { s, events, ended } = await openOn(script([ask('r1', 'Bash', { command: 'ls' }), gone('r1'), gone('r1'), gone('zz'),
+    ask('r2', 'AskUserQuestion', { questions: [{ question: 'Cor?', options: [{ label: 'Verde' }] }] }), gone('r2')]))
+  await s.send(turn('oi'))
+  await ended()
+  assert.deepEqual(events.flatMap((e) => (e.t === 'request' || e.t === 'requestGone' ? [`${e.t}:${e.id}`] : [])), ['request:r1', 'requestGone:r1', 'request:r2', 'requestGone:r2'])
+})
+
+test('an answer that comes after the CLI withdrew the request, or a second one, is not written; every request still open gets its own', async () => {
+  const ask = (request_id: string | number, tool_name: string, input: object) => ({ type: 'control_request', request_id, request: { subtype: 'can_use_tool', tool_name, input } })
+  const gone = (request_id: string) => ({ type: 'control_cancel_request', request_id })
+  const color = { questions: [{ question: 'Cor?', options: [{ label: 'Verde' }] }] }
+  const asks = [ask('r1', 'Bash', { command: 'ls' }), gone('r1'), ask('q1', 'AskUserQuestion', color), gone('q1'), ask('q2', 'AskUserQuestion', color), ask(7, 'Bash', { command: 'pwd' })]
+  // Asks at the first message, copies every answer it gets to stderr and ends at the second message.
+  const { s, until } = await openOn({ command: process.execPath, args: ['-e', `let n = 0
+    require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => {
+      if (JSON.parse(l).type === 'control_response') console.error(l)
+      else if (n++) process.exit(1)
+      else for (const m of ${JSON.stringify(asks)}) console.log(JSON.stringify(m))
+    })`, '--'] })
+  await s.send(turn('oi'))
+  await until((e) => e.t === 'request' && e.id === '7')
+  for (const id of ['r1', 'q1', 'q2', 'q2', '7', '7']) await s.answer(id, { allow: true })
+  await s.steer!(turn('fim'))
+  const exit = (await until((e) => e.t === 'exit')) as Extract<ProviderEvent, { t: 'exit' }>
+  const said = exit.stderrTail.trim().split('\n').map((l) => JSON.parse(l).response)
+  assert.deepEqual(said.map((r) => [r.request_id, r.response.behavior, r.response.updatedInput]), [['q2', 'deny', undefined], ['7', 'allow', { command: 'pwd' }]])
+})
 
 test('a cancelled request (stop or steer with the card open) is a deny that says it was no refusal; the tool is not reported denied', async () => {
   const { s, events, until, ended, dir } = await openOn(['claude-approval-deny'])

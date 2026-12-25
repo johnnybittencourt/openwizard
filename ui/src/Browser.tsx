@@ -8,7 +8,7 @@ import type { Key } from '../../shared/i18n/index.js'
 import { isPrivateNetworkHost } from '../../shared/routineNotify.js'
 import type { ConversationEntry } from '../../shared/views.js'
 import {
-  addressTarget, browserPartition, createHistoryRecorder, INCOGNITO_PROFILE, loadErrorKind, parseProfiles, searchTemplate, stepZoom, validViewport, VIEWPORTS, ZOOM_STEPS,
+  addressTarget, browserPartition, createHistoryRecorder, INCOGNITO_PROFILE, latest, loadErrorKind, parseProfiles, searchTemplate, stepZoom, validViewport, VIEWPORTS, ZOOM_STEPS,
   type HistoryRecorder,
 } from '../../shared/browserPrefs.js'
 import { Pop } from './App.js'
@@ -42,15 +42,7 @@ const PRESETS = Object.keys(VIEWPORTS)
 const ZOOM_SHOW_MS = 1500
 const FAVICON_CACHE_MAX = 64
 
-let portsCache: number[] | null = null
-let portsPending: Promise<number[]> | null = null
-function fetchPortsOnce(): Promise<number[]> {
-  if (portsCache !== null) return Promise.resolve(portsCache)
-  portsPending ??= getJson<{ ports: number[] }>('/api/ports')
-    .then((r) => (portsCache = r.body?.ports ?? []))
-    .catch(() => ((portsPending = null), []))
-  return portsPending
-}
+const localPorts = latest(() => getJson<{ ports: number[] }>('/api/ports').then((r) => r.body?.ports))
 
 const faviconCache = new Map<string, string>()
 function cacheFavicon(url: string, dataUrl: string): void {
@@ -100,7 +92,7 @@ export function Browser({ entry, tabId, url0 = '', hidden = false, onUrl, onTitl
       setVs((s) => (s.field === url0 ? s : { ...s, field: url0 }))
     }
   }, [url0])
-  const [ports, setPorts] = useState<number[] | null>(() => portsCache)
+  const [ports, setPorts] = useState<number[] | null>(() => localPorts.last())
   const [auto, setAuto] = useState(true)
   const [details, setDetails] = useState(false)
   const [find, setFind] = useState<{ q: string; res: FindResult | null; focus: number } | null>(null)
@@ -134,11 +126,11 @@ export function Browser({ entry, tabId, url0 = '', hidden = false, onUrl, onTitl
     return () => { off?.() }
   }, [])
   useEffect(() => {
-    if (portsCache !== null) return
+    if (hidden || url) return
     let live = true
-    void fetchPortsOnce().then((list) => { if (live) setPorts(list) })
+    void localPorts.ask().then((list) => { if (live && list !== null) setPorts(list) })
     return () => { live = false }
-  }, [])
+  }, [hidden, url])
   const go = (u: string) => {
     setUrl(u)
     setVs((s) => ({ ...s, field: u, fail: null }))

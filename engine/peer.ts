@@ -231,6 +231,7 @@ export function cleanEvent(raw: unknown): ProviderEvent | null {
         ...(Array.isArray(raw.questions) && { questions: raw.questions.slice(0, MAX.questions).filter((q): q is QuestionView => isObj(q)
           && typeof q.id === 'string' && typeof q.text === 'string' && Array.isArray(q.options) && typeof q.multi === 'boolean') }) }
     }
+    case 'requestGone': return typeof raw.id === 'string' ? { t: 'requestGone', id: raw.id.slice(0, 200) } : null
     case 'todos': return Array.isArray(raw.items) ? { t: 'todos', items: raw.items.slice(0, MAX.todos).flatMap((x) => isObj(x) && typeof x.text === 'string'
       && (x.state === 'pending' || x.state === 'active' || x.state === 'done') ? [{ text: x.text.slice(0, 500), state: x.state }] : []) } : null
     case 'steerRefused': return Array.isArray(raw.deliveryIds) ? { t: 'steerRefused', deliveryIds: raw.deliveryIds.filter((x): x is string => typeof x === 'string') } : null
@@ -480,6 +481,7 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
       const l = links.get(id)
       if (!l) return
       l.tries = 0
+      l.refused = false
       void connect(l)
     },
     close() {

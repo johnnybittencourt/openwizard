@@ -971,14 +971,23 @@ app.whenReady().then(async () => {
       const c = await newConv('Rodar echo')
       await openConv(c)
       scenario('claude-bash-echo')
-      // Enter leaves the focus in the emptied composer. No focus() here: a card already up (a fast fake) would lose it to it.
+      // Enter leaves the focus in the emptied composer, where the next message may already be on its way.
       await sendText('Use a ferramenta Bash agora para executar: echo oi')
       await until(`!!${tid('approval')}`, 'cartão de aprovação', 15_000)
       const card = await text('approval')
       ok(card.includes(T('card.command', { agent: 'Ana' })), `título do cartão: ${card}`)
       ok(card.includes(T('card.fCommand')) && card.includes('echo oi'), 'cartão sem "Comando" echo oi')
       ok(card.includes(T('card.you')), 'cartão sem "O trabalho espera a sua resposta"')
-      ok(await js(`${tid('approval')}.contains(document.activeElement)`), 'o cartão não pegou o foco')
+      // The card never takes the box: the first letter of the next message is text, not an approval.
+      wc.sendInputEvent({ type: 'keyDown', keyCode: 'a' })
+      wc.sendInputEvent({ type: 'char', keyCode: 'a' })
+      wc.sendInputEvent({ type: 'keyUp', keyCode: 'a' })
+      await sleep(300)
+      ok(await js(`document.activeElement === ${tid('composer-input')}`), 'o cartão tirou o foco da caixa')
+      ok((await value('composer-input')) === 'a', `a letra não ficou na caixa: ${JSON.stringify(await value('composer-input'))}`)
+      ok(!sent('attention.answer').length && await has('approval'), 'a letra digitada aprovou o pedido')
+      ok(await js(`${tid('approval')}.querySelector('[role=status]')?.textContent.includes(${JSON.stringify(T('card.command', { agent: 'Ana' }))})`), 'o leitor de tela não ouve o pedido')
+      key('Backspace')
       ok(await js(`${all('tool-row')}.some((e) => e.innerText.includes(${JSON.stringify(T('tool.waiting'))}))`), 'a linha da ferramenta não diz "Esperando aprovação" enquanto o cartão espera')
       await shot('aprovacao-cartao')
       nativeTheme.themeSource = 'light'
@@ -986,9 +995,18 @@ app.whenReady().then(async () => {
       await shot('aprovacao-cartao-claro')
       nativeTheme.themeSource = 'dark'
       await sleep(400)
-      key('Enter')
+      // A key still held from an earlier card (only repeats arrive) answers nothing; a new press does.
+      const repeat = (keyCode) => wc.sendInputEvent({ type: 'keyDown', keyCode, modifiers: ['isAutoRepeat'] })
+      await js('document.activeElement.blur()')
+      repeat('a'), repeat('c')
+      await js(`${tid('approval')}.focus()`)
+      repeat('Enter')
+      await sleep(300)
+      ok(!sent('attention.answer').length, 'a repetição de uma tecla segurada respondeu ao pedido')
+      await js('document.activeElement.blur()')
+      key('a')
       await until(`!${tid('approval')}`, 'o cartão fechou', 15_000)
-      ok(sent('attention.answer').some((p) => p.payload.decision === 'allow'), 'Enter não aprovou')
+      ok(sent('attention.answer').some((p) => p.payload.decision === 'allow'), 'A não aprovou')
       await unfold(c, P('tool.approved'), '"Aprovado por você"')
       if (await js(`${tid('tool-row')}.getAttribute('aria-expanded') !== 'true'`)) await click('tool-row', -1)
       await until(`/\\$ echo oi[\\s\\S]*\\noi\\b/.test(${all('msg-agent')}.at(-1).innerText)`, 'bloco do terminal "$ echo oi" com a saída "oi"')
@@ -1251,6 +1269,24 @@ app.whenReady().then(async () => {
       await until(`location.hash === '#/c/${CONV.md}'`, 'Enter abriu "Tabela e código"')
     })
 
+    await step('busca-nas-mensagens', async () => {
+      await openConv(CONV.md)
+      await js('document.activeElement?.blur()')
+      key('K', [MOD])
+      await until(`!!document.querySelector('.goto-input')`, 'campo da paleta')
+      await wc.insertText('SUCO laranja') // in no title, and in another order than in the messages
+      await until(`[...document.querySelectorAll('.goto-group')].at(-1)?.innerText.toLowerCase() === ${JSON.stringify(T('cmd.group.messages').toLowerCase())}`, 'grupo "Nas mensagens"')
+      const row = `[...document.querySelectorAll('.goto-list [role=option]')].at(-1)`
+      ok(await js(`${row}.innerText.includes('Receitas com laranja') && /suco de/.test(${row}.innerText)`), 'a linha não mostra o chat e o trecho')
+      await shot('busca-nas-mensagens-lista')
+      await js(`${row}.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))`)
+      await until(`location.hash === '#/c/${CONV.laranja}'`, 'o clique abriu o chat')
+      await until(`${tid('find')}?.querySelector('input').value === 'laranja' && /11 de 12/.test(${tid('find-count')}?.innerText ?? '')`, 'a busca do chat preenchida, na mensagem achada')
+      await until(`(() => { const h = CSS.highlights.get('find-current'), r = h && [...h][0].getBoundingClientRect(), c = ${tid('timeline')}.getBoundingClientRect(); return !!r && r.top >= c.top && r.bottom <= c.bottom })()`, 'o acerto à vista')
+      await shot('busca-nas-mensagens')
+      key('Escape')
+    })
+
     await step('paleta', async () => {
       await openConv(CONV.laranja)
       await js('document.activeElement?.blur()')
@@ -1361,7 +1397,7 @@ app.whenReady().then(async () => {
       await until(`!!document.querySelector('[data-testid=tree-found] .tree-hit')`, 'busca no conteúdo')
       await shot('explorador-conteudo')
       await js(`(() => { const i = ${tid('tree-find')}; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, ''); i.dispatchEvent(new Event('input', { bubbles: true })) })()`)
-      await js(`dispatchEvent(new KeyboardEvent('keydown', { key: 'p', ctrlKey: true }))`)
+      await js(`dispatchEvent(new KeyboardEvent('keydown', { key: 'p', ${MOD === 'meta' ? 'metaKey' : 'ctrlKey'}: true }))`)
       await until(`!!${tid('quick-open')} && !!document.querySelector('.qo-list [role=option]')`, 'abrir arquivo (Ctrl+P)')
       await shot('abrir-arquivo')
       await wc.insertText('app.ts')
@@ -1781,6 +1817,101 @@ app.whenReady().then(async () => {
             queue: s?.queue?.map((q) => [q.state, q.holdReason ?? null]) })}, rolagem: ${JSON.stringify(at)}`)
         })
       await shot('novas-pilula')
+      await settle()
+    })
+
+    /** A turn that says something long, reads a file, then goes on writing a line every 100 ms for about `lines` / 10 seconds. */
+    const slowWriter = (lines) => {
+      const rec = fs.readFileSync(path.join(RECS, 'claude-read-tool.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+      const at = (n) => ({ ...rec[n], dt: 0, line: JSON.parse(rec[n].line) }) // 11..25 the tool's message, 29..38 the text's
+      const say = (id, dt, texts) => [29, 30, ...texts.map(() => 31), 35, 36, 37, 38].map((n, i) => {
+        const e = structuredClone(at(n))
+        const m = e.line.message ?? e.line.event.message
+        if (m) m.id = id
+        if (n === 31) e.dt = dt, e.line.event.delta.text = texts[i - 2]
+        if (n === 35) e.line.message.content[0].text = texts.join('')
+        if (n === 37 && id === 'msg_before') e.line.event.delta.stop_reason = 'tool_use'
+        return { ...e, line: JSON.stringify(e.line) }
+      })
+      const out = [...rec.slice(0, 11), ...say('msg_before', 0, Array.from({ length: 40 }, (_, i) => `Antes ${i + 1}\n\n`)), ...rec.slice(11, 29),
+        ...say('msg_after', 100, Array.from({ length: lines }, (_, i) => `Depois ${i + 1}\n\n`)), ...rec.slice(39)].map((e) => (e.dt === 100 ? e : { ...e, ...(e.dt && { dt: 0 }) }))
+      const file = path.join(HOME, `claude-slow-${lines}.jsonl`)
+      fs.writeFileSync(file, out.map((e) => JSON.stringify(e)).join('\n') + '\n')
+      return `${file} 1`
+    }
+    const TL = tid('timeline')
+    const said = (t) => `[...document.querySelectorAll('[data-testid=msg-agent] p')].find((p) => p.textContent.trim() === ${JSON.stringify(t)})`
+
+    await step('ler-enquanto-responde', async () => {
+      const c = await newConv('Leitura durante a resposta')
+      await openConv(c)
+      scenario(slowWriter(70))
+      await sendText('Escreva bastante.')
+      await until(said('Depois 5'), 'a resposta crescendo', 15_000)
+      ok(await js(`${TL}.scrollHeight - ${TL}.scrollTop - ${TL}.clientHeight <= 4`), 'a conversa não acompanhou o fim')
+      // A small move up stays where the person left it, however much is written below.
+      const small = await js(`${TL}.scrollTop -= 30, ${TL}.scrollTop`)
+      await until(said('Depois 12'), 'mais texto')
+      const after = await js(`${TL}.scrollTop`)
+      ok(Math.abs(after - small) < 2, `a leitura voltou para o fim: ${small} -> ${after}`)
+      await until(`!!${tid('to-bottom')}`, 'botão de ir ao fim quando o texto se afasta')
+      // Back at the end it follows again, then the person reads what was said before the step.
+      await click('to-bottom')
+      const n = await js(`document.querySelectorAll('[data-testid=msg-agent] p').length`)
+      await until(`document.querySelectorAll('[data-testid=msg-agent] p').length > ${n} + 3`, 'mais texto')
+      ok(await js(`${TL}.scrollHeight - ${TL}.scrollTop - ${TL}.clientHeight <= 4`), 'de volta ao fim, não acompanhou')
+      await js(`${said('Antes 20')}.scrollIntoView({ block: 'center' })`)
+      await sleep(200)
+      const y = await js(`${said('Antes 20')}.getBoundingClientRect().top`)
+      ok((await snap(c)).turn, 'o turno acabou antes da leitura')
+      await turnDone(c)
+      await until(`!${tid('working-pill')}`, 'o turno terminou na tela')
+      await sleep(400)
+      const y2 = await js(`${said('Antes 20')}?.getBoundingClientRect().top ?? null`)
+      ok(y2 !== null, 'o texto que a pessoa lia sumiu quando a IA terminou')
+      ok(Math.abs(y2 - y) < 10, `a leitura mudou de lugar: ${y} -> ${y2}`)
+      await settle()
+      // Following the end, or back there before it ends: the turn folds as always.
+      const c2 = await newConv('Volta ao fim')
+      await openConv(c2)
+      scenario(slowWriter(30))
+      await sendText('Escreva um pouco.')
+      await until(said('Depois 5'), 'a resposta crescendo', 15_000)
+      await js(`${TL}.scrollTop = 0; ${TL}.dispatchEvent(new Event('scroll'))`)
+      await until(`!!${tid('to-bottom')}`, 'botão de ir ao fim')
+      await click('to-bottom')
+      await turnDone(c2)
+      await until(`${tid('fold')}?.getAttribute('aria-expanded') === 'false' && !${said('Antes 20')}`, 'o turno dobrou ao terminar')
+      await settle()
+    })
+
+    await step('mais-antigas-sem-pular', async () => {
+      const load = async (label) => {
+        await openConv(CONV.laranja)
+        await sleep(1200) // read: no NOVAS line in the middle of the measure
+        await openConv(CONV.md)
+        await openConv(CONV.laranja)
+        await until(`${TL}.dataset.partial === undefined`, 'linhas de cima')
+        await js(`(() => { const real = window.fetch; window.__older = 0
+          window.fetch = (u, ...a) => !String(u).includes('before=') ? real(u, ...a) : (window.__older++, new Promise((r) => setTimeout(r, 900)).then(() => real(u, ...a)))
+          window.__unfetch = () => { window.fetch = real } })()`)
+        try {
+          const rows = await js(`${all('msg-person')}.length`)
+          const y = await js(`${TL}.scrollTop = 60, window.__row = ${all('msg-person')}[1], window.__row.getBoundingClientRect().top`)
+          await until(`${all('msg-person')}.length > ${rows} + 5`, `${label}: a página mais antiga`)
+          await sleep(500)
+          const r = await js('({ y: window.__row.getBoundingClientRect().top, on: window.__row.isConnected, n: window.__older })')
+          ok(r.on && Math.abs(r.y - y) < 6, `${label}: a leitura pulou: ${y} -> ${r.y}`)
+          ok(r.n === 1, `${label}: ${r.n} páginas pedidas (esperado 1)`)
+        } finally { await js('window.__unfetch(), delete window.__row') }
+      }
+      await load('parado')
+      scenario(slowWriter(60))
+      await cmd('message.send', { conversationId: CONV.laranja, messageId: randomUUID(), text: 'Escreva enquanto leio.' })
+      for (const end = Date.now() + 15_000; Date.now() < end && (await snap(CONV.laranja))?.turn?.state !== 'running'; await sleep(100));
+      await load('respondendo')
+      ok((await snap(CONV.laranja)).turn, 'o turno acabou antes da página chegar')
+      await turnDone(CONV.laranja)
       await settle()
     })
 
@@ -2338,6 +2469,7 @@ app.whenReady().then(async () => {
       await openConv(c)
       await until(`${tid('msg-from')}?.innerText.includes('Planejamento') && !${tid('msg-person')}.innerText.includes('[Do chat')`, 'etiqueta "do chat Planejamento" e o texto limpo')
       await shot('mensagem-de-outro-chat')
+      await turnDone(c) // the next step changes the scenario: this turn's CLI must have read its own
     })
 
     await step('pergunta-opcoes-letras', async () => {
@@ -2352,6 +2484,60 @@ app.whenReady().then(async () => {
       await until(`!${tid('question')}`, 'pergunta respondida', 10_000)
       await turnDone(c)
       await settle()
+    })
+
+    await step('pergunta-espera-digitar', async () => {
+      const asks = async (id) => Object.values((await snap(id).catch(() => null))?.attention ?? {}).some((a) => a.kind === 'question' && a.state === 'pending')
+      /** Types word by word until the question is waiting and a few words more; returns what was typed. */
+      const typeThrough = async (id) => {
+        let typed = ''
+        const word = async (w) => { typed += w, await wc.insertText(w), await sleep(120) }
+        await focus('composer-input')
+        for (let i = 0; i < 150 && !(await asks(id)); i++) await word(`m${i} `)
+        ok(await asks(id), 'a pergunta não chegou')
+        for (const w of ['resto ', 'da ', 'frase']) await word(w)
+        ok((await value('composer-input')) === typed, `a frase se partiu: ${JSON.stringify(await value('composer-input'))}`)
+        ok(!(await has('question')), 'a pergunta tomou a caixa no meio da frase')
+        return typed
+      }
+      const c = await newConv('Pergunta no meio da frase')
+      await openConv(c)
+      scenario('claude-ask-question 0.5')
+      await sendText('Pergunte minha cor preferida.')
+      const typed = await typeThrough(c)
+      await shot('pergunta-espera-digitar')
+      await until(`!!${tid('question')}`, 'a pergunta aparece quando a pessoa para', 5000)
+      ok((await value('composer-input')) === '', 'a pergunta abriu com o rascunho como resposta')
+      ok(!sent('attention.answer').length, 'a frase foi enviada como resposta')
+      // Once on screen it stays, even while the answer is typed.
+      await type('composer-input', 'roxo')
+      ok(await has('question'), 'escrever a resposta escondeu a pergunta')
+      await click('question-option', 1)
+      await until(`!${tid('question')}`, 'pergunta respondida', 10_000)
+      ok((await value('composer-input')) === typed, 'o rascunho não voltou')
+      await turnDone(c)
+      await settle()
+      // Sent before the question shows: it waits in line, whatever the key (a steer would end the turn and the question).
+      for (const go of [() => key('Enter', [MOD]), () => press('send')]) {
+        const c2 = await newConv('Envio com pergunta à espera')
+        await openConv(c2)
+        scenario('claude-ask-question 0.5')
+        await sendText('Pergunte minha cor preferida.')
+        const typed2 = await typeThrough(c2)
+        await go()
+        await until(`!!${tid('question')}`, 'a pergunta aparece depois do envio', 5000)
+        const p = sent('message.send').find((x) => x.payload.conversationId === c2 && x.payload.text === typed2)?.payload
+        ok(p?.mode === 'queue' && !p.restart, `o envio não foi para a fila: ${JSON.stringify(p)}`)
+        const s = await snap(c2)
+        ok(await asks(c2) && s.turn, 'o envio encerrou o turno e a pergunta')
+        const row = s.queue.find((x) => x.state === 'queued')
+        ok(row, 'a mensagem não está na fila')
+        await cmd('delivery.cancel', { deliveryId: row.deliveryId })
+        await click('question-option', 1)
+        await until(`!${tid('question')}`, 'pergunta respondida', 10_000)
+        await turnDone(c2)
+        await settle()
+      }
     })
 
     await step('lateral-redimensiona', async () => {

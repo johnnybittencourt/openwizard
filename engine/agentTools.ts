@@ -23,6 +23,9 @@ import {
   TERMINAL_SEND_MAX_CMD_CHARS,
 } from '../shared/agentTools.js'
 import { isSystemBrowserCommand } from '../shared/browserControl.js'
+import { norm, normMap } from '../shared/chat/find.js'
+import { parse, plainText } from '../shared/chat/markdown.js'
+import { fromChatMessage } from '../shared/chat/rows.js'
 import {
   channelNode,
   channelPeerNodeId,
@@ -33,19 +36,20 @@ import {
   resolveAgentInTeam,
   resolveTeam,
 } from '../shared/team.js'
-import type { TeamMember } from '../shared/views.js'
+import { isWorker } from '../shared/threadState.js'
+import { type FlowStep, MAX, type TeamMember } from '../shared/views.js'
 import type { Route, RouteCtx } from './api.js'
 import { relTo } from './checkpoint.js'
 import { systemClock } from './clock.js'
-import { onCommit, tx } from './db.js'
+import { type Db, onCommit, tx } from './db.js'
 import { CAPS, readAgentChanges } from './diff.js'
 import { isHiddenPath, MAX_NOTEPAD, readNotepad, resolveProjectRoot, writeNotepad } from './explorer.js'
-import { ACTIVE_TURN, DEFAULT_SETTINGS, MS, KV, type Agent, type Attention, type Conversation, type Level, type Message, type Settings, type Turn } from './model.js'
+import { ACTIVE_TURN, DEFAULT_SETTINGS, MS, KV, type Agent, type Attention, type Conversation, type Delivery, type Failure, type Level, type Message, type Settings, type Turn } from './model.js'
 import { redact } from './redact.js'
 import { ACTIVE, attentionView, callerTurn, conv, emit, getAgent, getConv, getPersonalTeam, getProject, insert, isObj, kvGet, many, one, within } from './rows.js'
-import { answeredAhead, guestOfAgent } from './store.js'
+import { answeredAhead, answerers, effectiveAgent, guestOfAgent, passAsks, passCard } from './store.js'
 import { say } from './say.js'
-import { gitOut } from './git.js'
+import { gitOut, repoAt } from './git.js'
 import { create as createWorktree, discard } from './worktree.js'
 import { format } from '../shared/i18n/index.js'
 
@@ -153,6 +157,34 @@ export async function requestMcpApproval(
   })
 }
 
+/** Before this chat's AI hands `task` to others: null to go on, else why not. Asks only when one of them has more access (passAsks). */
+export async function askPass(c: RouteCtx, conversationId: string, me: string, to: { agent: Agent; level: Level }[], task: string): Promise<string | null> {
+  const from = conversationLevel(c, conversationId, me)
+  if (guestOfAgent(c.db, conversationId, me) !== null) return null // it runs at 'ask' there too
+  for (const { agent, level } of to) {
+    if (!passAsks(c.db, conversationId, agent, from, level)) continue
+    const said = await requestMcpApproval(c, conversationId, { ...passCard(agent, level, task), level: from })
+    if (!said.ok) return said.error
+  }
+  return null
+}
+/** The same for a command an AI's token sends: a message to another chat, or a routine run now or turned on (each step may have its own AI). */
+export async function askPassCommand(c: RouteCtx, body: { type?: unknown; payload?: unknown }): Promise<string | null> {
+  const p = isObj(body.payload) ? body.payload : {}, me = c.caller?.kind === 'token' ? c.caller.agent : undefined
+  if (!me) return null
+  const routine = body.type === 'routine.run' || (body.type === 'routine.update' && p.enabled === true)
+    ? one<{ conversation_id: string; steps: string }>(c.db, 'SELECT conversation_id, steps FROM routines WHERE id = ?', String(p.routineId)) : undefined
+  const to = getConv(c.db, body.type === 'message.send' ? String(p.conversationId) : routine?.conversation_id ?? '')
+  if (!to) return null
+  const steps = routine ? (JSON.parse(routine.steps) as FlowStep[]).flatMap((s) => (s.kind === 'agent' ? [s] : [])) : []
+  const text = routine ? steps.map((s) => s.prompt).join('\n\n') : typeof p.text === 'string' ? p.text : ''
+  const agents = routine ? [...new Map(steps.map((s) => {
+    const a = s.agentId ? getAgent(c.db, s.agentId) : undefined
+    return a && !a.archived_at ? a : getAgent(c.db, to.agent_id)!
+  }).map((a) => [a.id, a])).values()] : answerers(c.db, to, text).targets
+  return askPass(c, me.conversationId, me.agentId, agents.map((agent) => ({ agent, level: effectiveAgent(c.db, agent, to).level })), text)
+}
+
 /** Who runs the tool: the token says it; the body only for a caller that carries none. */
 const callerOf = (c: RouteCtx, body: unknown, own: string): string => (c.caller?.kind === 'token' && c.caller.agent?.agentId)
   || (isObj(body) && typeof body.callerAgent === 'string' ? body.callerAgent : own)
@@ -227,16 +259,68 @@ function resolveActiveAgent(c: RouteCtx, key: string): Agent | null {
   return all.find((a) => a.name.toLowerCase() === lower) ?? null
 }
 
-function snippetAround(text: string, query: string, words: string[]): string {
+export type MessageSearchHit = { chatId: string; chatTitle: string; n: number; author: string; snippet: string; createdAt: number; find: string }
+
+const SEARCH_PAGE = 50
+const SEARCH_SLICE_MS = 10 // then streaming and the other requests get their turn
+const SEARCH_LANG = 'en' // folding is the same in every language of the app
+
+/** One line around `needle` (normalized), `lead` characters before it. */
+function snippetAround(text: string, needle: string, lead: number): string {
   const clean = text.replace(/\s+/g, ' ').trim()
   if (clean.length <= CHAT_SEARCH_SNIPPET_CHARS) return clean
-  const low = clean.toLowerCase()
-  const idx = [query, ...words].map((x) => low.indexOf(x.toLowerCase())).find((i) => i >= 0) ?? -1
-  if (idx < 0) return clean.slice(0, CHAT_SEARCH_SNIPPET_CHARS)
-  const half = Math.floor(CHAT_SEARCH_SNIPPET_CHARS / 2)
-  const start = Math.max(0, idx - half)
+  const { s, map } = normMap(clean, SEARCH_LANG)
+  const start = Math.max(0, (map[s.indexOf(needle)] ?? 0) - lead)
   const end = Math.min(clean.length, start + CHAT_SEARCH_SNIPPET_CHARS)
   return `${start > 0 ? '…' : ''}${clean.slice(start, end)}${end < clean.length ? '…' : ''}`
+}
+
+/** Messages with every word of the query, in any order, case and accents ignored; newest first. For an agent (`me`: its chat):
+ *  its own project, as read_chat gives the text. For the person: the chats their lists show, one hit each, in the text as shown
+ *  (what Find can highlight). Chats go by last activity, so it stops as soon as no older chat can hold a newer hit. */
+export async function searchMessages(db: Db, query: string, limit: number, stopped: () => boolean, me?: Pick<Conversation, 'id' | 'project_id'>): Promise<MessageSearchHit[]> {
+  const fold = (x: string) => norm(x, SEARCH_LANG)
+  const phrase = fold(query).trim()
+  if (!phrase) return [] // nothing but accents
+  const words = [...new Set(phrase.split(' '))].slice(0, 12) // every word, in any order
+  const longest = query.trim().split(/\s+/).slice(0, 12).reduce((a, b) => (b.length > a.length ? b : a))
+  const hasAll = (hay: string) => words.every((w) => hay.includes(w))
+  const chats = many<{ id: string; title: string; channel: string | null; last: number | null }>(db,
+    `SELECT c.id, c.title, c.channel, (SELECT max(m.created_at) FROM messages m WHERE m.conversation_id = c.id AND m.kind = 'text' AND m.deleted_batch IS NULL) last
+     FROM conversations c WHERE c.archived_at IS NULL AND c.deleted_at IS NULL ${me ? 'AND c.project_id IS ?' : ''}
+       AND (c.id IS ? OR c.id NOT IN (SELECT conversation_id FROM routines)) ORDER BY last DESC`, ...(me ? [me.project_id, me.id] : [null]))
+  const hits: MessageSearchHit[] = []
+  const tooOld = (at: number) => hits.length === limit && at < hits.at(-1)!.createdAt
+  let since = performance.now()
+  for (const c of chats) {
+    if (c.last === null || tooOld(c.last)) break
+    if (!me && isWorker(c)) continue
+    let from = { created_at: c.last + 1, n: 0 }
+    chat: for (;;) {
+      const page = many<Pick<Message, 'n' | 'author' | 'text' | 'created_at'>>(db, `SELECT n, author, text, created_at FROM messages
+        WHERE conversation_id = ? AND kind = 'text' AND deleted_batch IS NULL AND (created_at, n) < (?, ?) ORDER BY created_at DESC, n DESC LIMIT ?`,
+        c.id, from.created_at, from.n, SEARCH_PAGE)
+      for (const m of page) {
+        if (performance.now() - since > SEARCH_SLICE_MS) {
+          await new Promise((r) => setImmediate(r))
+          if (stopped()) return []
+          since = performance.now()
+        }
+        if (tooOld(m.created_at)) break chat
+        if (!hasAll(fold(m.text))) continue
+        const text = me ? m.text : plainText(parse(fromChatMessage(m.text)?.text ?? m.text))
+        const hay = fold(text)
+        if (!hasAll(hay)) continue
+        const find = hay.includes(phrase) ? query.trim() : longest
+        hits.push({ chatId: c.id, chatTitle: c.title, n: m.n, author: m.author, snippet: snippetAround(text, fold(find), me ? CHAT_SEARCH_SNIPPET_CHARS / 2 : 24), createdAt: m.created_at, find })
+        hits.sort((a, b) => b.createdAt - a.createdAt || b.n - a.n).splice(limit)
+        if (!me) break chat
+      }
+      if (page.length < SEARCH_PAGE) break
+      from = page.at(-1)!
+    }
+  }
+  return hits
 }
 
 function execCommand(c: RouteCtx, type: string, payload: Record<string, unknown>): { ok: true; result: Record<string, unknown> } | { ok: false; error: string } {
@@ -259,23 +343,45 @@ async function ownCopy(c: RouteCtx, me: Conversation, conversationId: string, ti
   // No helper AI to name the branch, no fetch: the same project the coordinator sees.
   const made = await createWorktree({ ...c, write: undefined } as RouteCtx, { projectId: me.project_id, conversationId, text: title, fromOrigin: false, ...(on && { base: on }) })
   if (made.status !== 200) return String((made.body as { error?: string }).error ?? 'other')
-  const st = await gitOut(c, me.cwd, ['status', '--porcelain'], { maxBytes: 4096 })
+  const repo = await repoAt(c, me.cwd)
+  const st = await gitOut(c, me.cwd, ['status', '--porcelain', '--ignore-submodules=dirty'], { maxBytes: 4096, noFilters: repo && !repo.shadow ? repo : undefined })
   const sub = await ask(me.cwd, 'rev-parse', '--show-prefix') || await ask(folder, 'rev-parse', '--show-prefix')
   const body = made.body as Omit<Copy, 'dirty' | 'sub'>
   return { ...body, ...(on !== name && { base: `${name || 'HEAD'}@${on.slice(0, 7)}` }), dirty: st.out.trim() !== '', sub: sub.replace(/\/$/, '') }
 }
 
+/** The turn that is waiting for the answer as its tool result: the sub-chat's end must not deliver it a second time. */
+function waitingTurn(c: RouteCtx, me: Conversation): Turn | undefined {
+  const t = callerTurn(c.db, c.caller, me.id)
+  return t && t.state !== 'stopping' && ACTIVE_TURN.has(t.state) ? t : undefined
+}
+/** A sub-chat this chat started, by id. */
+function taskOf(c: RouteCtx, me: Conversation, taskId: string): Conversation | undefined {
+  const target = getConv(c.db, taskId)
+  return target && !target.deleted_at && workerParentOf(target.channel) === me.id && target.project_id === me.project_id ? target : undefined
+}
+
 function summarizeTask(c: RouteCtx, row: Conversation): Record<string, unknown> {
   const active = one<Turn>(c.db, `SELECT * FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE} ORDER BY created_at DESC LIMIT 1`, row.id)
-  const queued = one<{ n: number }>(c.db, `SELECT count(*) n FROM deliveries WHERE conversation_id = ? AND state IN ('queued','starting','running')`, row.id)?.n ?? 0
-  const lastTurn = one<Pick<Turn, 'state' | 'end_reason'>>(c.db, 'SELECT state, end_reason FROM turns WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1', row.id)
-  const state = active || queued > 0
-    ? 'working'
-    : lastTurn?.state === 'failed'
-      ? 'failed'
-      : lastTurn?.state === 'interrupted' || lastTurn?.end_reason === 'stopped'
-        ? 'cancelled'
-        : 'done'
+  // What the person stopped waits for them alone: not work going on.
+  const open = one<Pick<Delivery, 'hold_reason' | 'hold_until'>>(c.db, `SELECT hold_reason, hold_until FROM deliveries WHERE conversation_id = ?
+    AND state IN ('queued','starting','running') AND hold_reason IS NOT 'stopped' ORDER BY hold_reason IS 'rest' LIMIT 1`, row.id)
+  const lastTurn = one<Pick<Turn, 'state' | 'end_reason' | 'failure'>>(c.db, 'SELECT state, end_reason, failure FROM turns WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1', row.id)
+  // What was sent last may end without a turn (no AI left to run it, taken off the queue).
+  const last = one<Pick<Delivery, 'state' | 'reason' | 'error'>>(c.db, 'SELECT state, reason, error FROM deliveries WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1', row.id)
+  const resting = !active && open?.hold_reason === 'rest'
+  const state = one(c.db, `SELECT 1 FROM attention WHERE conversation_id = ? AND state = 'pending'`, row.id)
+    ? 'waiting_person'
+    : active || open
+      ? (resting ? 'waiting_quota' : 'working')
+      : lastTurn?.state === 'failed' || last?.state === 'failed'
+        ? 'failed'
+        : lastTurn?.state === 'interrupted' || lastTurn?.end_reason === 'stopped' || (!lastTurn && last)
+          ? 'cancelled'
+          : 'done'
+  const raw = state === 'failed' ? (lastTurn?.state === 'failed' ? lastTurn.failure : null) ?? last?.error : null
+  const why = raw ? (JSON.parse(raw) as Failure) : null
+  const error = state === 'failed' ? why?.message.trim() || why?.code || why?.class || last?.reason : null
   const lastReply = one<Pick<Message, 'text' | 'n'>>(
     c.db,
     `SELECT text, n FROM messages WHERE conversation_id = ? AND author = 'agent' AND kind = 'text' AND status = 'done' AND deleted_batch IS NULL ORDER BY n DESC LIMIT 1`,
@@ -289,7 +395,10 @@ function summarizeTask(c: RouteCtx, row: Conversation): Record<string, unknown> 
     agentName: ag?.name ?? row.agent_id,
     projectId: row.project_id,
     state,
+    ...(resting && open.hold_until && { until: new Date(open.hold_until).toLocaleString('sv') }),
+    ...(error && { error }),
     reply: lastReply ? lastReply.text.slice(0, TASK_REPLY_MAX_CHARS) : null,
+    ...(lastReply && lastReply.text.length > TASK_REPLY_MAX_CHARS && { cut: lastReply.text.length - TASK_REPLY_MAX_CHARS }),
   }
 }
 
@@ -653,7 +762,7 @@ export const agentToolRoutes: Route[] = [
   {
     method: 'POST',
     path: /^\/api\/conversations\/([^/]+)\/agent\/chat-search$/,
-    async run(c, _req, _url, m, body) {
+    async run(c, req, _url, m, body) {
       const id = m[1]!
       const me = getConv(c.db, id)
       if (!me || me.archived_at || me.deleted_at) return { status: 404, body: { error: 'not_found' } }
@@ -663,31 +772,7 @@ export const agentToolRoutes: Route[] = [
       if (!query) return { status: 400, body: { error: 'bad_request' } }
       const rawLimit = typeof body.limit === 'number' && Number.isFinite(body.limit) ? Math.floor(body.limit) : CHAT_SEARCH_DEFAULT_LIMIT
       const limit = Math.max(1, Math.min(CHAT_SEARCH_MAX_LIMIT, rawLimit))
-      const routines = routineConvIds(c)
-
-      type HitRow = { conversation_id: string; title: string; n: number; author: string; text: string; created_at: number }
-      const words = [...new Set(query.split(/\s+/))].slice(0, 12) // every word, in any order
-      const rows = many<HitRow>(
-        c.db,
-        `SELECT m.conversation_id, c.title, m.n, m.author, m.text, m.created_at
-         FROM messages m JOIN conversations c ON c.id = m.conversation_id
-         WHERE c.project_id IS ? AND c.archived_at IS NULL AND c.deleted_at IS NULL
-           AND m.deleted_batch IS NULL AND m.kind = 'text' ${'AND instr(lower(m.text), lower(?)) > 0 '.repeat(words.length)}
-         ORDER BY m.created_at DESC, m.n DESC LIMIT ?`,
-        me.project_id, ...words, limit + routines.size,
-      )
-
-      const hits = rows
-        .filter((r) => r.conversation_id === me.id || !routines.has(r.conversation_id))
-        .slice(0, limit)
-        .map((r) => ({
-          chatId: r.conversation_id,
-          chatTitle: r.title,
-          n: r.n,
-          author: r.author,
-          snippet: snippetAround(r.text, query, words),
-          createdAt: r.created_at,
-        }))
+      const hits = (await searchMessages(c.db, query, limit, () => req.socket.destroyed, me)).map(({ find: _, ...h }) => h)
 
       return { status: 200, body: { query, hits } }
     },
@@ -725,6 +810,11 @@ export const agentToolRoutes: Route[] = [
       const targetAgent = resolveActiveAgent(c, body.agent)
       if (!targetAgent) return { status: 404, body: { error: 'agent_not_found' } }
 
+      // Its first words may call other bots (@Name): those are the ones that would run.
+      const to = { ...me, agent_id: targetAgent.id, model: null, provider: null, account_id: null, channel: null }
+      const no = await askPass(c, me.id, me.agent_id, answerers(c.db, to, message).targets.map((agent) => ({ agent, level: effectiveAgent(c.db, agent, to).level })), message)
+      if (no) return { status: 200, body: { ok: false, error: no } }
+
       const title = optStr(body.title, 200) ?? targetAgent.name
       const conversationId = randomUUID()
       const created = execCommand(c, 'conversation.create', {
@@ -741,7 +831,10 @@ export const agentToolRoutes: Route[] = [
         messageId,
         text: message,
       })
-      if (!sent.ok) return { status: 400, body: { error: sent.error } }
+      if (!sent.ok) {
+        execCommand(c, 'conversation.delete', { conversationId }) // nothing will ever run there
+        return { status: 400, body: { error: sent.error } }
+      }
 
       return {
         status: 200,
@@ -761,7 +854,7 @@ export const agentToolRoutes: Route[] = [
   // --- delegate_task ----------------------------------------------------------------------------
   {
     method: 'POST',
-    path: /^\/api\/conversations\/([^/]+)\/agent\/delegate$/,
+    path: /^\/api\/conversations\/([^/]+)\/agent\/delegate$/, maxBody: MAX.bodyBytes,
     async run(c, _req, _url, m, body) {
       const id = m[1]!
       const me = getConv(c.db, id)
@@ -821,12 +914,14 @@ export const agentToolRoutes: Route[] = [
         return { status: 409, body: { error: 'member_no_ai', message: `"${targetName}" has no AI chosen yet: ask the person to pick one on the Team page.` } }
       }
 
+      const no = await askPass(c, me.id, me.agent_id, [{ agent: targetAgent, level: ai.level }], task)
+      if (no) return { status: 200, body: { ok: false, error: no } }
+
       const title = optStr(body.title, 200) ?? `${targetName}: ${task.replace(/\s+/g, ' ').slice(0, 60)}`
       const conversationId = randomUUID()
       const messageId = randomUUID()
-      // The turn that gets the answer as its tool result: the sub-chat's end must not deliver it a second time.
       const asked = callerTurn(c.db, c.caller, me.id)
-      const waiting = body.wait === true && asked && asked.state !== 'stopping' && ACTIVE_TURN.has(asked.state) ? asked : undefined
+      const waiting = body.wait === true ? waitingTurn(c, me) : undefined
       const lang = c.engine.state().settings.lang
       // A copy writes to the owner's disk and runs their Git filters, with no question asked: never for a guest.
       if (body.ownCopy === true && (targetAgent.peer_person_id || guestOfAgent(c.db, me.id, me.agent_id) !== null))
@@ -852,7 +947,7 @@ export const agentToolRoutes: Route[] = [
       })
       if (!created.ok) {
         await drop()
-        return { status: 400, body: { error: created.error } }
+        return { status: 400, body: { error: created.error, ...(created.error === 'too_deep' && { message: 'This task is already four levels down: finish it here instead of starting another.' }) } }
       }
 
       const sent = execCommand(c, 'message.send', {
@@ -860,7 +955,11 @@ export const agentToolRoutes: Route[] = [
         messageId,
         text: `[Do chat "${me.title || me.id}"]\n${task}`,
       })
-      if (!sent.ok) return { status: 400, body: { error: sent.error } }
+      if (!sent.ok) {
+        execCommand(c, 'conversation.delete', { conversationId }) // nothing will ever run there
+        await drop()
+        return { status: 400, body: { error: sent.error } }
+      }
 
       return {
         status: 200,
@@ -890,10 +989,8 @@ export const agentToolRoutes: Route[] = [
       const taskId = optStr(b.taskId, 128)
 
       if (taskId) {
-        const target = getConv(c.db, taskId)
-        if (!target || target.deleted_at || workerParentOf(target.channel) !== me.id || target.project_id !== me.project_id) {
-          return { status: 404, body: { error: 'not_found' } }
-        }
+        const target = taskOf(c, me, taskId)
+        if (!target) return { status: 404, body: { error: 'not_found' } }
         return { status: 200, body: summarizeTask(c, target) }
       }
 
@@ -919,24 +1016,62 @@ export const agentToolRoutes: Route[] = [
       }
 
       const taskId = body.taskId.trim()
-      const target = getConv(c.db, taskId)
-      if (!target || target.deleted_at || workerParentOf(target.channel) !== me.id || target.project_id !== me.project_id) {
-        return { status: 404, body: { error: 'not_found' } }
-      }
+      if (!taskOf(c, me, taskId)) return { status: 404, body: { error: 'not_found' } }
 
       let stopped = false
-      const active = one<Turn>(c.db, `SELECT * FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE} ORDER BY created_at DESC LIMIT 1`, taskId)
-      if (active) {
-        const res = execCommand(c, 'turn.stop', { turnId: active.id })
-        if (res.ok) stopped = true
-      }
       const queued = many<{ id: string }>(c.db, `SELECT id FROM deliveries WHERE conversation_id = ? AND state = 'queued'`, taskId)
       for (const q of queued) {
         const res = execCommand(c, 'delivery.cancel', { deliveryId: q.id, batchId: randomUUID() })
         if (res.ok) stopped = true
       }
+      const res = execCommand(c, 'task.stop', { conversationId: taskId })
+      if (res.ok && res.result.stopped) stopped = true
 
       return { status: 200, body: { ok: true, taskId, stopped } }
+    },
+  },
+
+  // --- ask_chat to a sub-chat of this chat: the tool brings its answer, so its end does not send it again ---------------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/ask$/, maxBody: MAX.bodyBytes,
+    async run(c, _req, _url, m, body) {
+      const me = getConv(c.db, m[1]!)
+      if (!me || me.archived_at || me.deleted_at) return { status: 404, body: { error: 'not_found' } }
+      if (!isObj(body) || typeof body.taskId !== 'string' || typeof body.message !== 'string') return { status: 400, body: { error: 'bad_request' } }
+      if (!body.message.trim()) return { status: 400, body: { error: 'empty' } }
+      const caller = callerOf(c, body, me.agent_id)
+      if (isReadOnlyAgent(c, caller)) return { status: 403, body: { error: 'read_only' } }
+      if (!taskOf(c, me, body.taskId)) return { status: 404, body: { error: 'not_found' } }
+      const text = `[Do chat "${me.title || me.id}"]\n${body.message}`
+      const no = await askPassCommand(c, { type: 'message.send', payload: { conversationId: body.taskId, text } })
+      if (no) return { status: 200, body: { ok: false, error: no } }
+      const target = taskOf(c, me, body.taskId) // the person may have taken minutes to answer
+      if (!target) return { status: 404, body: { error: 'not_found' } }
+      const messageId = randomUUID()
+      const waiting = caller === me.agent_id ? waitingTurn(c, me) : undefined
+      const mark = (channel: string) => c.db.prepare('UPDATE conversations SET channel = ? WHERE id = ?').run(channel, target.id)
+      if (waiting) mark(JSON.stringify({ ...JSON.parse(target.channel!), waited: waiting.id, asked: messageId }))
+      const sent = execCommand(c, 'message.send', { conversationId: target.id, messageId, text })
+      if (!sent.ok) {
+        if (waiting) mark(target.channel!)
+        return { status: 400, body: { error: sent.error } }
+      }
+      return { status: 200, body: { ok: true, messageId } }
+    },
+  },
+
+  // --- the tool call that waited for a task's answer ended without it: the answer comes as a message instead -----------------
+  {
+    method: 'POST',
+    path: /^\/api\/conversations\/([^/]+)\/agent\/task-release$/,
+    async run(c, _req, _url, m, body) {
+      const me = getConv(c.db, m[1]!)
+      if (!me || me.archived_at || me.deleted_at) return { status: 404, body: { error: 'not_found' } }
+      if (!isObj(body) || typeof body.taskId !== 'string' || typeof body.messageId !== 'string') return { status: 400, body: { error: 'bad_request' } }
+      if (!taskOf(c, me, body.taskId)) return { status: 404, body: { error: 'not_found' } }
+      const res = execCommand(c, 'task.release', { conversationId: body.taskId, messageId: body.messageId })
+      return res.ok ? { status: 200, body: { ok: true } } : { status: 400, body: { error: res.error } }
     },
   },
 ]

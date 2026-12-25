@@ -149,15 +149,19 @@ function keyFromEvent(e: KeyEventLike): string | null {
 /** Whether the event is a bare modifier key (ignored while recording a shortcut). */
 export const isModifierKey = (key: string): boolean => MODIFIER_KEYS.has(key)
 
-/** The chord an event is, or null for a bare modifier or a key without Ctrl/Alt/Cmd (typing must never be a shortcut). */
-export function chordFromEvent(e: KeyEventLike): string | null {
+const IS_MAC = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? '')
+
+/** The chord an event is, or null for a bare modifier or a key without Ctrl/Alt/Cmd (typing must never be a shortcut). Ctrl on a
+ *  Mac edits text (Ctrl+N is the next line) and the Windows key is the system's: with either held it is no chord of ours. */
+export function chordFromEvent(e: KeyEventLike, mac = IS_MAC): string | null {
+  if (mac ? e.ctrlKey : e.metaKey) return null
   if (MODIFIER_KEYS.has(e.key) || !(e.ctrlKey || e.metaKey || e.altKey)) return null
   const key = keyFromEvent(e)
   if (!key) return null
   return [e.ctrlKey || e.metaKey ? 'mod' : '', e.altKey ? 'alt' : '', e.shiftKey ? 'shift' : '', key].filter(Boolean).join('+')
 }
 
-export const matchChord = (e: KeyEventLike, chord: string): boolean => chordFromEvent(e) === chord
+export const matchChord = (e: KeyEventLike, chord: string, mac = IS_MAC): boolean => chordFromEvent(e, mac) === chord
 
 /** Individual keycap labels for a chord (e.g. ['Ctrl', 'Shift', 'T'] or ['⌘', '⇧', 'T']). */
 export function chordParts(chord: string, mac: boolean): string[] {

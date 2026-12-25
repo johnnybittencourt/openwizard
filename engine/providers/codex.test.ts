@@ -10,7 +10,7 @@ import { BRAND } from '../../shared/brand.js'
 import { isRisky } from '../../shared/chat/risky.js'
 import type { Failure, Level, OpenOpts, ProviderEvent, ProviderSession, TurnInput } from '../model.js'
 import { readInlog, recordingPath, tempDir } from '../testkit.js'
-import { codex, codexElicitationTool, codexMcpConfig, codexThreadParams, codexTurnParams, shellScript } from './codex.js'
+import { codex, codexElicitationTool, codexMcpConfig, codexRateLimitWindows, codexThreadParams, codexTurnParams, shellScript } from './codex.js'
 
 const FAKE = fileURLToPath(new URL('./fake-cli.js', import.meta.url))
 const knob = (k: string) => `${BRAND.envPrefix}_FAKE_${k}`
@@ -74,6 +74,37 @@ test('usage limit: non-tool items are signals and the turn ends failed{limit} wi
     if (process.platform === 'win32') assert.equal(sent[3].params.cwd, fs.realpathSync.native(c.opts.cwd), 'never a short name (RUNNER~1)')
   } finally {
     await c.done(s)
+  }
+})
+
+test('the separate allowance of one model never stands for the plan, nor its reset time; over 100% is full', async () => {
+  assert.equal(codexRateLimitWindows({ primary: { usedPercent: 104, windowDurationMins: 300, resetsAt: null } })[0]?.usedPercent, 100)
+  const dir = tempDir('codex-limits-')
+  const ev = (d: 'in' | 'out', m: object) => ({ dir: d, dt: 0, line: JSON.stringify(m) })
+  const limits = (limitName: string | null, usedPercent: number, resetsAt: number) => ev('out', { method: 'account/rateLimits/updated',
+    params: { rateLimits: { limitId: limitName ? 'codex_other' : 'codex', limitName, primary: { usedPercent, windowDurationMins: 300, resetsAt }, secondary: null } } })
+  const error = { message: 'You have hit your usage limit.', codexErrorInfo: 'usageLimitExceeded' }
+  const file = path.join(dir, 'script.jsonl')
+  fs.writeFileSync(file, [
+    { kind: 'header', cli: 'codex', cliVersion: 'test', model: 'm', recordedAt: '2026-01-01', transport: 'stdio', args: ['app-server'], scenario: 'script', notes: 'synthetic' },
+    ev('in', { id: 1, method: 'initialize' }), ev('out', { id: 1, result: {} }), ev('in', { method: 'initialized' }),
+    ev('in', { id: 2, method: 'model/list' }), ev('out', { id: 2, result: { data: [] } }),
+    ev('in', { id: 3, method: 'thread/start' }), ev('out', { id: 3, result: { thread: { id: 'th1' } } }),
+    ev('in', { id: 4, method: 'turn/start' }), ev('out', { id: 4, result: { turn: { id: 'tu1' } } }),
+    limits(null, 104, 2_000_000_000), limits('Small Model', 100, 2_100_000_000), limits('Small Model', 3, 2_100_000_000),
+    ev('out', { method: 'turn/completed', params: { threadId: 'th1', turn: { id: 'tu1', status: 'failed', error } } }),
+    { dir: 'in', dt: 0, eof: true }, { kind: 'exit', code: 0, signal: null },
+  ].map((l) => JSON.stringify(l)).join('\n') + '\n')
+  const c = setup(file)
+  const s = await c.open()
+  try {
+    await s.send(turn())
+    const end = (await c.until(ended)) as Extract<ProviderEvent, { t: 'end' }>
+    assert.deepEqual(c.events.flatMap((e) => (e.t === 'limitInfo' ? (e.windows ?? []).map((w) => w.usedPercent) : [])), [100])
+    assert.equal(end.failure?.resetsAt, 2_000_000_000_000)
+  } finally {
+    await c.done(s)
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 })
 
@@ -154,6 +185,9 @@ function script(dir: string): string {
     note('item/agentMessage/delta', { delta: 'Vou rodar.' }),
     ev('out', { id: 0, method: 'item/commandExecution/requestApproval', params: { command: 'echo oi', threadId: 'th1', turnId: 'tu1', itemId: 'c1' } }),
     ev('in', { id: 0, result: {} }),
+    note('serverRequest/resolved', { threadId: 'th1', requestId: 0 }), // follows our own answer: nothing new
+    ev('out', { id: 11, method: 'item/commandExecution/requestApproval', params: { command: 'echo b', threadId: 'th2', turnId: 'tu2', itemId: 'c9' } }),
+    note('serverRequest/resolved', { threadId: 'th2', requestId: 11 }), // withdrawn, by a helper of its own
     ev('out', { id: 9, method: 'item/tool/call', params: {} }), // unknown to us: answered -32601
     ev('in', { id: 9, error: {} }),
     note('item/started', item('commandExecution', { command: 'echo oi', status: 'inProgress' })),
@@ -186,7 +220,8 @@ test('tools, approval answer, usage, steer and interrupt (scripted)', async () =
     await s.interrupt()
     const end = (await c.until(ended)) as Extract<ProviderEvent, { t: 'end' }>
     assert.equal(end.outcome, 'interrupted')
-    assert.deepEqual(c.kinds(), ['session', 'ack', 'signal', 'text', 'request', 'tool', 'tool', 'tool', 'todos', 'usage', 'interruptAck', 'end'])
+    assert.deepEqual(c.kinds(), ['session', 'ack', 'signal', 'text', 'request', 'signal', 'request', 'requestGone', 'tool', 'tool', 'tool', 'todos', 'usage', 'interruptAck', 'end'])
+    assert.deepEqual(c.events.find((e) => e.t === 'requestGone'), { t: 'requestGone', id: '11' })
     assert.deepEqual(c.events.find((e) => e.t === 'todos'), { t: 'todos', items: [{ text: 'a', state: 'done' }, { text: 'b', state: 'active' }, { text: 'c', state: 'pending' }] })
     assert.equal(s.busy!(), true)
     assert.deepEqual(c.events.filter((e) => e.t === 'tool').map((e) => [(e as any).phase, (e as any).kind, (e as any).ok]),
@@ -455,6 +490,40 @@ test('MCP servers reach codex in the thread config: by URL when they have one, e
   // A bot with a team hands work to it: codex's own helpers, which took the teammates' names, are off. Older ones refuse the option.
   const lead = [{ name: 'ow', url: 'http://127.0.0.1:1/api/mcp', team: true as const }]
   assert.deepEqual(['openwizard/0.179.0 (Windows)', 'openwizard/1.2.0 (x)', 'openwizard/0.144.1 (x)', undefined].map((v) => codexMcpConfig(lead, v)['agents.enabled']), [false, false, undefined, undefined])
+})
+
+test("a guest's request opens codex without the servers and apps of the owner's own config; it never opens when that cannot be read", async () => {
+  const dir = tempDir('codex-guest-')
+  const ev = (d: 'in' | 'out', m: object) => ({ dir: d, dt: 0, line: JSON.stringify(m) })
+  const mcp = [{ name: 'openwizard', url: 'http://127.0.0.1:1/api/mcp' }]
+  const script = (name: string, read: object, method: string) => {
+    const file = path.join(dir, name)
+    fs.writeFileSync(file, [
+      { kind: 'header', cli: 'codex', cliVersion: 'test', model: 'm', recordedAt: '2026-01-01', transport: 'stdio', args: ['app-server'], scenario: 'script', notes: 'synthetic' },
+      ev('in', { id: 1, method: 'initialize' }), ev('out', { id: 1, result: {} }), ev('in', { method: 'initialized' }),
+      ev('in', { id: 2, method: 'model/list' }), ev('out', { id: 2, result: { data: [] } }),
+      ev('in', { id: 3, method: 'config/read' }), ev('out', { id: 3, ...read }),
+      ev('in', { id: 4, method }), ev('out', { id: 4, result: { thread: { id: 'th1' } } }),
+      { dir: 'in', dt: 0, eof: true }, { kind: 'exit', code: 0, signal: null },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n')
+    return file
+  }
+  const read = { result: { config: { mcp_servers: { notion: { command: 'x' }, openwizard: { command: 'y' } } } } }
+  try {
+    for (const [method, o] of [['thread/start', {}], ['thread/resume', { started: true, nativeId: 'th1' }]] as const) {
+      const c = setup(script(`${method.slice(7)}.jsonl`, read, method), { guest: true, mcp, ...o })
+      const s = await c.open()
+      const sent = c.inlog().filter((e) => e.kind === 'in').map((e) => JSON.parse((e as { line: string }).line))
+      await c.done(s)
+      assert.deepEqual(sent.find((m) => m.method === method).params.config, { 'features.apps': false, 'features.plugins': false,
+        'mcp_servers.notion.enabled': false, 'mcp_servers.openwizard': { url: 'http://127.0.0.1:1/api/mcp', http_headers: {} } })
+    }
+    const c = setup(script('old.jsonl', { error: { code: -32601, message: 'no method' } }, 'thread/start'), { guest: true, mcp })
+    await assert.rejects(c.open())
+    await c.done()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
 })
 
 test('mcpServer/elicitation/request in ask mode raises an approval card and replies accept/decline/cancel; full mode auto-accepts', async () => {

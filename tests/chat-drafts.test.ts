@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { withComments } from '../shared/chat/diff.js'
-import { addComment, createDrafts, createPendingStore, fromSent, newDraftKey, pasteAsFile, PENDING_TTL, refill, splitBig, type Draft, type DraftComment, type KV } from '../shared/chat/drafts.js'
-import { MAX, type AttachmentView } from '../shared/views.js'
+import { addComment, createDrafts, createPendingStore, fromSent, lastTyped, newDraftKey, pasteAsFile, PENDING_TTL, refill, splitBig, type Draft, type DraftComment, type KV } from '../shared/chat/drafts.js'
+import { guestMessageText } from '../shared/guestMessage.js'
+import { MAX, type AttachmentView, type MessageView } from '../shared/views.js'
 
 function fakeKV(): KV & { m: Map<string, string> } {
   const m = new Map<string, string>()
@@ -227,4 +228,15 @@ test('a file that finishes uploading joins its draft where the draft is now', ()
   assert.equal(d.has('gone'), false, 'a draft that no longer exists takes no file')
   d.attach('c9', att, false)
   assert.deepEqual(d.get('c9')!.attachments, [att], 'a chat is its own draft')
+})
+
+test('lastTyped: only what this person wrote, never a task result, a summary request or somebody else\'s message', () => {
+  const m = (text: string, o: Partial<MessageView> = {}) => ({ author: 'person', kind: 'text', text, meta: {}, ...o }) as MessageView
+  const list = [m(guestMessageText('pt-BR', 'Bia (SP)', 'antes', false)), m('minha'), m('[Do chat "Tarefa"]\nPronto: feito.'), m(guestMessageText('en', 'Leo', 'oi', false)),
+    m('Resuma a conversa.', { meta: { memo: 's1' } }), m('resposta', { author: 'agent' })]
+  assert.equal(lastTyped(list, null), 'minha')
+  assert.equal(lastTyped(list, 'Leo'), 'oi')
+  assert.equal(lastTyped(list, 'Bia (SP)'), 'antes', 'the name as the header writes it')
+  assert.equal(lastTyped(list, 'Ana'), undefined)
+  assert.equal(lastTyped([list[2]!], null), undefined)
 })

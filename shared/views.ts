@@ -48,7 +48,7 @@ export type NoticeCode = 'fallback' | 'back' | 'rest' | 'exhausted' | 'uncertain
 export type Notice = { code: NoticeCode; params?: Record<string, string | number> } // text via i18n, never stored
 
 /** "Confiar nesta pasta": what a project's own Claude settings would run by themselves. ask = the person has not said; off = chose to go on without. */
-export type TrustItem = { id: string; kind: 'hook' | 'command' | 'env' | 'plugin' | 'skill' | 'allow' | 'other'; text: string }
+export type TrustItem = { id: string; kind: 'hook' | 'command' | 'env' | 'plugin' | 'skill' | 'allow' | 'setting' | 'other'; text: string }
 export type FolderTrust = { folder: string; state: 'ok' | 'ask' | 'off'; items: TrustItem[] }
 
 export type Caps = {
@@ -289,7 +289,7 @@ export type DiffView = { scope: 'turn' | 'tool' | 'conversation' | 'uncommitted'
   files: DiffFile[]; notTracked: NotTrackedView[]; unavailable?: string }
 export type NotTrackedView = { path: string; why: 'ignored' | 'big' | 'secret' } // never captured, so never restored
 export type PatchView = { path: string; text: string /* unified, <= 1 MiB, 4 MiB with full */; cut: boolean }
-export type FileView = { path: string; text: string; size: number; rev: string /* content hash: the editor's save sends it back */; outside?: true; readOnly?: true; encoding?: 'other' /* not UTF-8: shown, never saved */; deleted?: true; fromTurnId?: string; kind?: 'dir' }
+export type FileView = { path: string; text: string; size: number; rev: string /* content hash: the editor's save sends it back */; outside?: true; base?: 'root' /* asked by its repository path, in a project that is a subfolder of it */; readOnly?: true; encoding?: 'other' /* not UTF-8: shown, never saved */; deleted?: true; fromTurnId?: string; kind?: 'dir' }
 export type RewindPreview = { turnId: string; files: string[]; notTracked: NotTrackedView[]
   canFiles: boolean; why?: string; blockers: { path: string; why: string }[] }
 export type GitView = { repo: boolean; shadow: boolean; branch: string | null; detached: boolean; op: 'merge' | 'rebase' | 'cherry-pick' | null
@@ -359,7 +359,8 @@ export type SignInView = {
   expiresAt?: number
   error?: string
 }
-export type StateView = { engine: { runId: string; version: string; recovered: EventData['engine.recovered'] | null }
+export type StateView = { engine: { runId: string; version: string; recovered: EventData['engine.recovered'] | null
+  replaced?: { from: number | null } | null /* the database was damaged: the date of the copy in its place, null = none, it began empty */ }
   settings: ViewSettings; agents: AgentView[]; providers: ProviderStatus[]; projects: ProjectView[]
   conversations: ConversationEntry[]; seq: number; routines?: RoutineView[] /* engine: always */; accounts?: AccountView[] /* engine: always */
   defaultSignIn?: Partial<Record<ProviderId, SignInView>> /* a login of a default account running now; engine: always */

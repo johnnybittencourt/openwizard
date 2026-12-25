@@ -1,6 +1,6 @@
 // Uso, production's page in our look: header (AIs filter, period, Cost/Tokens/Limits, refresh); Limits = quota left per
 // AI with a pace tick; Cost/Tokens = hero + per-AI list beside a stacked chart, totals, tokens by type, breakdown per period.
-// Static: nothing repaints on its own; "now" moves only on refresh or a metric switch.
+// Static: nothing repaints on its own; "now" moves only when a report arrives, on refresh or on a metric switch.
 import { useEffect, useState } from 'react'
 import type { ProviderId, ProviderStatus, UsageReport } from '../../shared/views.js'
 import { EmptyState } from './EmptyState.js'
@@ -10,7 +10,7 @@ import { ChartIcon, ProviderMark } from './icons.js'
 import { windowLabel } from './status.js'
 import { PROVIDER_NAMES, useEngineState } from './store.js'
 import {
-  buildPeriodColumns, enumeratePeriods, left, money, paceLeftPct, parseUsagePrefs, providersWithUsage, quotaRows,
+  buildPeriodColumns, enumeratePeriods, helperSpend, left, money, paceLeftPct, parseUsagePrefs, providersWithUsage, quotaRows,
   rankProvidersByMetric, runsOutMs, tokens, tone, totalTokens, USAGE_PROVIDERS, type UsageMetric, type UsagePrefs, WINDOW_DAYS,
 } from '../../shared/usageView.js'
 import './usage.css'
@@ -37,7 +37,7 @@ export function Usage() {
   useEffect(() => {
     let live = true
     void getJson<UsageReport>(`/api/usage?days=${days}&tzOffsetMin=${-new Date().getTimezoneOffset()}${days === 1 ? '&hourly=1' : ''}`).then((x) => {
-      if (live) setR(x.body)
+      if (live) setR(x.body), setNow(Date.now())
     })
     return () => {
       live = false
@@ -164,6 +164,7 @@ function Overview({ r, metric, days, now, hidden }: { r: UsageReport; metric: Ex
   const active = rankProvidersByMetric(providersWithUsage(byProvider), byProvider, metric)
   const periods = enumeratePeriods(days, now)
   const columns = buildPeriodColumns(periods, byPeriod, metric)
+  const helper = helperSpend(r.helper)
   const peak = Math.max(...columns.map((c) => c.total), 0)
   const periodLabel = (k: string) => {
     const [y, m, d, h] = k.split(/[-T]/).map(Number)
@@ -239,6 +240,11 @@ function Overview({ r, metric, days, now, hidden }: { r: UsageReport; metric: Ex
           <div><dt className="muted">{t('use.uncachedIn')}</dt><dd>{tokens(sum.input)}</dd></div>
           <div><dt className="muted">{t('use.out')}</dt><dd>{tokens(sum.output)}</dd></div>
         </dl>
+        {helper && (
+          <p className="muted use-helper" data-testid="use-helper" title={helper.kinds.map((k) => `${t(`use.helper.${k.kind}`)}: ${k.calls}`).join(' · ')}>
+            {t('use.helper', { n: helper.calls, tok: tokens(helper.tokens) })}{helper.costUsd > 0 && ` · ${money(helper.costUsd)}`}
+          </p>
+        )}
       </section>
 
       {types.length > 0 && (

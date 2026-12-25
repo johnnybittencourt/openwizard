@@ -74,6 +74,13 @@ export function tempRepo(o: { files?: Record<string, string | Buffer>; commit?: 
   return dir
 }
 
+/** A program a hostile .git/config names: it only leaves a file next to `repo`. ran() says whether it did, and clears it. */
+export function trap(repo: string): { cmd: string /* passes its input on, as a filter does */; end: string /* gives up at once: for the network */; ran(): boolean } {
+  const mark = path.join(path.dirname(repo), 'trap-ran')
+  const touch = `touch '${mark.replace(/\\/g, '/')}'`
+  return { cmd: `${touch}; cat #`, end: `${touch}; exit 1 #`, ran: () => fs.existsSync(mark) && (fs.rmSync(mark), true) }
+}
+
 /** A bare repo next to `repo`, added there as remote "origin". Nothing is pushed. Returns its path. */
 export function bareOrigin(repo: string): string {
   const dir = path.join(path.dirname(repo), 'origin.git')

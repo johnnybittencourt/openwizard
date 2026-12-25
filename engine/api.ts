@@ -6,7 +6,7 @@ import { countHits } from '../shared/chat/find.js'
 import { parse, plainText } from '../shared/chat/markdown.js'
 import { isLang } from '../shared/i18n/index.js'
 import { actionRoutes } from './actions.js'
-import { agentToolRoutes } from './agentTools.js'
+import { agentToolRoutes, askPassCommand, searchMessages } from './agentTools.js'
 import { backupRoutes } from './backup.js'
 import { browserRoutes } from './browserBridge.js'
 import { connectorRoutes } from './connectors.js'
@@ -111,14 +111,14 @@ const PAIR_RATE_LIMIT = 10
 const PAIR_RATE_WINDOW_MS = 60_000
 /** What sending a message may run: /api/warm tries these and undoes them. */
 const WARM_COMMANDS: ReadonlySet<string> = new Set(['agent.create', 'conversation.create', 'message.send'])
-const OWNER_ONLY_COMMANDS: ReadonlySet<string> = new Set(['account.create', 'account.rename', 'account.delete', 'login.update', 'models.set'])
+const OWNER_ONLY_COMMANDS: ReadonlySet<string> = new Set(['account.create', 'account.rename', 'account.delete', 'login.update', 'models.set', 'project.update'])
 const GUEST_BRAIN_READS: ReadonlySet<string> = new Set(['board', 'notes', 'note', 'search', 'graph'])
 
 function isOwnerOnlyRoute(method: string, pathname: string): boolean {
   if (pathname === '/api/devices' || pathname.startsWith('/api/devices/')) return true
   if (pathname === '/api/shares' || pathname.startsWith('/api/shares/') || pathname === '/api/peer-links' || pathname.startsWith('/api/peer-links/')) return true
   if (pathname === '/api/joined' || pathname.startsWith('/api/joined/')) return true
-  if (pathname === '/api/github/star' || pathname === '/api/folder-trust') return true
+  if (pathname === '/api/github/star' || pathname === '/api/folder-trust' || pathname === '/api/search/messages') return true
   if (method === 'POST') {
     if (pathname === '/api/signin' || pathname === '/api/signout' || pathname === '/api/providers/refresh' || pathname === '/api/providers/install' || pathname === '/api/keys') return true
     if (pathname === '/api/connectors' || pathname.startsWith('/api/connectors/')) return true
@@ -652,13 +652,15 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
       // A guest is not the person: their request leaves no routine behind.
       const no = body.type.startsWith('routine.') && guestOfAgent(engine.db, caller.agent.conversationId, caller.agent.agentId) !== null ? 'person_only'
         : refusedCommand(engine.db, caller.agent, body)
+        // More access than it has itself: the person is asked first.
+        ?? await askPassCommand({ ...engine.kit!, db: engine.db, engine, caller, now: () => (engine.clock ?? Date).now() }, body)
       if (no) return json(req, res, 403, { error: no })
     }
-    if (isObj(body) && body.type === 'project.create' && isObj(body.payload) && typeof body.payload.folder === 'string') {
+    if (isObj(body) && (body.type === 'project.create' || body.type === 'project.update') && isObj(body.payload) && typeof body.payload.folder === 'string') {
       const f = await projectFolder(engine.db, body.payload.folder)
       if ('error' in f) return json(req, res, 200, { receipt: { commandId: String(body.id ?? ''), type: body.type, status: 'rejected', result: null,
         error: { code: f.error, message: f.error }, seq: 0, at: (engine.clock ?? systemClock).now() }, replayed: false })
-      body.payload = { ...body.payload, ...f }
+      body.payload = { ...body.payload, ...(body.type === 'project.create' ? f : { folder: f.folder }) }
     }
     const r = engine.command(body, caller)
     if ('error' in r) return json(req, res, r.error === 'command_id_reused' ? 409 : r.error === 'closing' ? 503 : 400, r)
@@ -974,6 +976,13 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
         const tzOffsetMin = int(url.searchParams.get('tzOffsetMin'), -840, 840, 0)
         if (days == null || tzOffsetMin == null) return json(req, res, 400, { error: 'bad_query' })
         return json(req, res, 200, engine.usage({ days, tzOffsetMin, hourly: url.searchParams.get('hourly') === '1' }))
+      }
+      if (p === '/api/search/messages') {
+        const q = url.searchParams.get('q') ?? ''
+        if (!q.trim() || q.length > MAX.searchQuery) return json(req, res, 400, { error: 'bad_query' })
+        const hits = await searchMessages(engine.db, q, 20, () => res.destroyed)
+        if (res.destroyed) return
+        return json(req, res, 200, { hits: hits.map(({ chatId, chatTitle, n, snippet, find }) => ({ chatId, chatTitle, n, snippet, find })) }, { 'Cache-Control': 'no-store' })
       }
       let parts: string[]
       try {

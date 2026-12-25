@@ -2,9 +2,12 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versões seguem [SemVer](https://semver.org/lang/pt-BR/).
 
-## [Não lançado]
+## [1.1.2] - 2026-12-25
 
-## [1.1.2] - 2026-12-24
+- Segurança: o pedido de um convidado não chega mais ao navegador, ao painel, ao terminal, ao bloco de notas nem aos conectores do dono (inclusive servidores MCP configurados na própria CLI). Notas e cartões do projeto, a IA lê e propõe; o dono aprova.
+- Segurança: uma IA que abre um chat chamando um bot com mais acesso, ou escreve de novo em uma tarefa com mais acesso do que ela, passa pela sua aprovação.
+- Segurança: buscas automáticas, visualizações, worktrees e submódulos do Git nunca rodam programas definidos na configuração local do repositório (mantendo a configuração global/sistema da pessoa e Push/Pull/Commit explícitos).
+- Segurança: cópias de segurança apagam segredos em pasta privada antes de gravar na pasta sincronizada; campos de cartão e Enter que acionam pagar/apagar/enviar sempre pedem aprovação; verificação de pasta de OpenCode e Gemini cobre plugins, comandos, instruções externas e atalhos; correspondência de padrões em `staysHere` roda em tempo linear.
 
 - Compartilhar um projeto na mesma rede ou VPN, sem servidor: **Permitir na minha rede** em **Configurações > Pessoas e aparelhos**, desligado por padrão. O computador de quem compartilha só escuta enquanto a opção está ligada e há algo compartilhado.
 - O link do convite abre uma página que leva ao app, direto no projeto. A página não recebe o código: ele fica depois do `#`.
@@ -19,7 +22,20 @@ Formato inspirado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)
 - Segurança: uma IA não assina uma memória como se fosse a pessoa, nem passa a frente do que a pessoa escreveu. O limite de memórias é por projeto.
 - Bots e tarefas em paralelo: o coordenador pode dar a cada tarefa delegada a própria cópia do projeto, o chat avisa se duas IAs alteram o mesmo arquivo, passos longos ficam numa linha só e apertar **Parar** no coordenador também interrompe as tarefas delegadas.
 - Provedores (Claude, Codex, OpenCode, Antigravity e ACP): novos avisos de limite do Claude (incluindo limite por modelo) e respostas fora de streaming; Codex preserva steers não lidos ao parar, evita texto duplicado após reconexão e ignora janelas de reset vencidas; OpenCode continua trabalhando na compactação, repassa aprovações de subagentes e marca comandos com código de saída diferente de zero; Antigravity/ACP separam parágrafos após pensamentos, mostram falhas/perguntas/planos/uso e avisam limite de passos ou modelo recusado; leitura de protocolo em LF preserva `U+2028`/`U+2029`.
-- Conectores e segurança de terminal: conectores locais via `npx` resolvem o binário no chat, OAuth respeita escopos e `grant_types_supported`, renovação de token tenta de novo após queda de rede e programas plantados na pasta do projeto não substituem comandos reais no terminal.
+- Conectores e segurança de terminal: conectores locais via `npx` resolvem o binário no chat, OAuth respeita escopos e `grant_types_supported`, renovação de token tenta de novo após queda de rede e um comando que a IA roda no terminal do app no Windows não usa mais um programa plantado na pasta do projeto.
+- Ache o que foi dito: o Ctrl+K agora também busca dentro do texto dos chats, com ou sem acento, e abre o chat naquele ponto.
+- A busca de arquivos funciona em projetos muito grandes, pula o que o Git ignora e não segura mais o app enquanto procura.
+- Seus dados mais protegidos: se o banco estragar, o app abre com a cópia boa mais nova e diz qual é; restaurar uma cópia é tudo ou nada; a cópia diária é feita mesmo com o app sempre aberto.
+- O app volta sozinho se o motor parar, e fechar pergunta antes quando uma IA está trabalhando.
+- Um projeto que mudou de pasta pode ser apontado para a nova, ou sair da lista, em Configurações > Projetos.
+- Chats longos mais leves: uma mensagem nova lê só o que a IA ainda não viu, e registros internos antigos não se acumulam mais.
+- A resposta de uma tarefa delegada não se perde mais quando a IA que pediu desiste de esperar, e o coordenador fica sabendo quando uma tarefa falha.
+- Uma tecla digitada na caixa de mensagem nunca aprova um pedido, e uma pergunta da IA espera você parar de digitar.
+- O chat fica onde você está lendo enquanto a IA escreve e quando mensagens antigas carregam.
+- Cada conta mantém o próprio uso. Trocar de conta ou entrar de novo vale a partir da próxima mensagem, e as mensagens em espera saem quando o limite acaba.
+- Em um projeto dentro de um repositório maior, os arquivos abrem e salvam no lugar certo. Juntar um pull request para se ele mudou depois que você viu.
+- As respostas sobrevivem a um disco cheio e ao fechar do app.
+- Segurança: pagar, enviar ou apagar em uma página sempre pergunta. Uma IA que passa trabalho para outra com mais acesso pergunta a você antes. Abrir uma pasta não roda mais programas citados na configuração do Git dela, e a pergunta sobre a pasta também vale para OpenCode e Gemini.
 
 ## [1.1.1] - 2026-12-23
 

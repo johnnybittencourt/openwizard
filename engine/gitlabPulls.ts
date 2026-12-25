@@ -350,15 +350,24 @@ async function rebase(c: RouteCtx, repo: string, number: number): Promise<Ok | F
   return { ok: false, error: 'other', text: 'The rebase is still running on GitLab.' }
 }
 
-export async function glAct(c: RouteCtx, repo: string, number: number, action: PullAction, b: { mergeMethod: MergeMethod | null; updateMethod: unknown }, d: () => Promise<Out<PullDetail>>): Promise<Ok | Fail> {
+export async function glAct(c: RouteCtx, repo: string, number: number, action: PullAction, b: { mergeMethod: MergeMethod | null; updateMethod: unknown; headSha?: string | null }, d: () => Promise<Out<PullDetail>>): Promise<Ok | Fail> {
   const url = mr(repo, number)
   switch (action) {
     case 'merge':
     case 'enable-auto-merge': {
-      if (b.mergeMethod === 'rebase') { const r = await rebase(c, repo, number); if (!r.ok) return r }
-      const m = await current(c, repo, number)
-      if (!m.ok) return m
-      return done(await api(c, repo, 'PUT', `${url}/merge`, { ...(str(m.v.sha) ? { sha: str(m.v.sha) } : {}), ...(b.mergeMethod === 'squash' ? { squash: true } : {}), ...(action === 'enable-auto-merge' ? { merge_when_pipeline_succeeds: true } : {}) }, { timeoutMs: 60_000 }))
+      const before = await current(c, repo, number)
+      if (!before.ok) return before
+      const curSha = str(before.v.sha)
+      if (b.headSha && curSha && curSha.toLowerCase() !== b.headSha.toLowerCase()) return { ok: false, error: 'changed', text: '' }
+      let sha = b.headSha ?? curSha
+      if (b.mergeMethod === 'rebase') {
+        const r = await rebase(c, repo, number)
+        if (!r.ok) return r
+        const after = await current(c, repo, number)
+        if (!after.ok) return after
+        sha = str(after.v.sha)
+      }
+      return done(await api(c, repo, 'PUT', `${url}/merge`, { ...(sha ? { sha } : {}), ...(b.mergeMethod === 'squash' ? { squash: true } : {}), ...(action === 'enable-auto-merge' ? { merge_when_pipeline_succeeds: true } : {}) }, { timeoutMs: 60_000 }))
     }
     case 'disable-auto-merge': return done(await api(c, repo, 'POST', `${url}/cancel_merge_when_pipeline_succeeds`))
     case 'ready':

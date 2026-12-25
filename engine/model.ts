@@ -52,6 +52,7 @@ export type ProviderEvent =
       denied?: true; input?: unknown; output?: string }
   | { t: 'request'; id: string; kind: AttentionKind; summary: string; options?: string[]; detail?: unknown; toolId?: string
       questions?: QuestionView[] /* kind 'question': normalized, capped by MAX; stored as detail.questions */ }
+  | { t: 'requestGone'; id: string } // the provider withdrew a request before any answer
   | { t: 'todos'; items: TodoView[] } // the agent's task list, whole (<= MAX.todos)
   | { t: 'steerRefused'; deliveryIds: string[] } // the provider dropped a native steer it had accepted
   | { t: 'interruptAck' }
@@ -77,10 +78,11 @@ export type OpenOpts = { sessionRowId: string; nativeId?: string; started: boole
   attachDir?: string /* <dataDir>/attachments/<conversation>: the agent may read files there */
   plan?: true /* spawned for a plan turn */
   introPending?: true /* a started session whose messages so far were all /commands: systemPrompt never went with one */
-  untrusted?: true /* Claude: the person has not trusted this folder's own settings (engine/trust.ts) */
+  untrusted?: true /* Claude, OpenCode, Gemini: the person has not trusted this folder's own settings (engine/trust.ts) */
   promptDir?: string /* private folder for the system prompt as a file, out of the argv any user of the machine may list */
   lent?: true /* another person's machine drives this session (engine/peer.ts): no tool that acts or reads; only adapters with `lends` */
-  mcp?: McpServer[] /* our own tools (routines…): the only MCP servers an agent gets */ }
+  mcp?: McpServer[] /* our own tools (routines…) and the person's connectors: the only MCP servers an agent gets */
+  guest?: true /* opened for a share guest's request, without the owner's connectors: a process of its own */ }
 /** An MCP server handed to a CLI: stdio (command/args/env) or remote HTTP (url/headers). */
 /** A URL, a command, or both (our own tools): the URL wins where the agent can reach one. */
 export type McpServer = { name: string; command?: string; args?: string[]; env?: Record<string, string>; url?: string; headers?: Record<string, string>
@@ -144,10 +146,14 @@ export type Command = { id: string } & (
   | { type: 'conversation.read'; payload: { conversationId: string; n: number } }
   | { type: 'project.create'; payload: { projectId: string } & ({ name: string; conversationId: string; folder?: undefined } /* the conversation's folder */
     | { folder: string; name?: string; conversationId?: undefined } /* an existing folder; the API checks it and names the project after it */) }
+  | { type: 'project.update'; payload: { projectId: string; folder?: string /* the project's new place, checked by the API; nothing on disk moves */
+    archived?: boolean /* off the list; nothing is deleted */ } }
   | { type: 'project.team'; payload: { projectId: string; team: TeamConfig | null /* null = inherit personal default */
     conversationId?: string /* writes a botAdded/botRemoved notice there */ } }
   | { type: 'team.update'; payload: { team: TeamConfig | null /* personal default team; null = clear */ } }
   | { type: 'turn.stop'; payload: { turnId: string } }
+  | { type: 'task.stop'; payload: { conversationId: string } } // a sub-chat and the tasks below it, with no report to who asked
+  | { type: 'task.release'; payload: { conversationId: string; messageId: string } } // the tool call that waited for this message's answer is gone
   | { type: 'delivery.cancel'; payload: { deliveryId: string; batchId?: string /* also hides its message; delivery.restore undoes */ } }
   | { type: 'delivery.edit'; payload: { deliveryId: string; editing?: boolean; text?: string } }
   | { type: 'delivery.move'; payload: { deliveryId: string; beforeId: string | null /* null = last */ } }
@@ -282,7 +288,7 @@ export type HandoffMeta = { sessionId: string; ns: number[]; omitted: number; by
 export type SentRecord = { deliveryIds: string[]; seenN: number; handoff?: { text: string; meta: HandoffMeta }; botHash?: string }
 
 export interface Facts { // each call = one transaction
-  claimStart(effectId: number): { turnId: string; open: OpenOpts; input: TurnInput; sent: SentRecord } | null
+  claimStart(effectId: number): { turnId: string; open: OpenOpts; input: TurnInput; sent: SentRecord; account?: string | null /* the login it runs on; null = the default one */ } | null
   markSent(turnId: string, s: SentRecord): boolean // sends + handoff + seen_n; false => PK hit, never write
   effectDone(effectId: number, error?: Failure): void
   wake(sessionRowId: string, what?: string): string | null // a turn for a run nobody asked for (ProviderEvent 'wake'); null: nobody may hear it (stopped, archived)
@@ -294,9 +300,10 @@ export interface Facts { // each call = one transaction
   retract?(turnId: string, text: string): void // removes an abandoned streamed draft suffix before a retried reply
   tool(turnId: string, e: Extract<ProviderEvent, { t: 'tool' }>): void
   request(turnId: string, e: Extract<ProviderEvent, { t: 'request' }>): string // attention id
+  requestGone(turnId: string, id: string): void // closes its card, if still open; the provider waits for no answer
   answeredAhead(turnId: string, asked: { summary: string; detail?: unknown }): boolean // an approval the person need not see (ADR-058)
   usage(turnId: string, u: Usage, cumulative: boolean): void
-  limits(provider: ProviderId, windows: LimitWindow[]): void // kept in memory; provider.changed tells the UI
+  limits(provider: ProviderId, windows: LimitWindow[], accountId?: string | null): void // of that login (null = the default one); kept in memory, an event tells the UI
   ended(turnId: string, e: { outcome: 'completed' | 'interrupted' | 'failed'; failure?: Failure; reason?: TurnEndReason
     permissionDenials?: number; notice?: Notice; summary?: string }): void
   lost(turnId: string, e: { stderrTail: string; reason: 'exit' | 'ack_timeout' | 'killed' }): void // -> onLost
@@ -363,7 +370,7 @@ export const MS = {
 // --- the engine ----------------------------------------------------------------------------------
 
 export type LiveSession = { state: 'opening' | 'idle' | 'busy' | 'closing'; provider: ProviderId; lane: string
-  session?: ProviderSession; turnId?: string }
+  session?: ProviderSession; turnId?: string; account?: string | null }
 export type EngineOpts = { dataDir: string; clock?: Clock; env?: NodeJS.ProcessEnv
   bins?: Partial<Record<ProviderId | 'git' | 'gh' | 'glab', Bin>> /* tests inject; git absent = findCli; gh and glab absent (with bins) = none */
   sleepGapMs?: number /* default 30_000 */; settings?: Partial<Settings>

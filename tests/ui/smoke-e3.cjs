@@ -655,7 +655,7 @@ app.whenReady().then(async () => {
         const typeIn = (more) => runBrowserCdp(view, { id: 'x', conversationId: 'c', op: 'type', ref: resumo.ref, text: 'segredo', ...more })
         await view.executeJavaScript(`(document.getElementById('resumo').type = 'password', 0)`)
         const blind = await typeIn({})
-        ok(!blind.ok && /^password_field/.test(blind.error), `senha sem perguntar: ${JSON.stringify(blind)}`)
+        ok(!blind.ok && /^sensitive:password/.test(blind.error), `senha sem perguntar: ${JSON.stringify(blind)}`)
         ok((await typeIn({ sensitive: 'password' })).ok, 'senha aprovada não foi digitada')
         // Nor letter by letter: with the cursor in it, a key that writes and a paste stop; Tab and Enter still work.
         const secret = () => view.executeJavaScript(`document.getElementById('resumo').value`)
@@ -663,7 +663,7 @@ app.whenReady().then(async () => {
         for (const key of ['x', 'Space', 'Ctrl+V', 'Shift+Insert']) {
           await view.executeJavaScript(`(document.getElementById('resumo').focus(), 0)`)
           const r = await runBrowserCdp(view, { op: 'key', key })
-          ok(!r.ok && /^password_field/.test(r.error), `tecla ${key} na senha: ${JSON.stringify(r)}`)
+          ok(!r.ok && /^sensitive:password/.test(r.error), `tecla ${key} na senha: ${JSON.stringify(r)}`)
         }
         ok((await secret()) === before, 'uma tecla entrou no campo de senha')
         ok((await runBrowserCdp(view, { op: 'key', key: 'Tab' })).ok, 'Tab no campo de senha')

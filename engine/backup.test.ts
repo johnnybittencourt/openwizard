@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { backupAtStart, backupIfDue, backupRoot, createBackup, freshBackup, listBackups, pendingRestore, stageRestore, writeBackupSettings } from './backup.js'
+import { backupAtStart, backupIfDue, backupRoot, createBackup, freshBackup, listBackups, pendingRestore, stageRestore, writeBackupSettings, replaceDamaged } from './backup.js'
 
 test('backup: a copy leaves keys, logins and the database\'s secrets out; a staged restore applies at the next start after a safety copy; old copies are pruned', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-'))
@@ -95,7 +96,7 @@ test('backup: a copy leaves keys, logins and the database\'s secrets out; a stag
     assert.equal(await backupIfDue({ src, dataDir: src.data, appVersion: '1.0.0', now: at(3) }), undefined)
     const next = await backupIfDue({ src, dataDir: src.data, appVersion: '1.0.0', now: new Date(2026, 10, 27, 10, 0, 0) })
     assert.equal(next?.reason, 'daily')
-    assert.deepEqual(listBackups(root).map((b) => b.reason), ['daily', 'before-restore'])
+    assert.deepEqual(listBackups(root).map((b) => b.reason), ['daily', 'before-restore', 'manual'], 'the middle one is the other computer\'s (same second)')
     // No copy yet, but there is data: the first start makes one, or the update before any daily copy has no way back.
     const none = path.join(dir, 'sem-copias')
     writeBackupSettings(src.data, { enabled: true, folder: none, keep: 2 })
@@ -190,4 +191,215 @@ test('backup: a folder inside what is copied would copy itself until the disk is
   const fallback = path.join(dir, 'backups')
   for (const bad of [src.brain, path.join(src.brain, 'bk'), path.join(src.data, 'attachments', 'bk')]) assert.equal(rootFor(bad), fallback, bad)
   for (const ok of [path.join(dir, 'brain-copias'), path.join(src.data, 'copias')]) assert.equal(rootFor(ok), ok)
+})
+
+/** A data folder with one chat database ('antes' in its copy, 'hoje' now), an attachment and a note. */
+async function home(t: test.TestContext) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const src = { data: path.join(dir, 'data'), brain: path.join(dir, 'brain') }
+  const root = path.join(dir, 'copias')
+  const file = path.join(src.data, 'engine.db')
+  const sql = (q: string) => {
+    const db = new DatabaseSync(file)
+    try { db.exec(q) } finally { db.close() }
+  }
+  const put = (v: string) => {
+    fs.writeFileSync(path.join(src.data, 'attachments', 'a.txt'), v)
+    fs.writeFileSync(path.join(src.brain, 'nota.md'), v)
+  }
+  const now = () => {
+    const db = new DatabaseSync(file)
+    const one = (q: string) => Object.values(db.prepare(q).get() ?? {})[0]
+    try {
+      return [one('SELECT v FROM t'), one('SELECT value FROM kv'), one('SELECT webhook_token FROM routines'),
+        fs.readFileSync(path.join(src.data, 'attachments', 'a.txt'), 'utf8'), fs.readFileSync(path.join(src.brain, 'nota.md'), 'utf8')]
+    } finally {
+      db.close()
+    }
+  }
+  const at = (s: number) => new Date(2026, 10, 26, 9, 0, s)
+  fs.mkdirSync(path.join(src.data, 'attachments'), { recursive: true })
+  fs.mkdirSync(src.brain)
+  sql(`PRAGMA journal_mode = WAL; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('antes'); CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);
+    INSERT INTO kv VALUES ('relay.identity', 'eu'); CREATE TABLE routines (id TEXT, webhook_token TEXT, notify TEXT); INSERT INTO routines VALUES ('r', 'wh', NULL)`)
+  put('antes')
+  writeBackupSettings(src.data, { enabled: true, folder: root, keep: 7 })
+  const copy = await createBackup({ src, root, appVersion: '1', reason: 'manual', now: at(1), keep: 7 })
+  sql(`UPDATE t SET v = 'hoje'`)
+  put('hoje')
+  const start = (s: number) => backupAtStart({ src, dataDir: src.data, appVersion: '1', now: at(s) })
+  const left = () => [...fs.readdirSync(src.data), ...fs.readdirSync(dir)].filter((f) => /\.restore-|restore-pending/.test(f))
+  return { src, root, file, copy, start, now, left, at, sql }
+}
+
+test('a restore that fails changes nothing, wherever it fails; it is tried once', async (t) => {
+  const h = await home(t)
+  const { cpSync, renameSync } = fs
+  const full = () => { throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }) }
+  for (const [i, where] of ['copying', 'the last rename'].entries()) {
+    stageRestore(h.src.data, h.root, h.copy.name)
+    const m = where === 'copying'
+      ? t.mock.method(fs, 'cpSync', (a: string, b: string, o?: fs.CopySyncOptions) => (a.includes('attachments') ? full() : cpSync(a, b, o)))
+      : t.mock.method(fs, 'renameSync', (a: string, b: string) => (b === h.src.brain && a.endsWith('.restore-new') ? full() : renameSync(a, b)))
+    assert.deepEqual(await h.start(2 + i), { error: 'ENOSPC' }, where)
+    m.mock.restore()
+    assert.deepEqual([h.now(), h.left()], [['hoje', 'eu', 'wh', 'hoje', 'hoje'], []], where)
+  }
+})
+
+test('the power goes in the middle of a restore: the next start puts all back and does it whole', async (t) => {
+  const h = await home(t)
+  stageRestore(h.src.data, h.root, h.copy.name)
+  const { renameSync } = fs
+  let n = 0
+  // From the fifth rename on nothing works, as if the computer were off: not even putting back.
+  const m = t.mock.method(fs, 'renameSync', (a: string, b: string) => {
+    if (/[\\/]copias[\\/]/.test(b)) return renameSync(a, b)
+    if (++n > 4) throw new Error('off')
+    renameSync(a, b)
+  })
+  await assert.rejects(h.start(2), /off/)
+  m.mock.restore()
+  assert.ok(h.left().some((f) => f.endsWith('.restore-old')))
+  assert.deepEqual(await h.start(3), { restored: h.copy.name })
+  assert.deepEqual([h.now(), h.left()], [['antes', 'eu', 'wh', 'antes', 'antes'], []])
+  // Left over after a finished one (another program held it): never mistaken for a cut one.
+  fs.writeFileSync(`${h.file}.restore-old`, 'velho')
+  stageRestore(h.src.data, h.root, h.copy.name)
+  assert.deepEqual(await h.start(4), { restored: h.copy.name })
+  assert.deepEqual([h.now()[0], h.left()], ['antes', []])
+})
+
+test('a staged restore goes on over a damaged database, which is kept whole', async (t) => {
+  const h = await home(t)
+  fs.writeFileSync(h.file, Buffer.alloc(8192, 7))
+  stageRestore(h.src.data, h.root, h.copy.name)
+  assert.deepEqual(await h.start(2), { restored: h.copy.name })
+  assert.equal(h.now()[0], 'antes')
+  const kept = fs.readdirSync(h.src.data).filter((f) => /^engine\.db\.damaged-[^-]+-[^-]+-[^-]+$/.test(f))
+  assert.deepEqual(kept.map((f) => fs.readFileSync(path.join(h.src.data, f))[0]), [7])
+})
+
+test('in a folder two computers use, the other one\'s copies stop none of ours and are never removed', async (t) => {
+  const h = await home(t)
+  const other = '2026-11-26_235959'
+  fs.cpSync(path.join(h.root, h.copy.name), path.join(h.root, other), { recursive: true })
+  fs.writeFileSync(path.join(h.root, other, 'backup.json'), JSON.stringify({ ...h.copy, name: other, createdAt: h.at(0).getTime() + 15 * 3600_000, appVersion: '2', machine: 'outro' }))
+  writeBackupSettings(h.src.data, { enabled: true, folder: h.root, keep: 1 })
+  const o = { src: h.src, dataDir: h.src.data }
+  assert.equal(await backupIfDue({ ...o, appVersion: '1', now: h.at(3600) }), undefined, 'ours is an hour old')
+  assert.equal((await backupIfDue({ ...o, appVersion: '1', now: h.at(25 * 3600) }))?.reason, 'daily')
+  await backupAtStart({ ...o, appVersion: '2', now: h.at(26 * 3600) })
+  assert.deepEqual(listBackups(h.root).map((b) => [b.reason, b.machine === 'outro']), [['before-update', false], ['manual', true]])
+})
+
+test('the power goes while a damaged database is replaced: the next start does it again, never opening an empty one', async (t) => {
+  const h = await home(t)
+  fs.writeFileSync(h.file, Buffer.alloc(8192, 7))
+  fs.writeFileSync(path.join(h.src.data, 'machine-id'), '') // cut while it was written: a new one, not none
+  const { renameSync } = fs
+  let n = 0
+  const m = t.mock.method(fs, 'renameSync', (a: string, b: string) => {
+    if (++n > 1) throw new Error('off')
+    renameSync(a, b)
+  })
+  const replace = (s: number) => replaceDamaged({ src: h.src, dataDir: h.src.data, now: h.at(s) })
+  // The copy is from before copies had a computer's name.
+  const file = path.join(h.root, h.copy.name, 'backup.json')
+  fs.writeFileSync(file, JSON.stringify({ ...h.copy, machine: undefined }))
+  assert.throws(() => replace(2), /off/)
+  m.mock.restore()
+  assert.ok(!fs.existsSync(h.file))
+  await h.start(3)
+  assert.equal(fs.readFileSync(h.file)[0], 7, 'the damaged file is back')
+  assert.equal(replace(4), h.copy.createdAt)
+  assert.deepEqual([h.now()[0], h.left()], ['antes', []])
+  assert.ok(fs.readFileSync(path.join(h.src.data, 'machine-id'), 'utf8'))
+})
+
+test('undoing a cut restore never takes a leftover of an older one for what is live', async (t) => {
+  const h = await home(t)
+  fs.rmSync(path.join(h.root, h.copy.name, 'brain'), { recursive: true }) // a copy without notes
+  const old = `${h.src.brain}.restore-old`
+  fs.mkdirSync(old)
+  fs.writeFileSync(path.join(old, 'nota.md'), 'velha')
+  stageRestore(h.src.data, h.root, h.copy.name)
+  const { renameSync, rmSync } = fs
+  let held = 1, n = 0 // the first clean-up finds it held by another program
+  const rm = t.mock.method(fs, 'rmSync', (f: string, o?: fs.RmOptions) => {
+    if (f === old && held-- > 0) throw new Error('EBUSY')
+    rmSync(f, o)
+  })
+  const mv = t.mock.method(fs, 'renameSync', (a: string, b: string) => {
+    if (/[\\/]copias[\\/]/.test(b)) return renameSync(a, b)
+    if (++n > 1) throw new Error('off')
+    renameSync(a, b)
+  })
+  await assert.rejects(h.start(2), /off/)
+  rm.mock.restore()
+  mv.mock.restore()
+  await h.start(3)
+  assert.deepEqual([h.now()[0], h.now()[4]], ['antes', 'hoje'])
+})
+
+/** An installation whose database holds one secret, and what a sync program would find in the backup folder meanwhile. */
+function secretHome(t: test.TestContext) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-'))
+  const src = { data: path.join(dir, 'data'), brain: path.join(dir, 'brain') }, root = path.join(dir, 'sincronizada')
+  fs.mkdirSync(src.data)
+  const db = new DatabaseSync(path.join(src.data, 'engine.db'))
+  db.exec(`PRAGMA journal_mode = WAL; CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT); INSERT INTO kv VALUES ('relay.identity', 'identidade-secreta'), ('settings', 'fica')`)
+  t.after(() => {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
+  const files = (d: string): string[] => fs.existsSync(d) ? fs.readdirSync(d, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.join(e.parentPath, e.name)) : []
+  const leaked = () => files(root).some((f) => { try { return fs.readFileSync(f).includes('identidade-secreta') } catch { return false } })
+  const make = (s = 1) => createBackup({ src, root, appVersion: '1', reason: 'manual', now: new Date(2026, 10, 26, 9, 0, s), keep: 7 })
+  const left = () => [...fs.readdirSync(src.data).filter((n) => !/^(?:engine\.db(?:-wal|-shm)?|machine-id|backup-settings\.json)$/.test(n)), ...(fs.existsSync(root) ? fs.readdirSync(root).filter((n) => n.startsWith('.')) : [])]
+  return { src, root, db, leaked, make, left }
+}
+
+test('the backup folder never holds a secret, not even while the copy is made, and nothing is left beside the live data', async (t) => {
+  const h = secretHome(t)
+  let going = true, seen = false
+  const watch = () => { seen ||= h.leaked(); if (going) setImmediate(watch) }
+  watch()
+  const made = await h.make().finally(() => (going = false))
+  assert.equal(seen, false)
+  assert.deepEqual(h.left(), [])
+  const copy = new DatabaseSync(path.join(h.root, made.name, 'data', 'engine.db'), { readOnly: true })
+  assert.deepEqual(copy.prepare('SELECT key, value FROM kv').all().map((r) => ({ ...r })), [{ key: 'settings', value: 'fica' }])
+  copy.close()
+  // A secret that cannot be taken out: no copy, instead of one that has it.
+  h.db.exec(`CREATE TRIGGER t BEFORE DELETE ON kv BEGIN SELECT RAISE(ABORT, 'no'); END`)
+  await assert.rejects(h.make(2))
+  assert.equal(listBackups(h.root).length, 1)
+  assert.deepEqual(h.left(), [])
+})
+
+test('what a killed copy left beside the live data goes at the next start, even with copies off; one another engine is making stays', async (t) => {
+  const h = secretHome(t)
+  writeBackupSettings(h.src.data, { enabled: false, folder: h.root, keep: 7 })
+  const dead = spawnSync(process.execPath, ['-v']).pid
+  for (const pid of [dead, process.pid, process.ppid]) {
+    fs.mkdirSync(path.join(h.src.data, `.backup-tmp-${pid}-x`))
+    fs.writeFileSync(path.join(h.src.data, `.backup-tmp-${pid}-x`, 'engine.db'), 'identidade-secreta')
+  }
+  assert.deepEqual(await backupAtStart({ src: h.src, dataDir: h.src.data, appVersion: '1', now: new Date() }), {})
+  assert.deepEqual(h.left(), [`.backup-tmp-${process.ppid}-x`])
+  // A day later that number is just some other program's.
+  const old = new Date(Date.now() - 25 * 3_600_000)
+  fs.utimesSync(path.join(h.src.data, `.backup-tmp-${process.ppid}-x`), old, old)
+  await backupAtStart({ src: h.src, dataDir: h.src.data, appVersion: '1', now: new Date() })
+  assert.deepEqual(h.left(), [])
+})
+
+test('little room beside the live data: no copy is begun, and it says the disk is full', async (t) => {
+  const h = secretHome(t)
+  t.mock.method(fs, 'statfsSync', () => ({ bavail: 1, bsize: 4096 }))
+  await assert.rejects(h.make(), { code: 'ENOSPC' })
+  assert.deepEqual(h.left(), [])
+  assert.equal(h.db.prepare('SELECT count(*) n FROM kv').get()!.n, 2)
 })

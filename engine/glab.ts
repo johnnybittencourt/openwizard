@@ -7,7 +7,7 @@ import type { Bin } from './model.js'
 import { findCli } from './procs.js'
 import { knownSecrets } from './redact.js'
 
-export type FailCode = 'gh_missing' | 'gh_login' | 'glab_missing' | 'glab_login' | 'not_found' | 'forbidden' | 'rate_limited' | 'too_large' | 'other'
+export type FailCode = 'gh_missing' | 'gh_login' | 'glab_missing' | 'glab_login' | 'not_found' | 'forbidden' | 'rate_limited' | 'too_large' | 'changed' | 'other'
 export type Fail = { ok: false; error: FailCode; text: string }
 
 export type Glab = { bin: Bin | null; cwd: string }
@@ -21,6 +21,7 @@ export function glabError(code: number, err: string): Fail {
   const text = tail(err)
   if (code === -1 && !/timeout/.test(err)) return { ok: false, error: 'glab_missing', text }
   if (/glab auth login|invalid_grant|not authenticated|401 Unauthorized|no token found|HTTP 401/i.test(err)) return { ok: false, error: 'glab_login', text }
+  if (/SHA does not match HEAD|sha_mismatch/i.test(err)) return { ok: false, error: 'changed', text } // first: the SHA it prints may contain 404, 403 or 429
   if (/rate.?limit|429/i.test(err)) return { ok: false, error: 'rate_limited', text }
   if (/404|not found/i.test(err)) return { ok: false, error: 'not_found', text }
   if (/403|forbidden|insufficient_scope/i.test(err)) return { ok: false, error: 'forbidden', text }

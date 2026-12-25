@@ -101,6 +101,7 @@ test('gh failures become the refusal code the screen has a text for', () => {
   assert.equal(ghError(1, 'gh: Resource not accessible by integration (HTTP 403)').error, 'forbidden')
   assert.equal(ghError(1, 'API rate limit exceeded').error, 'rate_limited')
   assert.equal(ghError(1, 'gh: diff exceeded the maximum number of lines (HTTP 406)').error, 'too_large')
+  assert.equal(ghError(1, 'GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)').error, 'changed')
 })
 
 test('the sync keeps what the host said about a linked PR, reads it again only when due, and never touches a merged one', async () => {
@@ -170,6 +171,16 @@ test('routes: the list asks one search per repository group; a refusal from gh i
   assert.match(gh.stdin().at(-1)!, /removeReaction/)
   assert.equal((await call('POST', '/api/pulls/reaction', { repo: 'acme/site', number: 7, content: 'eyes', reacted: true })).status, 400, 'GitHub reacts to an id')
   assert.equal((await call('POST', '/api/pulls/action', { repo: 'acme/site', number: 7, action: 'rm -rf' })).status, 400)
+  // A merge names the commit the person saw; without one it goes as before, and a malformed one never reaches gh.
+  const merges = () => fs.readFileSync(path.join(dir, 'argv.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => (JSON.parse(l) as { argv: string[] }).argv).filter((a) => a[1] === 'merge')
+  const merge = (action: string, headSha?: unknown) => call('POST', '/api/pulls/action', { repo: 'acme/site', number: 7, action, mergeMethod: 'squash', headSha })
+  const sha = 'a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5'
+  await merge('merge', sha)
+  await merge('enable-auto-merge', sha)
+  await merge('merge', null)
+  assert.deepEqual(merges().map((a) => a.slice(5)), [['--squash', '--match-head-commit', sha], ['--auto', '--squash', '--match-head-commit', sha], ['--squash']])
+  for (const x of ['abc1234', '--admin', 7]) assert.equal((await merge('merge', x)).status, 400)
+  assert.equal(merges().length, 3)
   assert.equal((await call('GET', '/api/pulls/patch?repo=acme/site&number=7&commit=--help')).status, 400)
   const off = { ...c, bins: { gh: null } } as unknown as RouteCtx
   const down = await pullRoutes.find((r) => r.path.test('/api/pulls/detail'))!.run(off, null as never, new URL('http://x/api/pulls/detail?repo=a/b&number=1'), /./.exec('x')!)

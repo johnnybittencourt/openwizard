@@ -251,7 +251,7 @@ export function acp(spec: AcpSpec): ProviderAdapter {
       let sessionId = ''
       let active: { turnId: string; cancelled?: boolean; next?: string /* the person's words ACP's answer had no room for: the turn's next prompt */
         failed?: string /* its own failure notice */; ctx?: { used: number; size?: number }
-        sep?: boolean; wrote?: boolean; refused?: boolean; followUpSent?: boolean } | null = null
+        sep?: boolean; wrote?: boolean } | null = null
       let configOptions: unknown[] = []
       let sessionModels: AcpSessionSetup['models']
       const thinkingLevels = new Map<string, AcpConfigOption | null>()
@@ -453,7 +453,7 @@ export function acp(spec: AcpSpec): ProviderAdapter {
 
       return {
         pid: peer.p.pid,
-        spawned: { model: o.model, level: o.level, effort: o.effort },
+        spawned: { model: o.model, level: o.level, effort: o.effort, ...(o.untrusted && { untrusted: true as const }) },
         async send(i) {
           if (i.effort && i.effort !== appliedEffort) await applyEffort(i.effort, i.model ?? o.model)
           const me: NonNullable<typeof active> = (active = { turnId: i.turnId })
@@ -510,13 +510,14 @@ export function acp(spec: AcpSpec): ProviderAdapter {
 }
 
 const GEMINI_MODE: Record<Level, string> = { ask: 'default', edits: 'auto_edit', full: 'yolo' }
-export const geminiArgs = (o: Pick<OpenOpts, 'model' | 'level'>): string[] =>
-  // An untrusted folder silently drops auto_edit/yolo back to default: trust it for this session when the level needs it.
-  ['--acp', ...(o.model ? ['-m', o.model] : []), '--approval-mode', GEMINI_MODE[o.level], ...(o.level === 'ask' ? [] : ['--skip-trust'])]
+export const geminiArgs = (o: Pick<OpenOpts, 'model' | 'level' | 'untrusted'>): string[] =>
+  // An untrusted folder silently drops auto_edit/yolo back to default: trust it for this session when the level needs it,
+  // unless the person was not asked yet about what the folder brings (engine/trust.ts): then it asks before acting and loads none of it.
+  ['--acp', ...(o.model ? ['-m', o.model] : []), '--approval-mode', GEMINI_MODE[o.level], ...(o.level === 'ask' || o.untrusted ? [] : ['--skip-trust'])]
 
 // Verified on 04/11 with real recordings (gemini-acp-turn, -load, -cancel, -permission); resume follows loadSession at open.
 export const gemini = acp({ id: 'gemini', args: geminiArgs, caps: { verified: true, resume: true, steer: 'restart',
-  interruptAck: false, approvals: true, compact: 'handoff', usage: 'per_turn', effort: true, process: 'per_lane', respawnOn: ['model', 'level'],
+  interruptAck: false, approvals: true, compact: 'handoff', usage: 'per_turn', effort: true, process: 'per_lane', respawnOn: ['model', 'level', 'untrusted'],
   plan: false, questions: false } })
 
 // ACP CLIs launched the way their official docs start them. verified: false until a real recording exists here;

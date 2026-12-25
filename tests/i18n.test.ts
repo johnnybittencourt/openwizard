@@ -96,7 +96,7 @@ test('the engine speaks through the catalogs: no sentence in Portuguese in its c
 
 test('every refusal and HTTP code has a text that says what to do', () => {
   const codes = ['not_found', 'busy', 'name_required', 'in_project', 'attachment_missing', 'image_too_large', 'disk_full',
-    'too_long', 'empty', 'archived', 'agent_archived', 'agent_not_found', 'exists', 'bad_id', 'bad_cwd', 'cwd_unavailable',
+    'too_long', 'empty', 'archived', 'agent_archived', 'agent_not_found', 'exists', 'bad_id', 'bad_cwd', 'cwd_unavailable', 'project_folder_missing', 'folder_taken',
     'message_id_taken', 'not_resendable', 'already_resent', 'expired', 'not_pending', 'not_queued', 'bad_name', 'too_large', 'missing',
     '400', '401', '409', '411', '413', '503', 'fallback',
     // E3 commands and routes

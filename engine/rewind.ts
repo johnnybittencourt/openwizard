@@ -93,7 +93,7 @@ export async function bytesFor(git: Git, db: Db, repo: Repo, commit: string, p: 
 }
 
 type Turn = { id: string; conversation_id: string; created_at: number; rowid: number; cwd: string }
-type Analysis = { turn: Turn; repo: Repo | null; rows: Checkpoint[]; A: string[]; before: Map<string, Entry>; afterIds: Map<string, string | null>
+type Analysis = { turn: Turn; repo: Repo | null; rows: Checkpoint[]; A: string[]; before: Map<string, Entry>; now: Map<string, string | null>[]
   notTracked: NotTracked[]; blockers: Blocker[] }
 
 /** Which of `paths` Git ignored under the rules of `tree`: its .gitignore files, written to a temp folder, plus info/exclude
@@ -130,7 +130,7 @@ export async function analyze(db: Db, git: Git, turnId: string): Promise<Analysi
   if (!turn) throw new Error('no turn')
   const U = many<{ id: string }>(db, `SELECT id FROM turns WHERE conversation_id = ? AND kind <> 'compact' AND rowid >= ? ORDER BY rowid`, turn.conversation_id, turn.rowid)
   const rows = U.map((u) => cpRow(db, u.id))
-  const a: Analysis = { turn, repo: null, rows: [], A: [], before: new Map(), afterIds: new Map(), notTracked: [], blockers: [] }
+  const a: Analysis = { turn, repo: null, rows: [], A: [], before: new Map(), now: [], notTracked: [], blockers: [] }
   // From the previous app: its snapshots also hold what the person changed between two turns, so going back could lose it.
   if (rows.some((r) => r?.skip === 'imported')) return { ...a, blockers: [{ path: '', why: 'imported' }] }
   const bad = rows.find((r) => !r || r.state !== 'ok' || !r.before || !r.after)
@@ -213,10 +213,10 @@ export async function analyze(db: Db, git: Git, turnId: string): Promise<Analysi
   }
 
   // changed_after: what is on disk now vs what the last rewound turn left.
-  const cur = await currentIds(git, repo, A)
+  // A restore point holds the bytes as they are for a file whose filter was off (gitexec.ts filtersOff), else as Git stores them.
+  res.now = [await currentIds(git, repo, A), await currentIds(git, repo, A, true)]
   const afterIds = new Map(A.map((p) => [p, after.get(p)?.blob ?? null]))
-  res.afterIds = afterIds
-  block('changed_after', A.filter((p) => cur.get(p) !== afterIds.get(p) && !lstat(path.join(root, p))?.isDirectory()))
+  block('changed_after', A.filter((p) => !res.now.some((ids) => ids.get(p) === afterIds.get(p)) && !lstat(path.join(root, p))?.isDirectory()))
 
   const others = many<{ id: string; root: string }>(db, `SELECT t.id, cp.root FROM turns t JOIN checkpoints cp ON cp.turn_id = t.id
     WHERE t.conversation_id <> ? AND (t.ended_at >= ? OR t.state IN (${[...ACTIVE_TURN].map((s) => `'${s}'`).join(',')}))`, turn.conversation_id, turn.created_at)
@@ -357,7 +357,7 @@ export function createRewinder(d: { db: Db; facts: RewindFacts; git: Git; io?: I
     if (!cap.reused && cap.raw.length) facts.cpRaw(cap.commit, cap.raw)
     // The backup must hold every path exactly as checked (an ignore rule added since would leave one out).
     const backup = await treeMap(git, repo, cap.commit)
-    const lost = a.A.filter((p) => (backup.get(p)?.blob ?? null) !== a.afterIds.get(p))
+    const lost = a.A.filter((p) => !a.now.some((ids) => ids.get(p) === (backup.get(p)?.blob ?? null)))
     if (lost.length) return facts.rewindSet(row.batch_id, { state: 'refused', error: { code: 'changed_after', paths: lost } })
     failpoint('cp.after_backup')
     const targets = targetsOf(a.before, a.A)

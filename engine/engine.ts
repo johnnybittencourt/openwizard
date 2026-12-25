@@ -11,7 +11,7 @@ import pkg from '../package.json' with { type: 'json' }
 import { clearImportCopy } from './importer.js'
 import { repairImported } from './importRepair.js'
 import { createActions } from './actions.js'
-import { backupAtStart, backupIfDue, freshBackup } from './backup.js'
+import { backupAtStart, backupIfDue, freshBackup, isDamaged, replaceDamaged } from './backup.js'
 import { createBrowserBridge } from './browserBridge.js'
 import { closeMemory, memoryFile, openMemory } from './brain/memory.js'
 import { closeVaults } from './brain/vault.js'
@@ -20,7 +20,7 @@ import { systemClock } from './clock.js'
 import { connectorsForProject, createConnectorCliTokenStore, createConnectorOAuthStore, m365ForProject } from './connectors.js'
 import { createM365 } from './m365Auth.js'
 import { npxRunner } from './workiq.js'
-import { dryRun, onCommit, openDb, tx } from './db.js'
+import { dryRun, onCommit, openDb, trimDeltas, tx } from './db.js'
 import { findGlabCli } from './glab.js'
 import { createGhLoginManager, findGhCli } from './ghLogin.js'
 import { startPrSync } from './pulls.js'
@@ -28,7 +28,7 @@ import { createGit } from './gitexec.js'
 import { createOAuthManager } from './mcpOAuth.js'
 import { createPeerClient, createPeerHub } from './peer.js'
 import { createRelay, relayUrlOf } from './relay.js'
-import { ACCOUNT_ENV, type Account, Crash, DEFAULT_SETTINGS, KV, MS, USAGE_PROBE_PROVIDERS, type Bin, type Effect, type Engine, type EngineOpts, type LimitWindow, type McpServer, type ProviderId, type ProviderModelView,
+import { ACCOUNT_ENV, type Account, Crash, DEFAULT_SETTINGS, KV, MAX, MS, USAGE_PROBE_PROVIDERS, type Bin, type Effect, type Engine, type EngineOpts, type LimitWindow, type McpServer, type ProviderId, type ProviderModelView,
   type Routine, type Settings, type SignInView, PROMPTS } from './model.js'
 import { createRoutineNotifier } from './notify.js'
 import { sayIn } from './say.js'
@@ -45,7 +45,7 @@ import { readSecretFile, writeSecretFile } from './secretFile.js'
 import { createRuntime } from './runtime.js'
 import { antigravityCallbackUrl, readSignIn, signInArgs, signOutCli, startAntigravitySignIn } from './signin.js'
 import { pump } from './scheduler.js'
-import { accountHome, announceProviders, command, defaultAntigravityHome, globalFallback, conversationSnapshot, type Detected, advanceRuns, dueRoutines, emitRoutineChanged, facts, helperLogin, state, type StoreCtx, usageReport, worktreesDir } from './store.js'
+import { accountHome, announceProviders, command, defaultAntigravityHome, globalFallback, conversationSnapshot, type Detected, advanceRuns, dueRoutines, emitRoutineChanged, facts, helperLogin, limitGone, state, type StoreCtx, taskNotRun, usageReport, worktreesDir } from './store.js'
 import { binaryPathOf, pick } from '../shared/settings.js'
 import { createTitler } from './titles.js'
 import { createWriter, type HelperLogin } from './textgen.js'
@@ -97,23 +97,48 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
   }
   const backupSrc = { data: o.dataDir, brain: path.join(path.dirname(chatsDir), 'brain') }
   // A staged restore, or the copy after an app update, happens before the database opens.
-  const atStart = await backupAtStart({ src: backupSrc, dataDir: o.dataDir, appVersion: pkg.version, now: new Date(clock.now()),
-    onCopy: () => console.log('copying data') }) // desktop/engine.cjs waits longer from this line on
-  if (atStart.error) console.error('[backup]', forLog(atStart.error))
-  const db = openDb(path.join(o.dataDir, 'engine.db'))
-  let lease: ReturnType<typeof acquireLease>
-  try {
-    lease = acquireLease(db, clock) // a second engine on this data dir is refused (LeaseHeld)
-  } catch (e) {
-    db.close()
-    throw e
+  let slow = false
+  const onSlow = () => { // desktop/engine.cjs waits as long as it takes from this line on
+    if (!slow) console.log('copying data')
+    slow = true
   }
+  const atStart = await backupAtStart({ src: backupSrc, dataDir: o.dataDir, appVersion: pkg.version, now: new Date(clock.now()), onCopy: onSlow })
+  if (atStart.error) console.error('[backup]', forLog(atStart.error))
+  let db!: ReturnType<typeof openDb>
+  let lease!: ReturnType<typeof acquireLease>
   const adapters = { ...ADAPTERS, ...o.adapters }
   const settings = (): Settings => {
     const row = db.prepare('SELECT value FROM kv WHERE key = ?').get(KV.settings) as { value: string } | undefined
     return { ...DEFAULT_SETTINGS, ...(row ? JSON.parse(row.value) : {}), ...o.settings }
   }
   sayIn(() => settings().lang)
+  const start = () => {
+    db = openDb(path.join(o.dataDir, 'engine.db'), onSlow)
+    let held: typeof lease | undefined
+    try {
+      held = lease = acquireLease(db, clock) // a second engine on this data dir is refused (LeaseHeld)
+      trustMigration(db)
+      recover(db, { clock, settings: settings(), caps: (p) => adapters[p]?.caps, prevClean: lease.prevClean })
+    } catch (e) {
+      held?.release(false)
+      db.close()
+      throw e
+    }
+  }
+  let replaced: { from: number | null } | null = null
+  try {
+    start()
+  } catch (e) {
+    if (!isDamaged(e)) throw e
+    onSlow()
+    try {
+      replaced = { from: replaceDamaged({ src: backupSrc, dataDir: o.dataDir, now: new Date(clock.now()) }) }
+    } catch (why) {
+      console.error('[backup]', forLog(why))
+      throw e
+    }
+    start()
+  }
   const found = new Map<ProviderId, { custom: string; bin: Bin | undefined }>()
   // Every spawn (turns, sign-in, usage probe, status) goes through here, so a custom binary (Settings) is used everywhere.
   const bin = (p: ProviderId): Bin | undefined => {
@@ -209,7 +234,7 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
       }
     },
   })
-  const ctx: StoreCtx = { db, clock, env, chatsDir, dataDir: o.dataDir, key: (id) => keys[id],
+  const ctx: StoreCtx = { db, clock, env, chatsDir, dataDir: o.dataDir, replaced, key: (id) => keys[id],
     settings, caps: (p) => adapters[p]?.caps, bin, closing: () => closing, detected: () => detected, limits: savedLimits(path.join(o.dataDir, 'limits.json')),
     accountLimits: () => accountLimits, limitsProbed: () => limitsProbed, limitsAt, models: (p) => providerModels.get(p), latest: (p) => updates.latest(p), updateState: (p) => updates.stateOf(p), setupState: (p) => installer.stateOf(p), checking: () => checking,
     logins: () => logins,
@@ -224,18 +249,10 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
     } }
 
   fs.rmSync(path.join(o.dataDir, PROMPTS), { recursive: true, force: true }) // left by an engine that died
-  try {
-    trustMigration(db)
-    recover(db, { clock, settings: settings(), caps: ctx.caps, prevClean: lease.prevClean })
-  } catch (e) {
-    lease.release(false)
-    db.close()
-    throw e
-  }
   const reaper = startReaper()
   const pumpNow = () => {
     const s = settings()
-    pump(db, clock, { closing, fallback: globalFallback(s), autoFallback: Boolean(s.prefs?.autoFallback) })
+    pump(db, clock, { closing, fallback: globalFallback(s), autoFallback: Boolean(s.prefs?.autoFallback), failed: (d) => taskNotRun(ctx, d) })
   }
   const settle = () => {
     try {
@@ -359,17 +376,30 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
       return false
     }
   }
-  // Idle tidy: after 30 min without a command or a running turn, and every 30 min from then on, merge exact memory duplicates
-  // and run the daily backup if due. Background commits (provider checks, plan usage) are not activity.
+  // Idle: 2 min without a command or a running turn and the daily backup runs if due (many people close the app after using it);
+  // 30 min, and every 30 min from then on, and exact memory duplicates are merged and old text chunks leave the events. Background commits (provider checks, plan usage) are not activity.
+  const IDLE_COPY_MS = 2 * 60 * 1000
   const IDLE_TIDY_MS = 30 * 60 * 1000
+  let copyDue = true // once per quiet period
+  let copying = false
+  let copyAfter = 0
   let lastActive = clock.now()
   let lastTick = lastActive
   let tidying: Promise<unknown> = Promise.resolve()
   const idleTidy = () => {
     const now = clock.now()
-    // Back from sleep: the person is probably here, and the copy's VACUUM blocks this thread.
+    // Back from sleep: the person is probably here.
     if (busy || now - lastTick > (o.sleepGapMs ?? 30_000)) lastActive = now
     lastTick = now
+    if (now - lastActive < IDLE_COPY_MS) copyDue = true
+    else if (copyDue && !copying && now >= copyAfter) {
+      copyDue = false
+      copying = true
+      tidying = backupIfDue({ src: backupSrc, dataDir: o.dataDir, appVersion: pkg.version, now: new Date(now) }).catch((err) => {
+        copyAfter = clock.now() + IDLE_TIDY_MS
+        console.error('[backup]', forLog(err))
+      }).finally(() => { copying = false })
+    }
     if (now - lastActive < IDLE_TIDY_MS) return
     lastActive = now
     try {
@@ -377,15 +407,27 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
     } catch (err) {
       console.error('[memory]', forLog(err))
     }
-    tidying = backupIfDue({ src: backupSrc, dataDir: o.dataDir, appVersion: pkg.version, now: new Date(now) }).catch((err) => console.error('[backup]', forLog(err)))
+    copyDue = true
+    // Not during a copy: it holds a snapshot, and the write-ahead file would grow by all that is deleted.
+    if (!copying) tidying = trimDeltas(db, MAX.sseBacklog, () => !closing && !busy && !copying && lastActive === now)
+      .catch((err) => console.error('[events]', forLog(err)))
+  }
+  /** A write that fails (a full disk) must not end the engine: the next tick tries again. */
+  const attempt = (fn: () => unknown) => {
+    try {
+      fn()
+    } catch (e) {
+      if (e instanceof Crash) throw e
+      console.error('[routine]', forLog(e))
+    }
   }
   // Due routines become commands like any other: one transaction each, idempotent by id (see dueRoutines).
   const tick = () => {
     runtime.tick()
     if (closing) return
     idleTidy()
-    for (const c of dueRoutines(ctx)) command(ctx, c)
-    advanceRuns(ctx)
+    attempt(() => { for (const c of dueRoutines(ctx)) attempt(() => command(ctx, c)) })
+    attempt(() => advanceRuns(ctx))
   }
   let tickTimer: NodeJS.Timeout | undefined
   let tickSlow = false
@@ -491,6 +533,7 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
       const b = bin(a.provider)
       if (!b) continue
       const l = await loginOf(a.provider, b, accountEnv(a.provider, a.id))
+      if (closing) return
       logins.set(a.id, { login: l.login, plan: l.account, email: l.email ?? null })
       changed(a.provider, a.id)
     }
@@ -505,10 +548,15 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
     if (accountId && !one(db, 'SELECT 1 FROM accounts WHERE id = ? AND provider = ?', accountId, provider)) return { ok: false, code: 'account_not_found' }
     const key = accountId ?? `default:${provider}`
     if (signIns.has(key)) return { ok: true }
-    const after = () => {
+    const after = (ok: boolean) => {
       signIns.delete(key)
+      if (closing) return
+      runtime.relogin(provider, accountId)
+      if (ok) accountId ? accountLimits.delete(accountId) : ctx.limits?.delete(provider) // maybe another account: its windows never mix with the last one's
       changed(provider, accountId)
       void (accountId ? refreshAccounts(accountId) : redetect(true)).then(() => {
+        const login = accountId ? logins.get(accountId)?.login : detected[provider]?.login
+        if (ok && login === 'ok' && !closing) limitGone(ctx, provider, accountId, true) // another account, or a new plan: tried again once
         if (!closing && !o.bins) void usageProbe.probeAccount({ provider, accountId, env: accountEnv(provider, accountId) })
       })
     }
@@ -522,7 +570,7 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
           entry.url = url
           changed(provider, accountId)
         },
-        done: () => signIns.get(key) === entry && after(),
+        done: (ok) => signIns.get(key) === entry && after(ok),
       })
       setTimeout(() => signIns.get(key) === entry && killTree(entry.p), 5 * 60_000).unref() // production's AUTH_TIMEOUT_MS
       changed(provider, accountId)
@@ -545,7 +593,7 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
     p.stdout?.on('data', read)
     p.stderr?.on('data', read)
     p.on('error', () => {})
-    p.on('close', after)
+    p.on('close', (code) => after(code === 0))
     setTimeout(() => signIns.get(key) === entry && killTree(p), 10 * 60_000).unref() // an abandoned sign-in never lingers
     changed(provider, accountId)
     return { ok: true }
@@ -560,7 +608,8 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
       signIns.delete(key)
     }
     const res = await signOutCli(provider, bin(provider), { ...cleanEnv(env), ...accountEnv(provider, accountId) })
-    if (!res.ok) return res
+    if (!res.ok || closing) return res
+    runtime.relogin(provider, accountId)
     const keyName = `provider:${key}`
     if (keys[keyName]) {
       keys = { ...keys }
@@ -582,9 +631,8 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
   }
 
   // Background plan-usage probe: asks Claude, Codex and Antigravity CLIs ~5 s after boot and every 5 min without spending tokens.
-  const isProviderBusy = (p: ProviderId): boolean =>
-    Boolean(one(db, `SELECT 1 FROM turns WHERE provider = ? AND state IN ${ACTIVE} LIMIT 1`, p))
-    || [...runtime.live.values()].some((l) => l.provider === p && (l.state === 'busy' || l.state === 'opening'))
+  const isProviderBusy = (p: ProviderId, accountId?: string | null): boolean => // every running turn has its live session
+    [...runtime.live.values()].some((l) => l.provider === p && (accountId === undefined || (l.account ?? null) === accountId) && (l.state === 'busy' || l.state === 'opening'))
   const probeAccounts = (): UsageAccount[] => {
     const out: UsageAccount[] = []
     const extras = many<Account>(db, 'SELECT * FROM accounts ORDER BY created_at, id')
@@ -611,18 +659,7 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
     onLimits(provider, windows, accountId) {
       if (closing) return
       try {
-        if (accountId === null) {
-          f.limits(provider, windows)
-        } else {
-          const prev = JSON.stringify(accountLimits.get(accountId) ?? [])
-          if (prev !== JSON.stringify(windows)) {
-            accountLimits.set(accountId, windows)
-            changed(provider, accountId)
-          }
-          const now = clock.now()
-          const hasDefault = (ctx.limits?.get(provider) ?? []).some((w) => w.resetsAt === null || w.resetsAt > now)
-          if (!hasDefault) f.limits(provider, windows)
-        }
+        f.limits(provider, windows, accountId)
       } catch (e) {
         if (!(e instanceof Crash)) console.error('[usageProbe]', forLog(e))
       }
@@ -763,6 +800,11 @@ export async function openEngine(o: EngineOpts): Promise<Engine> {
       // A rewind with files (or its undo) runs outside the command: the rewinder picks it up after the commit.
       if ('receipt' in r && !r.replayed && r.receipt.status === 'accepted'
         && (r.receipt.type === 'conversation.rewind' || r.receipt.type === 'rewind.undo')) kit.rewinder.kick()
+      if ('receipt' in r && !r.replayed && r.receipt.status === 'accepted'
+        && r.receipt.type === 'conversation.delete' && r.receipt.result?.deleted === true) {
+        const deletedConv = String(r.receipt.result.conversationId ?? '')
+        if (deletedConv) kit.actions.stopFor(deletedConv)
+      }
       return r
     },
     state: () => state(ctx),

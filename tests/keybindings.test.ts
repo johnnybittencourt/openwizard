@@ -4,7 +4,7 @@ import { en } from '../shared/i18n/en.js'
 import { ptBR } from '../shared/i18n/pt-BR.js'
 import { isFixedChord,
   chordCollisions,
-  chordFromEvent,
+  chordFromEvent as chordOn,
   chordOwner,
   chordParts,
   contextsOverlap,
@@ -15,10 +15,14 @@ import { isFixedChord,
   KEY_CONTEXT,
   KEY_GROUP,
   KEY_GROUPS,
-  matchChord,
+  matchChord as matchOn,
   resolveChords,
+  type KeyEventLike,
 } from '../shared/keybindings.js'
 
+// Off a Mac unless a test says otherwise: the default follows the computer that runs it.
+const chordFromEvent = (e: KeyEventLike) => chordOn(e, false)
+const matchChord = (e: KeyEventLike, chord: string) => matchOn(e, chord, e.metaKey)
 const ev = (key: string, o: { code?: string; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; altKey?: boolean } = {}) => ({
   key,
   ctrlKey: false,
@@ -28,9 +32,13 @@ const ev = (key: string, o: { code?: string; ctrlKey?: boolean; metaKey?: boolea
   ...o,
 })
 
-test('a chord needs Ctrl, Alt or Cmd; Ctrl and Cmd are the same "mod"; bare modifiers are nothing', () => {
+test('a chord needs Ctrl, Alt or Cmd; "mod" is Cmd on a Mac and Ctrl elsewhere; bare modifiers are nothing', () => {
   assert.equal(chordFromEvent(ev('D', { ctrlKey: true })), 'mod+d')
-  assert.equal(chordFromEvent(ev('t', { metaKey: true, shiftKey: true })), 'mod+shift+t')
+  assert.equal(chordOn(ev('t', { metaKey: true, shiftKey: true }), true), 'mod+shift+t')
+  // On a Mac, Ctrl+N, B, P, F and K move the cursor or cut the line; elsewhere the Windows key is the system's.
+  assert.equal(chordOn(ev('n', { ctrlKey: true }), true), null)
+  assert.equal(chordOn(ev('n', { metaKey: true }), true), 'mod+n')
+  assert.equal(chordOn(ev('n', { metaKey: true }), false), null)
   assert.equal(chordFromEvent(ev('x', { altKey: true })), 'alt+x')
   assert.equal(chordFromEvent(ev('a')), null)
   assert.equal(chordFromEvent(ev('Shift', { shiftKey: true })), null)

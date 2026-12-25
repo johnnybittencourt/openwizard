@@ -1,8 +1,11 @@
 // How a guest's message is written for the agent, and read back for the screens. Imports nothing: views.ts uses it.
 
+/** A name as the header writes it: it never forms the header's own words. */
+export const guestName = (name: string): string => name.replace(/[(),:]/g, ' ').replace(/\s+/g, ' ').trim() || 'guest'
+
 /** What the agent receives: it names the guest so it never takes their words for the owner's (and a guest cannot start a /command). */
 export function guestMessageText(lang: string, name: string, text: string, approved: boolean): string {
-  name = name.replace(/[(),:]/g, ' ').replace(/\s+/g, ' ').trim() || 'guest' // a name never forms the header's own words
+  name = guestName(name)
   const head = lang === 'en'
     ? (approved ? `Message from guest ${name}, sent by the owner:` : `Message from guest ${name}:`)
     : (approved ? `Mensagem de ${name} (convidado), enviada pelo dono:` : `Mensagem de ${name} (convidado):`)

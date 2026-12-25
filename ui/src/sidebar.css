@@ -2111,6 +2111,14 @@
   color: var(--text-3);
   font-size: var(--fs-12);
 }
+.goto-item-main.is-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+}
+.is-stack .goto-sub {
+  max-width: none;
+}
 .goto-list li[aria-disabled="true"] {
   opacity: 0.5;
 }
