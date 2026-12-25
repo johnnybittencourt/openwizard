@@ -15,7 +15,37 @@ const list = (dir: string): fs.Dirent[] => { try { return fs.readdirSync(dir, { 
 /** Settings that make a reading Git command run a program. NET_RUNS ones only on the network, which a reading command uses when a missing object is fetched. */
 const RUNS = /^(?:core\.(?:pager|alternaterefscommand)|pager\..+|diff\.(?:external|.+\.(?:textconv|command))|filter\..+\.(?:clean|smudge|process)|hook\..+\.command|lfs\.extension\..+|gpg\.(?:.+\.)?program)$/
 // http: a proxy that reads the login, a cookie file written anywhere. alias: Git looks a helper it does not have up among them.
-export const NET_RUNS = /^(?:core\.(?:sshcommand|askpass|gitproxy|alternaterefscommand)|credential\..+|protocol\..+|remote\..+\.(?:uploadpack|vcs)|alias\.(?:remote|credential)-.+|lfs\.(?:customtransfer\..+|standalonetransferagent|.+\.standalonetransferagent)|http\.(?:.+\.)?(?:ssl\w+|schannel\w+|allowntlmauth|emptyauth|delegation|proxyauthmethod|cookiefile|savecookies))$/s
+const NET_RUNS = /^(?:core\.(?:sshcommand|askpass|gitproxy|alternaterefscommand)|credential\..+|protocol\..+|remote\..+\.(?:uploadpack|vcs|proxy\w*)|alias\.(?:remote|credential)-.+|lfs\.(?:customtransfer\..+|standalonetransferagent|.+\.standalonetransferagent)|http\.(?:.+\.)?(?:ssl\w+|schannel\w+|allowntlmauth|emptyauth|delegation|proxy\w*|cookiefile|savecookies))$/s
+const NAMED_HELPER = /^(?:|manager|manager-core|gcm|store|cache(?: --timeout[ =]\d+)?|wincred|osxkeychain|libsecret|!gh auth git-credential)$/
+// Letters as they are: ssh's -I loads a library, -F another config. No `\` before a closing quote or a space: the shell would go on past it.
+const SSH_KEY = /^ssh(?: -i (?:(?![\\/]{2})[\w.~:/\\-]*[\w.~:/-]|"(?![\\/]{2})[\w.~:/\\ -]*[\w.~:/ -]"|'(?![\\/]{2})[\w.~:/\\ -]+')| -o ?(?:IdentitiesOnly|BatchMode)=(?:yes|no)| -F ?\/dev\/null)*$/
+/** A network setting people do keep in one repository: another SSH key or user, a login keeper that comes with Git, certificates of this computer. */
+const plainNet = (k: string, v: string): boolean => k === 'protocol.version' || /^http\.(?:.*\.)?(?:sslverify|sslversion|sslbackend|schannelcheckrevoke|schannelusesslcainfo|sslcertpasswordprotected)$/s.test(k) ? true
+  : /^http\.(?:.*\.)?ssl(?:cainfo|capath|cert|key)$/s.test(k) ? /^(?:[a-z]:[\\/]|\/(?![\\/?])|[\w.~])[^?*]*$/i.test(v) /* a file of this computer, never a share */
+  : k === 'core.sshcommand' ? SSH_KEY.test(v) : k.endsWith('.uploadpack') ? v === 'git-upload-pack'
+  : /^credential\..*helper$/s.test(k) ? NAMED_HELPER.test(v) : /^credential\.(?:.*\.)?(?:username|usehttppath|provider|interactive)$/s.test(k)
+/** A server, or a folder named in full on this computer. A folder beside this one can have come with it, and its settings run too; a share gets the Windows login. */
+const FAR = /^(?:https?|ssh|git|git\+ssh|ssh\+git):\/\/[^\\/]|^(?!file:)(?:[\w.+-]+@[\w.-]+|[\w.-]{2,}):(?!:|[\\/]{2})/i
+/** The start of a server's address, which url.<this>.insteadOf puts before the rest. */
+const FAR_START = /^(?:https?|ssh|git|git\+ssh|ssh\+git):\/\/(?![\\/])|^(?!file:)(?:[\w.+-]+@[\w.-]+|[\w.-]{2,}):(?![:\\/])/i
+const isLocal = (v: string): boolean => process.platform === 'win32' ? /^(?:file:\/\/\/)?[a-z]:[\\/](?![\\/])/i.test(v)
+  : /^(?:file:\/\/)?\/(?!\/)/.test(v) && !/^\/(?:proc|dev)(?:\/|$)/.test(path.posix.normalize(v.replace(/^file:\/\//i, '')))
+/** Whether going to the network with the repository's own settings (lower-case key, value) could run a program that came with it. */
+export function ownNet(own: readonly (readonly [string, string, string])[]): boolean {
+  return own.some(([k, v]) => {
+    if (NET_RUNS.test(k) && !plainNet(k, v)) return true
+    if (/^(?:lfs\.url|remote\..+\.(?:url|lfsurl)|submodule\..+\.url)$/s.test(k) && !FAR.test(v) && !isLocal(v)) return true
+    const instead = /^url\.(.*)\.insteadof$/s.exec(k)?.[1]
+    return instead !== undefined && !FAR_START.test(instead)
+  })
+}
+/** Whether every folder the repository fetches from is one ownNet saw: no address left out, none in Git's older files. */
+export function plainFolders(own: readonly (readonly [string, string, string])[], gitDirs: string[]): boolean {
+  const remotes = (what: RegExp) => own.flatMap(([,, name]) => what.exec(name)?.[1] ?? []) // as written: "up" and "UP" are two remotes
+  const placed = new Set(remotes(/^remote\.(.+)\.url$/is))
+  return remotes(/^remote\.(.+)\.[^.]+$/is).every((r) => placed.has(r)) && own.every(([k, v]) => k !== 'extensions.partialclone' || placed.has(v))
+    && !gitDirs.some((d) => ['remotes', 'branches'].some((x) => list(path.join(d, x)).length))
+}
 const PARTIAL = /^(?:extensions\.partialclone|remote\..+\.(?:promisor|partialclonefilter))$/
 export const LFS = /^git-lfs (?:clean|smudge|filter-process)(?: --skip)?(?: -- %f)?$/
 
@@ -36,13 +66,13 @@ function gitOnlyReads(at: string, root: string, sub: string): boolean {
   const conf = git('config', '--list', '-z', '--show-scope', '--includes')
   if (conf.status !== 0) return false
   const f = conf.stdout.split('\0')
-  const own: [string, string][] = []
+  const own: [string, string, string][] = []
   for (let i = 0; i + 1 < f.length; i += 2) {
     const [key, ...value] = f[i + 1]!.split('\n')
-    if (f[i] !== 'system' && f[i] !== 'global') own.push([key!.toLowerCase(), value.join('\n')])
+    if (f[i] !== 'system' && f[i] !== 'global') own.push([key!.toLowerCase(), value.join('\n'), key!])
   }
   const partial = own.some(([k]) => PARTIAL.test(k))
-  return !own.some(([k, v]) => (RUNS.test(k) && !LFS.test(v)) || (partial && NET_RUNS.test(k)) || (k === 'core.fsmonitor' && !/^(?:true|false|)$/i.test(v)))
+  return !own.some(([k, v]) => (RUNS.test(k) && !LFS.test(v)) || (k === 'core.fsmonitor' && !/^(?:true|false|)$/i.test(v))) && !(partial && (ownNet(own) || own.some(([k]) => k.startsWith('url.')) || !plainFolders(own, [common, dir])))
 }
 
 const globbed = (s: string) => /[*?[]/.test(s)

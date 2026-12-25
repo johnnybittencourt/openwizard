@@ -2,9 +2,9 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versões seguem [SemVer](https://semver.org/lang/pt-BR/).
 
-## [1.1.2] - 2026-12-25
+## [1.1.3] - 2026-12-25
 
-- Segurança: o pedido de um convidado não chega mais ao navegador, ao painel, ao terminal, ao bloco de notas nem aos conectores do dono (inclusive servidores MCP configurados na própria CLI). Notas e cartões do projeto, a IA lê e propõe; o dono aprova.
+- Segurança: o pedido de um convidado não chega mais ao navegador, ao painel, ao terminal, ao bloco de notas nem aos conectores do dono (no Claude, no Codex e no OpenCode, também os servidores MCP configurados na própria CLI). Notas e cartões do projeto, a IA lê e propõe; o dono aprova.
 - Segurança: uma IA que abre um chat chamando um bot com mais acesso, ou escreve de novo em uma tarefa com mais acesso do que ela, passa pela sua aprovação.
 - Segurança: buscas automáticas, visualizações, worktrees e submódulos do Git nunca rodam programas definidos na configuração local do repositório (mantendo a configuração global/sistema da pessoa e Push/Pull/Commit explícitos).
 - Segurança: cópias de segurança apagam segredos em pasta privada antes de gravar na pasta sincronizada; campos de cartão e Enter que acionam pagar/apagar/enviar sempre pedem aprovação; verificação de pasta de OpenCode e Gemini cobre plugins, comandos, instruções externas e atalhos; correspondência de padrões em `staysHere` roda em tempo linear.

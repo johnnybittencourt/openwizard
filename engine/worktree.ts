@@ -97,7 +97,7 @@ export async function create(c: RouteCtx, body: unknown): Promise<RouteOut> {
     // Only a choice the person made starts from the origin (it needs the network); the default stays the project's HEAD.
     const origin = !tips.has(branch) && (typeof b.fromOrigin === 'boolean' ? b.fromOrigin : isSet(prefs, 'newWorktreesStartFromOrigin') && prefs?.newWorktreesStartFromOrigin === true) ? await originBase(c, root, baseName, typeof b.fromOrigin !== 'boolean') : null
     const r = await gitOut(c, root, ['worktree', 'add', ...(tips.has(branch) ? [dir, branch] : ['-b', branch, dir, origin?.sha ?? start.out.trim()])], { timeoutMs: 120_000, noFilters: repo })
-    if (r.code !== 0) return say(409, { error: 'other', text: tail(r.err) })
+    if (r.code !== 0) return say(409, r.code === -1 && r.err === 'untrusted' ? { error: 'repo_programs' } : { error: 'other', text: tail(r.err) })
     await submodules(c, dir, String(pick(prefs, 'worktreeSubmodules')), repo)
     return say(200, { cwd: dir, branch, ...(!tips.has(branch) && { made: origin?.sha ?? start.out.trim() }), base: `${origin?.ref ?? baseName}@${(tips.get(branch) ?? origin?.sha ?? start.out.trim()).slice(0, 7)}`, deps: deps() })
   })
@@ -136,7 +136,7 @@ async function originBase(c: RouteCtx, root: string, base: string, bySetting: bo
 /** "Submódulos": `worktree add` leaves them empty; initialised as the setting says. Failures leave them empty (the work is still usable). */
 async function submodules(c: RouteCtx, dir: string, mode: string, repo: Pick<Repo, 'gitDir' | 'commonDir'>): Promise<void> {
   if (mode === 'none' || !fs.existsSync(path.join(dir, '.gitmodules'))) return
-  await gitOut(c, dir, ['submodule', 'init'], { unattended: true })
+  await gitOut(c, dir, ['submodule', 'init'], { noFilters: repo, unattended: true })
   await gitOut(c, dir, ['submodule', 'update', '--init', ...(mode === 'recursive' ? ['--recursive'] : [])], { timeoutMs: 300_000, noFilters: repo, unattended: true })
 }
 

@@ -38,7 +38,7 @@ export interface EmbeddedReleaseEntry {
  * still see "What's new" on first launch even when the previous updater did not save notes.
  */
 export const EMBEDDED_RELEASE_NOTES: Readonly<Record<string, EmbeddedReleaseEntry>> = {
-  '1.1.2': {
+  '1.1.3': {
     en: [
       '### New',
       '- Share a project on your own network: turn on Allow on my network and send the invite. The link opens the app straight on that project, and only that one.',

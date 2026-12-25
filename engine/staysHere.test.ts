@@ -61,6 +61,8 @@ test('a Git command that only reads still asks when the repository\'s own settin
   for (const bad of ['[core]\n fsmonitor = ./x.sh', '[core] fsmonitor = ./x.sh', '[CORE]\nFSMonitor=./x.sh', '[core]\nfsmonitor = \\\n./x.sh', '[core]\n# note \\\nfsmonitor = ./x.sh', '[core]\ny = a\\\\\nfsmonitor = ./x.sh',
     '[diff "a"]\n\ttextconv = ./x', '[diff]\nexternal = ./x', '[include]\npath = ../../x.inc', '[filter "a"]\nclean = ./x', '[core]\nhooksPath = hk # shared', '[core]\nhooksPath = h"k"', '[core]\nalternateRefsCommand = ./x',
     '[remote "o"]\npromisor = true\n[core]\nsshCommand = ./x', '[remote "o"]\npromisor = true\n[protocol "ext"]\nallow = always', '[gpg]\nprogram = ./x',
+    '[extensions]\npartialClone = ./up', '[remote "o"]\npromisor = true\nurl = xx:payload\n[url "hg:"]\ninsteadOf = xx',
+    '[remote "UP"]\nurl = https://example.com/x\n[remote "up"]\npromisor = true',
     '[hook "x"]\ncommand = ./x\nevent = post-index-change', '[lfs "extension.x"]\nclean = ./x', '[remote "o"]\npromisor = true\nurl = zed::x\n[alias]\nremote-zed = !./x']) {
     config(bad)
     assert.equal(ok('git status'), false, bad)
