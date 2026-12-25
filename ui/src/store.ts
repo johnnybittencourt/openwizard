@@ -510,6 +510,9 @@ export async function openFolderProject(folder: string): Promise<Result | null> 
   return r
 }
 
+/** The project's folder moved: its chats, notes and team follow it to the new place. */
+export const moveProject = (projectId: string, folder: string): Promise<Result | null> => command('project.update', { projectId, folder })
+
 // A fold re-renders while its steps load: one request per turn at a time.
 const turnLoads = new Map<string, Promise<boolean>>()
 export function openTurn(turnId: string): Promise<boolean> {

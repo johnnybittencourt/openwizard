@@ -162,7 +162,7 @@ function Header({ d, convId, busy, at, stale, onRefresh }: { d: Detail; convId: 
           <button type="button" className="btn pull-secondary" onClick={() => openExternal(d.url)}>{t('pull.openGithub')}</button>
           {lead === 'merge' && (
             <span className="pull-split">
-              <button type="button" className="btn pull-primary pull-split-main" data-testid="pull-merge" disabled={working !== null} onClick={() => confirm.click('merge', () => void run('merge', { mergeMethod: chosen }))}>
+              <button type="button" className="btn pull-primary pull-split-main" data-testid="pull-merge" disabled={working !== null} onClick={() => confirm.click('merge', () => void run('merge', { mergeMethod: chosen, headSha: d.headSha }))}>
                 {working === 'merge' ? <Spinner /> : confirm.armed === 'merge' ? t('pull.confirm') : t(`pull.method.${chosen}` as Key)}
               </button>
               {methods.length > 1 && (
@@ -181,7 +181,7 @@ function Header({ d, convId, busy, at, stale, onRefresh }: { d: Detail; convId: 
             </span>
           )}
           {lead === 'ready' && <button type="button" className="btn pull-primary" data-testid="pull-ready" disabled={working !== null} onClick={() => void run('ready')}>{t('pull.act.ready')}</button>}
-          {lead === 'enable-auto-merge' && <button type="button" className="btn pull-primary" disabled={working !== null} title={t('pull.autoTip')} onClick={() => void run('enable-auto-merge', { mergeMethod: chosen })}>{t('pull.act.autoOn')}</button>}
+          {lead === 'enable-auto-merge' && <button type="button" className="btn pull-primary" disabled={working !== null} title={t('pull.autoTip')} onClick={() => void run('enable-auto-merge', { mergeMethod: chosen, headSha: d.headSha })}>{t('pull.act.autoOn')}</button>}
           {lead === 'auto-merge-armed' && <button type="button" className="btn pull-secondary" disabled={working !== null || !can('disable-auto-merge')} title={t('pull.autoOffTip')} onClick={() => void run('disable-auto-merge')}>{t('pull.act.autoArmed', { method: t(`pull.method.${d.autoMerge ?? 'merge'}` as Key) })}</button>}
           {lead === 'resolve' && <button type="button" className="btn pull-primary" onClick={() => openExternal(`${d.url}/conflicts`)}>{t('pull.act.resolve')}</button>}
           {(lead === 'merged' || lead === 'closed') && <span className="badge pull-final" data-state={lead}>{t(`pull.state.${lead}` as Key)}</span>}
@@ -194,7 +194,7 @@ function Header({ d, convId, busy, at, stale, onRefresh }: { d: Detail; convId: 
               <div className="menu" role="menu">
                 {can('ready') && item('ready', t('pull.act.ready'), () => void run('ready'))}
                 {can('draft') && item('draft', t('pull.act.draft'), () => void run('draft'))}
-                {can('enable-auto-merge') && lead !== 'enable-auto-merge' && item('auto', t('pull.act.autoOn'), () => void run('enable-auto-merge', { mergeMethod: chosen }))}
+                {can('enable-auto-merge') && lead !== 'enable-auto-merge' && item('auto', t('pull.act.autoOn'), () => void run('enable-auto-merge', { mergeMethod: chosen, headSha: d.headSha }))}
                 {can('disable-auto-merge') && lead !== 'auto-merge-armed' && item('autoOff', t('pull.act.autoOff'), () => void run('disable-auto-merge'))}
                 {can('update-branch') && item('upd', t('pull.act.update'), () => void run('update-branch', { updateMethod: 'merge' }))}
                 {can('update-branch') && item('updr', t('pull.act.updateRebase'), () => void run('update-branch', { updateMethod: 'rebase' }))}

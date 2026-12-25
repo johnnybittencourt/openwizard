@@ -5,13 +5,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Route, RouteCtx, RouteOut } from './api.js'
+import { SECRET } from './checkpoint.js'
 import { tx } from './db.js'
-import { GitError, type Repo } from './gitexec.js'
+import { GitError, type GitRunOpts, type Repo } from './gitexec.js'
 import { type Bin, type ConvPr, Crash, type GitView, type Project } from './model.js'
 import { killTree, spawnCli } from './procs.js'
 import { redact } from './redact.js'
 import { syncRows } from './pulls.js'
-import { ACTIVE, convPrs, folderKey, getConv, kvGet, many, one, overlaps } from './rows.js'
+import { ACTIVE, convPrs, folderKey, getConv, kvGet, many, one, overlaps, within } from './rows.js'
 import { KV, type Settings } from './model.js'
 import { pick } from '../shared/settings.js'
 import { splitTitle, writingPrompt, type WriteKind } from './textgen.js'
@@ -27,9 +28,9 @@ const ANY = Array.from({ length: 256 }, (_, i) => i) // every exit is an answer 
 /** One Git call through the engine runner. A non-zero exit is data; a runner failure (missing, timeout, untrusted)
  *  comes back as code -1 with err = its kind. err is raw: redact before it leaves the engine. */
 export async function gitOut(c: Pick<RouteCtx, 'git'>, cwd: string, args: string[],
-  o: { timeoutMs?: number; input?: string; magic?: true; maxBytes?: number /* stdout cut there, not an error */ } = {}): Promise<Out> {
+  o: { timeoutMs?: number; input?: string; magic?: true; maxBytes?: number /* stdout cut there, not an error */; noFilters?: GitRunOpts['noFilters']; unattended?: true } = {}): Promise<Out> {
   try {
-    const r = await c.git.run(args, { cwd, timeoutMs: o.timeoutMs ?? 15_000, input: o.input, ok: ANY, magic: o.magic, maxBytes: o.maxBytes,
+    const r = await c.git.run(args, { cwd, noFilters: o.noFilters, unattended: o.unattended, timeoutMs: o.timeoutMs ?? 15_000, input: o.input, ok: ANY, magic: o.magic, maxBytes: o.maxBytes,
       cut: !!o.maxBytes })
     return { code: r.code, out: r.stdout.toString('utf8'), err: r.stderr }
   } catch (e) {
@@ -203,15 +204,16 @@ const NO_REPO: GitView = { repo: false, shadow: false, branch: null, detached: f
 export type FullView = GitView & { root?: string; originRepo?: string | null; hasOrigin?: boolean; changes?: Change[] }
 /** The chip's view of a folder. Status cached 1 s per root; gh login 60 s; PR 60 s (5 min when none).
  *  light: commit and push need neither the gh login nor the PR. */
-export async function gitView(c: RouteCtx, cwd: string, o: { fresh?: true; light?: true } = {}): Promise<FullView> {
+export async function gitView(c: RouteCtx, cwd: string, o: { fresh?: true; light?: true; all?: true } = {}): Promise<FullView> {
   const repo = await repoAt(c, cwd)
   if (!repo || repo.shadow) return { ...NO_REPO, shadow: !!repo?.shadow }
   const { root, gitDir, commonDir } = repo
   const now = c.now()
   let base = statusCache.get(folderKey(root))
-  if (o.fresh || !base || now - base.at >= 1_000) {
+  if (o.fresh || o.all || !base || now - base.at >= 1_000) {
+    // Looking at a folder runs nothing of its own (a submodule has its own config).
     const [st, refs, url, lfsFiles] = await Promise.all([
-      gitOut(c, root, ['status', '--porcelain=v2', '--branch', '-z']),
+      gitOut(c, root, ['status', '--porcelain=v2', '--branch', '-z', '--ignore-submodules=dirty'], { noFilters: repo }),
       gitOut(c, root, ['for-each-ref', '--format=%(refname)%09%(symref)', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main',
         'refs/remotes/origin/master', 'refs/heads/main', 'refs/heads/master']),
       gitOut(c, root, ['config', '--get', 'remote.origin.url']),
@@ -220,13 +222,20 @@ export async function gitView(c: RouteCtx, cwd: string, o: { fresh?: true; light
       gitOut(c, root, ['ls-files', '-z', '--', ':(attr:filter=lfs)'], { magic: true, maxBytes: 4_096 }),
     ])
     if (st.code !== 0) return { ...NO_REPO }
-    const s = parseStatus(st.out)
+    let s = parseStatus(st.out)
+    if (o.all && s.entries.some((e) => e.untracked && e.path.endsWith('/'))) {
+      const all = await gitOut(c, root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all', '--ignore-submodules=dirty'], { noFilters: repo })
+      if (all.code === 0) {
+        const expanded = parseStatus(all.out)
+        if (expanded.entries.length <= MAX_CHANGES) s = expanded
+      }
+    }
     const have = new Map(refs.out.split('\n').filter(Boolean).map((l) => l.split('\t') as [string, string]))
     const sym = have.get('refs/remotes/origin/HEAD')?.replace(/^refs\/remotes\/origin\//, '')
     const defaultBranch = sym || (['main', 'master'].find((b) => have.has(`refs/remotes/origin/${b}`) || have.has(`refs/heads/${b}`)) ?? null)
     const remoteDefault = defaultBranch && have.has(`refs/remotes/origin/${defaultBranch}`) ? `refs/remotes/origin/${defaultBranch}` : null
     const [num, ahead] = await Promise.all([
-      gitOut(c, root, ['diff', s.oid ? 'HEAD' : EMPTY_TREE, '--numstat', '-z']),
+      gitOut(c, root, ['diff', '--no-ext-diff', '--no-textconv', s.oid ? 'HEAD' : EMPTY_TREE, '--numstat', '-z', '--ignore-submodules=dirty'], { noFilters: repo }),
       remoteDefault && s.oid ? gitOut(c, root, ['rev-list', '--count', `${remoteDefault}..HEAD`]) : Promise.resolve(null),
     ])
     let added = 0, removed = 0
@@ -259,7 +268,7 @@ export async function gitView(c: RouteCtx, cwd: string, o: { fresh?: true; light
       remote: !!origin || !!s.upstream /* a push without upstream goes to origin */, github: !!originRepo, lfs, originRepo, hasOrigin: !!origin,
       changes: s.entries.slice(0, MAX_CHANGES).map((e) => ({ ...e, added: lines.get(e.path)?.[0] ?? null,
         removed: lines.get(e.path)?.[1] ?? null })) } }
-    statusCache.set(folderKey(root), base)
+    if (!o.all) statusCache.set(folderKey(root), base)
   }
   const v = base.v
   const gh: GitView['gh'] = v.github && !o.light ? await ghStatus(c) : c.bins.gh ? 'ok' : 'missing'
@@ -312,6 +321,13 @@ function classifyCommit(r: Out): Record<string, unknown> {
   return { error: 'other', text: tail(r.err || r.out) }
 }
 
+function untrackedPaths(changes: readonly Change[] | undefined, chosen: readonly string[]): string[] {
+  const raw = changes?.filter((x) => x.untracked).map((x) => x.path) ?? []
+  const set = new Set(raw)
+  const dirs = raw.filter((p) => p.endsWith('/'))
+  return chosen.filter((p) => set.has(p) || dirs.some((d) => p.startsWith(d)))
+}
+
 async function commit(c: RouteCtx, cwd: string, body: unknown): Promise<RouteOut> {
   const b = body as { paths?: unknown; message?: unknown } | null
   const paths = b?.paths, message = typeof b?.message === 'string' ? b.message.trim() : ''
@@ -320,8 +336,7 @@ async function commit(c: RouteCtx, cwd: string, body: unknown): Promise<RouteOut
   const g = await guard(c, cwd)
   if (!('v' in g)) return g
   const chosen = [...new Set(paths.map((p) => p.replace(/\\/g, '/')))]
-  const untracked = new Set(g.v.changes?.filter((x) => x.untracked).map((x) => x.path)) // as status lists them ("dir/" too)
-  const list = chosen.join('\0'), fresh = chosen.filter((p) => untracked.has(p)).join('\0')
+  const list = chosen.join('\0'), fresh = untrackedPaths(g.v.changes, chosen).join('\0')
   const fromList = ['--pathspec-from-file=-', '--pathspec-file-nul'] // literal pathspecs: names are never patterns
   const run = (args: string[], input: string) => gitOut(c, g.root, [...args, ...fromList], { input, timeoutMs: 60_000 })
   return underLock(c, g.root, async () => {
@@ -389,14 +404,48 @@ async function push(c: RouteCtx, cwd: string, body: unknown): Promise<RouteOut> 
 
 const TEMPLATES = ['.github/pull_request_template.md', '.github/PULL_REQUEST_TEMPLATE.md', 'pull_request_template.md', 'PULL_REQUEST_TEMPLATE.md', 'docs/pull_request_template.md']
 /** "Estilo de escrita": a commit message or pull request text from the changes, in the style the Settings choose; null when no model can write. */
-async function writeFor(c: RouteCtx, root: string, kind: WriteKind, o: { paths?: string[]; base: string | null }): Promise<string | null> {
+async function writeFor(c: RouteCtx, root: string, kind: WriteKind, o: { paths?: string[]; fresh?: string[]; base: string | null }): Promise<string | null> {
   if (!c.write) return null
   const prefs = kvGet<Partial<Settings>>(c.db, KV.settings)?.prefs
-  const run = (args: string[]) => gitOut(c, root, args, { timeoutMs: 30_000 }).then((r) => (r.code === 0 ? r.out : ''))
+  const repo = await repoAt(c, root)
+  const noFilters = repo && !repo.shadow ? repo : undefined
+  const run = (args: string[]) => gitOut(c, root, args, { timeoutMs: 30_000, noFilters }).then((r) => (r.code === 0 ? r.out : ''))
+  const diffOf = (...args: string[]) => run(['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', ...args]).then(redact)
   const spec = o.paths?.length ? ['--', ...o.paths] : []
-  const changes = kind === 'commit'
-    ? `${await run(['diff', 'HEAD', '--stat', ...spec])}\n${await run(['diff', 'HEAD', ...spec])}`
-    : [await run(['log', '--format=%s', `${o.base ?? 'HEAD~1'}..HEAD`]), await run(['diff', '--stat', `${o.base ?? 'HEAD~1'}...HEAD`]), await run(['diff', `${o.base ?? 'HEAD~1'}...HEAD`])].join('\n')
+  let changes: string
+  if (kind === 'commit') {
+    const parts: string[] = []
+    if (o.fresh?.length) parts.push(`New files:\n${o.fresh.slice(0, 100).join('\n')}`)
+    const stat = await diffOf('HEAD', '--stat', ...spec)
+    const diff = await diffOf('HEAD', ...spec)
+    if (stat.trim()) parts.push(stat.trim())
+    if (diff.trim()) parts.push(diff.trim())
+    if (o.fresh?.length) {
+      let realRoot: string | null = null
+      try { realRoot = fs.realpathSync.native(root) } catch {}
+      let used = 0
+      for (const p of o.fresh) {
+        if (used >= 6_000) break
+        if (SECRET.test(p)) continue
+        const full = path.join(root, p)
+        const st = fs.lstatSync(full, { throwIfNoEntry: false })
+        if (!st?.isFile()) continue
+        try {
+          if (realRoot && !within(fs.realpathSync.native(full), realRoot)) continue
+        } catch { continue }
+        if (linesOf(full) === null) continue
+        const head = fs.readFileSync(full, 'utf8').split(/\r?\n/).slice(0, 40).join('\n').trim()
+        if (!head) continue
+        const block = `--- ${p}\n${redact(head)}`
+        parts.push(block)
+        used += block.length
+      }
+    }
+    changes = parts.join('\n\n')
+    if (!changes.trim()) return null
+  } else {
+    changes = [await run(['log', '--format=%s', `${o.base ?? 'HEAD~1'}..HEAD`]), await diffOf('--stat', `${o.base ?? 'HEAD~1'}...HEAD`), await diffOf(`${o.base ?? 'HEAD~1'}...HEAD`)].join('\n')
+  }
   const template = kind === 'pr' && pick(prefs, 'followChangeRequestTemplates') === true
     ? TEMPLATES.map((t) => path.join(root, t)).find((f) => fs.existsSync(f)) : undefined
   return c.write(writingPrompt(kind, { mode: String(pick(prefs, 'sourceControlWritingStyleMode')), instructions: String(pick(prefs, 'sourceControlWritingInstructions')),
@@ -411,7 +460,17 @@ async function writeRoute(c: RouteCtx, cwd: string, body: unknown): Promise<Rout
   const v = await gitView(c, cwd, { fresh: true, light: true })
   if (!v.repo || !v.root) return say(409, { error: 'not_repo' })
   const paths = (b.paths as string[] | undefined)?.map((p) => p.replace(/\\/g, '/'))
-  const text = await writeFor(c, v.root, 'commit', { ...(paths && { paths }), base: null })
+  const hasHead = (await gitOut(c, v.root, ['rev-parse', '-q', '--verify', 'HEAD^{commit}'])).code === 0
+  const fresh = hasHead
+    ? (paths ? untrackedPaths(v.changes, paths) : (v.changes?.filter((x) => x.untracked).map((x) => x.path) ?? []))
+    : (paths
+        ? (() => {
+            const all = new Set(v.changes?.map((x) => x.path) ?? [])
+            const dirs = v.changes?.filter((x) => x.untracked && x.path.endsWith('/')).map((x) => x.path) ?? []
+            return paths.filter((p) => all.has(p) || dirs.some((d) => p.startsWith(d)))
+          })()
+        : (v.changes?.map((x) => x.path) ?? []))
+  const text = await writeFor(c, v.root, 'commit', { ...(paths && { paths }), fresh, base: null })
   if (!text) return say(409, { error: 'no_writer' })
   const { title, body: rest } = splitTitle(text)
   return say(200, { text: rest ? `${title}\n\n${rest}` : title })
@@ -640,8 +699,9 @@ export const gitRoutes: Route[] = [
   { method: 'GET', path: /^\/api\/conversations\/([^/]+)\/git$/, async run(c, _req, url, m) {
     const conv = convOf(c, m)
     if (!conv) return say(404, { error: 'not_found' })
-    const { root: _r, originRepo: _o, hasOrigin: _h, changes, ...v } = await gitView(c, conv.cwd, url.searchParams.get('files') === '1' ? { fresh: true } : {})
-    if (url.searchParams.get('files') !== '1') return say(200, v satisfies GitView)
+    const files = url.searchParams.get('files') === '1'
+    const { root: _r, originRepo: _o, hasOrigin: _h, changes, ...v } = await gitView(c, conv.cwd, files ? { fresh: true, all: true } : {})
+    if (!files) return say(200, v satisfies GitView)
     const mine = new Set(many<{ path: string; old_path: string | null }>(c.db, `SELECT f.path, f.old_path FROM turn_files f
       JOIN turns t ON t.id = f.turn_id JOIN deliveries d ON d.id = t.delivery_id JOIN messages m ON m.id = d.message_id
       WHERE t.conversation_id = ? AND m.deleted_batch IS NULL`, conv.id).flatMap((r) => [r.path, r.old_path ?? '']))

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { createServer, type RequestListener } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import test from 'node:test'
+import test, { mock } from 'node:test'
+import { DELEGATE_WAIT_MS } from '../shared/agentTools.js'
 import { createToolHost } from './mcpHttp.js'
 import { openTools, type ToolSession } from './mcpTools.js'
 
@@ -26,7 +27,7 @@ async function host(api: RequestListener, more: Partial<ToolSession> = {}) {
     headers: { 'content-type': 'application/json', ...(who && { 'x-who': who }) } })
   const rpc = (method: string, params: object = {}, who?: string) => post({ jsonrpc: '2.0', id: ++id, method, params }, who)
   const names = async (who?: string) => ((await (await rpc('tools/list', {}, who)).json()) as { result: { tools: { name: string }[] } }).result.tools.map((t) => t.name)
-  return { post, rpc, names, get: () => fetch(s.url, { headers: { 'x-who': 'c1:a1' } }), close: () => (s.close(), stub.close()) }
+  return { url: s.url, post, rpc, names, get: () => fetch(s.url, { headers: { 'x-who': 'c1:a1' } }), close: () => (s.close(), stub.close()) }
 }
 const events = async (r: Response): Promise<Reply[]> => (await r.text()).split('\n').filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6)) as Reply)
 
@@ -153,6 +154,74 @@ test('a slow tool answers its headers at once, so the CLI keeps waiting for the 
     assert.deepEqual(reply?.result, { content: [{ type: 'text', text: JSON.stringify({ text: 'hello from notes' }) }] })
   } finally {
     h.close()
+  }
+})
+
+test('delegate_task given up by the CLI, closed or cancelled, hands the answer over to the chat', async () => {
+  for (const how of ['closed', 'cancelled']) {
+    let polled = () => {}, released = (_: string) => {}
+    const polling = new Promise<void>((ok) => (polled = ok)), release = new Promise<string>((ok) => (released = ok))
+    const h = await host((req, res) => {
+      if (req.url!.endsWith('/agent/delegate')) return void res.end(JSON.stringify({ ok: true, taskId: 'sub', messageId: 'm1', title: 'Sub' }))
+      if (req.url!.endsWith('/agent/task-release')) {
+        let body = ''
+        req.on('data', (c) => (body += c)).on('end', () => (res.end('{"ok":true}'), released(body)))
+        return
+      }
+      res.end(JSON.stringify({ messages: [], queue: [], turns: [], attention: [] }))
+      polled()
+    })
+    try {
+      const gone = new AbortController()
+      const r = await fetch(h.url, { method: 'POST', signal: gone.signal, headers: { 'content-type': 'application/json', 'x-who': 'c1:a1' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'tools/call', params: { name: 'delegate_task', arguments: { agent: 'x', task: 'y' } } }) })
+      await polling
+      if (how === 'closed') gone.abort()
+      else await h.post({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 77 } })
+      assert.deepEqual(JSON.parse(await release), { taskId: 'sub', messageId: 'm1' }, how)
+      if (how === 'cancelled') await r.text()
+    } finally {
+      h.close()
+    }
+  }
+})
+
+test('waiting for a task looks less often as it goes on, and says what comes next', async () => {
+  let reads = 0, pending = false, released = 0
+  const answer = (x: unknown) => ({ json: async () => x })
+  const fetched = mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/agent/delegate')) return answer({ ok: true, taskId: 'sub', messageId: 'm1', title: 'Sub' })
+    if (url.endsWith('/agent/task-release')) return (released = Date.now()), answer({ ok: true })
+    reads++
+    return answer({ messages: [], queue: [], turns: [], attention: pending ? [{ state: 'pending' }] : [] })
+  })
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  try {
+    const tools = openTools({ url: 'http://x', token: 't', conversation: 'c1', agent: 'a1' })
+    const ask = async (wait = true) => {
+      reads = 0
+      let out: string | undefined
+      void tools({ id: 1, method: 'tools/call', params: { name: 'delegate_task', arguments: { agent: 'x', task: 'y', wait } } }, { notify: () => {} })
+        .then((r) => (out = (r!.result as { content: { text: string }[] }).content[0]!.text))
+      const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
+      await settle()
+      for (let ms = 0; ms < 310_000 && out === undefined; ms += 500) {
+        if (ms === 60_000) assert.ok(reads <= 47, `${reads} reads in a minute`)
+        mock.timers.tick(500)
+        await settle()
+      }
+      return out!
+    }
+    const from = Date.now()
+    assert.match(await ask(), /"Sub" is still working; its result will arrive here as a message/)
+    // In its last 10 s the engine sends the result as a message (handedOver): looking until then would tell it twice.
+    assert.ok(released - from < DELEGATE_WAIT_MS - 10_000)
+    pending = true
+    assert.match(await ask(), /"Sub" is waiting for the person's OK/)
+    assert.match(JSON.parse(await ask(false)).next, /arrive here as a message/)
+  } finally {
+    mock.timers.reset()
+    fetched.mock.restore()
   }
 })
 

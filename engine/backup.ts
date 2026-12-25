@@ -2,9 +2,12 @@
 // point at a synced drive. Stored keys, account logins, logs and leases are left out (from the first OpenWizard).
 //   <root>/<YYYY-MM-DD_HHmmss>/   one complete copy      backup.json   what it holds
 // A restore is only staged here; it is applied at the next start, before the database is opened.
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { backup as sqliteBackup, DatabaseSync, type StatementSync } from 'node:sqlite'
+import { Worker } from 'node:worker_threads'
+import { sqliteCode } from './db.js'
 import { within } from './rows.js'
 
 /** What a copy holds, by name: the engine's data dir and the notes folder (next to the chats folder). */
@@ -23,6 +26,7 @@ export interface BackupInfo {
   appVersion: string
   reason: 'daily' | 'manual' | 'before-update' | 'before-restore'
   bytes: number
+  machine?: string // the computer that made it; none in older copies, which count as this one's
 }
 export interface BackupSettings {
   enabled: boolean // a copy by itself once a day and after each app update
@@ -39,6 +43,8 @@ const nameOf = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d
 async function copyDb(from: string, to: string): Promise<void> {
   const db = new DatabaseSync(from, { readOnly: true })
   try {
+    // One snapshot held to the end: without it every write of a working AI starts the copy over. Only WAL: elsewhere it would block them.
+    if ((db.prepare('PRAGMA journal_mode').get() as { journal_mode: string }).journal_mode === 'wal') db.exec('BEGIN; SELECT 1 FROM sqlite_master')
     await sqliteBackup(db, to)
   } finally {
     db.close()
@@ -46,8 +52,9 @@ async function copyDb(from: string, to: string): Promise<void> {
 }
 
 // Secrets inside engine.db that never go into a copy (a synced drive is someone else's computer): this host's relay identity
-// and invite keys, links into other people's shares, routine webhook tokens and notice destinations. A copy has them blanked
-// (and its free pages wiped); a restore puts back this machine's current ones. A table an older copy lacks is skipped.
+// and invite keys, links into other people's shares, routine webhook tokens and notice destinations. They are blanked in a private
+// copy beside the live data, and only what is left goes to the backup folder, without its free pages: a sync program uploads a file as
+// soon as it is there. A restore puts back this machine's current ones. A table an older copy lacks is skipped.
 const DB_SECRETS = [
   { read: `SELECT key, value FROM kv WHERE key = 'relay.identity' OR key LIKE 'relay.invite:%'`,
     blank: `DELETE FROM kv WHERE key = 'relay.identity' OR key LIKE 'relay.invite:%'`, put: 'INSERT OR REPLACE INTO kv (key, value) VALUES (:key, :value)' },
@@ -58,14 +65,62 @@ const DB_SECRETS = [
 ]
 type Kept = { put: string; rows: ReturnType<StatementSync['all']> }[]
 
-function blankSecrets(file: string): void {
-  const db = new DatabaseSync(file)
+/** In a thread of its own: with a lot of data the VACUUM takes long, and the person may be using the app. */
+const BLANK = `const { file, to, blank } = require('node:worker_threads').workerData
+const fs = require('node:fs')
+fs.accessSync(file) // opening one that is gone would make an empty copy
+const db = new (require('node:sqlite').DatabaseSync)(file)
+try {
+  db.exec('PRAGMA secure_delete = ON')
+  for (const q of blank) try { db.exec(q) } catch (e) { if (!/no such (table|column)/.test(e.message)) throw e /* else: not in this version */ }
+  db.prepare('VACUUM INTO ?').run(to)
+} finally {
+  db.close()
+}
+const fd = fs.openSync(to, 'r+')
+fs.fsyncSync(fd) // VACUUM INTO does not
+fs.closeSync(fd)`
+const TMP = /^\.backup-tmp-(\d+)-/
+const making = new Set<string>()
+/** Private copies a kill left behind. Not one in the making, here or in an engine being replaced. */
+function sweepPrivate(dataDir: string): void {
+  let names: string[] = []
+  try { names = fs.readdirSync(dataDir) } catch { /* no data folder yet */ }
+  for (const n of names) {
+    const pid = Number(TMP.exec(n)?.[1])
+    const at = path.join(dataDir, n)
+    if (!pid || making.has(at)) continue
+    const mtime = fs.statSync(at, { throwIfNoEntry: false })?.mtimeMs ?? 0
+    if (pid !== process.pid && alive(pid) && Date.now() - mtime < DAY) continue
+    try { remove(at) } catch { /* held by another program: the next one tries again */ }
+  }
+}
+function alive(pid: number): boolean {
   try {
-    db.exec('PRAGMA secure_delete = ON')
-    for (const s of DB_SECRETS) try { db.exec(s.blank) } catch { /* not in this version */ }
-    db.exec('VACUUM')
+    return process.kill(pid, 0)
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+/** The live database without its secrets, at `to`. */
+async function copyBlanked(live: string, to: string): Promise<void> {
+  const size = [live, `${live}-wal`].reduce((n, f) => n + (fs.statSync(f, { throwIfNoEntry: false })?.size ?? 0), 0)
+  let free = Infinity
+  try { const d = fs.statfsSync(path.dirname(live)); free = d.bavail * d.bsize } catch { /* a drive that does not say */ }
+  // The live database shares this drive and must still be able to write while the private copy is there.
+  if (free < size * 2) throw Object.assign(new Error('no room for the private copy of the database'), { code: 'ENOSPC' })
+  const dir = fs.mkdtempSync(path.join(path.dirname(live), `.backup-tmp-${process.pid}-`)) // private to this user
+  making.add(dir)
+  try {
+    const file = path.join(dir, 'engine.db')
+    await copyDb(live, file)
+    await new Promise<void>((ok, no) => {
+      new Worker(BLANK, { eval: true, workerData: { file, to, blank: DB_SECRETS.map((s) => s.blank) } })
+        .once('error', no).once('exit', (code) => (code ? no(new Error(`copy worker exited with ${code}`)) : ok()))
+    })
   } finally {
-    db.close()
+    making.delete(dir)
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) } catch { /* held by another program: the next copy or start removes it */ }
   }
 }
 function keepSecrets(file: string): Kept {
@@ -138,7 +193,7 @@ async function copyFolder(from: string, to: string): Promise<void> {
     if (e.isDirectory()) await copyFolder(s, t)
     else if (!e.isFile() || SKIP.test(e.name)) continue
     else if (/\.(sqlite|db)$/.test(e.name)) await copyDb(s, t)
-    else fs.copyFileSync(s, t)
+    else await fs.promises.copyFile(s, t)
   }
 }
 
@@ -153,7 +208,8 @@ function manifest(dir: string): BackupInfo | undefined {
     const m = JSON.parse(fs.readFileSync(path.join(dir, MANIFEST), 'utf8')) as Partial<BackupInfo>
     const name = path.basename(dir)
     if (!NAME.test(name) || typeof m.createdAt !== 'number') return undefined
-    return { name, createdAt: m.createdAt, appVersion: String(m.appVersion ?? ''), reason: m.reason ?? 'manual', bytes: Number(m.bytes) || 0 }
+    return { name, createdAt: m.createdAt, appVersion: String(m.appVersion ?? ''), reason: m.reason ?? 'manual', bytes: Number(m.bytes) || 0,
+      ...(typeof m.machine === 'string' && { machine: m.machine }) }
   } catch {
     return undefined
   }
@@ -170,6 +226,27 @@ export function listBackups(root: string): BackupInfo[] {
   return names.map((n) => manifest(path.join(root, n))).filter((x): x is BackupInfo => !!x).sort((a, b) => b.name.localeCompare(a.name))
 }
 
+/** This computer's name in a folder it shares with another one: random, never the real one. */
+function machineId(dataDir: string): string | undefined {
+  const file = path.join(dataDir, 'machine-id')
+  try {
+    const id = fs.readFileSync(file, 'utf8').trim()
+    if (id) return id // empty: the power went while it was written
+  } catch {}
+  try {
+    const id = randomUUID()
+    fs.writeFileSync(file, id)
+    return id
+  } catch {
+    return undefined // no data folder yet
+  }
+}
+/** The copies this computer made, newest first: another one's in the same synced folder say nothing about this one, and are not ours to remove. */
+function ownBackups(root: string, dataDir: string): BackupInfo[] {
+  const id = machineId(dataDir)
+  return listBackups(root).filter((b) => !b.machine || b.machine === id)
+}
+
 export async function createBackup(o: { src: Sources; root: string; appVersion: string; reason: BackupInfo['reason']; now: Date; keep: number; hold?: string }): Promise<BackupInfo> {
   const name = nameOf(o.now)
   const final = path.join(o.root, name)
@@ -180,6 +257,7 @@ export async function createBackup(o: { src: Sources; root: string; appVersion: 
   // another computer on the same synced folder).
   const old = `.incompleto-${nameOf(new Date(o.now.getTime() - DAY))}`
   try {
+    sweepPrivate(o.src.data)
     for (const n of fs.readdirSync(o.root)) if (/^\.incompleto-\d{4}-\d{2}-\d{2}_\d{6}$/.test(n) && n < old) {
       try { fs.rmSync(path.join(o.root, n), { recursive: true, force: true }) } catch { /* held by another program: the next copy tries again */ }
     }
@@ -191,18 +269,16 @@ export async function createBackup(o: { src: Sources; root: string; appVersion: 
         if (!fs.existsSync(s)) continue
         fs.mkdirSync(path.dirname(t), { recursive: true })
         if (fs.statSync(s).isDirectory()) await copyFolder(s, t)
-        else {
-          await copyDb(s, t)
-          if (item === 'engine.db') blankSecrets(t)
-        }
+        else await copyBlanked(s, t) // engine.db, the only file in DATA
       }
     }
-    const info: BackupInfo = { name, createdAt: o.now.getTime(), appVersion: o.appVersion, reason: o.reason, bytes: bytes(staging) }
+    const machine = machineId(o.src.data)
+    const info: BackupInfo = { name, createdAt: o.now.getTime(), appVersion: o.appVersion, reason: o.reason, bytes: bytes(staging), ...(machine && { machine }) }
     fs.writeFileSync(path.join(staging, MANIFEST), JSON.stringify(info, null, 2))
     fs.rmSync(final, { recursive: true, force: true })
     fs.renameSync(staging, final)
     const hold = o.hold ?? pendingRestore(o.src.data ?? '') // the copy waiting to be restored never goes
-    for (const old of listBackups(o.root).slice(Math.max(1, o.keep))) {
+    for (const old of ownBackups(o.root, o.src.data).slice(Math.max(1, o.keep))) {
       if (old.name === hold) continue
       try { fs.rmSync(path.join(o.root, old.name), { recursive: true, force: true }) } catch { /* the new copy is made; the next one tries again */ }
     }
@@ -245,68 +321,152 @@ export function pendingRestore(dataDir: string): string | undefined {
   }
 }
 
+// --- putting copies in place: everything new is written beside the live data first, then only renames ---
+const NEW = '.restore-new'
+const OLD = '.restore-old'
+const DB = ['engine.db', 'engine.db-wal', 'engine.db-shm']
+const damagedMark = (now: Date) => `.damaged-${nameOf(now)}`
+/** Where a live file waits, or stays, once replaced: engine.db<mark>, engine.db<mark>-wal. */
+const aside = (live: string, mark: string) => live.replace(/(-wal|-shm)?$/, `${mark}$1`)
+const remove = (f: string) => fs.rmSync(f, { recursive: true, force: true })
+/** Everything a restore may replace. */
+const livesOf = (src: Sources) => [...new Set([...DATA, ...DB])].map((f) => path.join(src.data, f)).concat(src.brain)
+
+/** The live files go aside and their <live>.restore-new come in; a failure puts everything back. */
+function swap(lives: string[], mark: string): void {
+  const placed: string[] = []
+  try {
+    for (const l of lives) if (fs.existsSync(l)) fs.renameSync(l, aside(l, mark))
+    for (const l of lives) if (fs.existsSync(l + NEW)) {
+      fs.renameSync(l + NEW, l)
+      placed.push(l)
+    }
+  } catch (e) {
+    for (const l of placed) remove(l)
+    unswap(lives, mark)
+    throw e
+  }
+}
+/** Undoes a swap that was cut, from what is on the disk. */
+function unswap(lives: string[], mark: string): void {
+  for (const l of lives) if (fs.existsSync(aside(l, mark))) {
+    remove(l)
+    fs.renameSync(aside(l, mark), l)
+  }
+}
+/** The restored database, before it goes in: access and secrets as this machine has them now (from `live`, when it can be read). */
+function adopt(file: string, live: string, now: number): void {
+  const from = (read: (f: string) => Kept): Kept => { try { return read(live) } catch { return [] } }
+  putAccess(file, from(readAccess), now)
+  putSecrets(file, from(keepSecrets))
+}
+export const isDamaged = (e: unknown) => [11, 26].includes(sqliteCode(e) ?? 0) // CORRUPT, NOTADB: never busy, locked, full, no permission
+
+/** The database cannot be opened: this computer's newest copy that is whole takes its place, or an empty one when it has none. Attachments
+ *  and notes on the disk are newer and stay. The damaged file is kept as engine.db.damaged-<date>. The copy's date, null without one. */
+export function replaceDamaged(o: { src: Sources; dataDir: string; now: Date }): number | null {
+  const root = backupRoot(readBackupSettings(o.dataDir), o.src)
+  const live = path.join(o.src.data, 'engine.db')
+  let used: BackupInfo | undefined
+  for (const b of ownBackups(root, o.dataDir)) {
+    const from = path.join(root, b.name, 'data', 'engine.db')
+    remove(live + NEW)
+    if (!fs.existsSync(from)) continue
+    fs.copyFileSync(from, live + NEW)
+    if (!whole(live + NEW)) continue
+    used = b
+    break
+  }
+  if (!used) {
+    remove(live + NEW)
+    if (readBackupSettings(o.dataDir).folder && !fs.existsSync(root)) throw new Error('the backup folder is away') // a drive to plug in: not the same as having no copy
+  } else adopt(live + NEW, live, o.now.getTime())
+  let mark = damagedMark(o.now)
+  while (fs.existsSync(aside(live, mark))) mark += '-2' // a restore put this one in a moment ago
+  // Cut between the renames, the next start puts the damaged file back and comes here again, instead of opening an empty database.
+  const marker = path.join(o.dataDir, PENDING)
+  fs.writeFileSync(marker, JSON.stringify({ swapping: mark }), { flush: true })
+  swap(DB.map((f) => path.join(o.src.data, f)), mark)
+  fs.rmSync(marker, { force: true })
+  failed(used ? 'db_replaced' : 'db_lost', true)
+  return used?.createdAt ?? null
+}
+function whole(file: string): boolean {
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(file)
+    return Object.values(db.prepare('PRAGMA quick_check(1)').get() ?? {})[0] === 'ok'
+  } catch (e) {
+    if (isDamaged(e)) return false
+    throw e
+  } finally {
+    db?.close()
+  }
+}
+
 /** What went wrong in a copy nobody was watching (at start, or the daily one), for the Backup page. */
 let problem: { code: string; restore: boolean } | null = null
 const failed = (code: string, restore: boolean) => ((problem = { code, restore }), { error: code })
 const codeOf = (e: unknown): string => {
   const code = (e as NodeJS.ErrnoException).code
-  return code === 'ENOSPC' ? 'disk_full' : code && ['ENOENT', 'EACCES', 'EPERM', 'EROFS', 'ENOTDIR', 'EEXIST', 'EINVAL'].includes(code) ? 'folder_unusable' : 'failed'
+  return code === 'ENOSPC' || sqliteCode(e) === 13 /* FULL */ ? 'disk_full' : code && ['ENOENT', 'EACCES', 'EPERM', 'EROFS', 'ENOTDIR', 'EEXIST', 'EINVAL'].includes(code) ? 'folder_unusable' : 'failed'
 }
 
 /** Before the database opens: a staged restore (after a safety copy of what it replaces, so it can be undone), else a
  *  copy when the app was updated since the last one (the data as the old version left it) or there is no copy yet. onCopy: a copy, which can take
- *  minutes, begins. Never throws. */
+ *  minutes, begins. Throws only when a restore cut halfway cannot be undone now: opening would then start an empty database. */
 export async function backupAtStart(o: { src: Sources; dataDir: string; appVersion: string; now: Date; onCopy?(): void }): Promise<{ restored?: string; error?: string }> {
+  sweepPrivate(o.src.data)
   let restoring = false
+  let mark = OLD
+  let swapping = false
+  const marker = path.join(o.dataDir, PENDING)
+  let staged: { root?: unknown; name?: unknown; swapping?: unknown } | undefined
+  try {
+    staged = JSON.parse(fs.readFileSync(marker, 'utf8'))
+  } catch {}
+  // The power went during the swap: back to how it was, and the restore runs again. Without that mark what is aside is only left over.
+  if (typeof staged?.swapping === 'string') unswap(livesOf(o.src), staged.swapping)
+  else for (const l of livesOf(o.src)) try { remove(aside(l, OLD)) } catch { /* held by another program: the next start tries again */ }
   try {
     const s = readBackupSettings(o.dataDir)
     // Copies made before they were private to this user.
     if (process.platform !== 'win32') for (const b of listBackups(backupRoot(s, o.src))) try { fs.chmodSync(path.join(backupRoot(s, o.src), b.name), 0o700) } catch { /* a drive without permissions */ }
-    const marker = path.join(o.dataDir, PENDING)
-    let staged: { root?: unknown; name?: unknown } | undefined
-    try {
-      staged = JSON.parse(fs.readFileSync(marker, 'utf8'))
-    } catch {}
     if (staged) {
       restoring = true
-      fs.rmSync(marker, { force: true }) // one attempt: a restore that fails must not run on every start
       const { root, name } = staged
       if (typeof root !== 'string' || typeof name !== 'string' || !NAME.test(name) || !manifest(path.join(root, name))
-        || !Object.keys(o.src).some((k) => fs.existsSync(path.join(root, name, k)))) return failed('restore_gone', true)
-      o.onCopy?.()
-      await createBackup({ src: o.src, root, appVersion: o.appVersion, reason: 'before-restore', now: o.now, keep: s.keep + 1, hold: name })
-      for (const [k, dir] of Object.entries(o.src)) {
-        const from = path.join(root, name, k)
-        if (!fs.existsSync(from)) continue
-        const aside = `${dir}.substituida`
-        fs.rmSync(aside, { recursive: true, force: true })
-        // In the data dir only what a copy holds is replaced (keys, settings and the browser profile stay). The database's
-        // side files go too: an old WAL next to the restored database would corrupt it.
-        if (k === 'data') {
-          const file = path.join(dir, 'engine.db')
-          const kept = keepSecrets(file) // the copy has none: this machine's go back in
-          const access = readAccess(file)
-          for (const f of [...DATA, 'engine.db-wal', 'engine.db-shm']) fs.rmSync(path.join(dir, f), { recursive: true, force: true })
-          fs.cpSync(from, dir, { recursive: true })
-          putAccess(file, access, o.now.getTime())
-          putSecrets(file, kept)
-        } else {
-          if (fs.existsSync(dir)) fs.renameSync(dir, aside)
-          try {
-            fs.cpSync(from, dir, { recursive: true })
-            fs.rmSync(aside, { recursive: true, force: true })
-          } catch (e) {
-            fs.rmSync(dir, { recursive: true, force: true })
-            if (fs.existsSync(aside)) fs.renameSync(aside, dir)
-            throw e
-          }
-        }
+        || !Object.keys(o.src).some((k) => fs.existsSync(path.join(root, name, k)))) {
+        fs.rmSync(marker, { force: true })
+        return failed('restore_gone', true)
       }
+      o.onCopy?.()
+      try {
+        await createBackup({ src: o.src, root, appVersion: o.appVersion, reason: 'before-restore', now: o.now, keep: s.keep + 1, hold: name })
+      } catch (e) {
+        if (!isDamaged(e)) throw e
+        mark = damagedMark(o.now) // no copy can be made of a damaged file: what is replaced stays beside it, whole
+      }
+      const copy = path.join(root, name)
+      for (const l of livesOf(o.src)) remove(aside(l, mark)) // all of them: undoing a cut swap would take an old leftover for the live one
+      const lives = livesOf(o.src).filter((l) => fs.existsSync(path.join(copy, l === o.src.brain ? 'brain' : 'data')))
+      for (const l of lives) {
+        const from = l === o.src.brain ? path.join(copy, 'brain') : path.join(copy, 'data', path.basename(l))
+        remove(l + NEW)
+        if (fs.existsSync(from)) fs.cpSync(from, l + NEW, { recursive: true })
+      }
+      const db = path.join(o.src.data, 'engine.db')
+      adopt(db + NEW, db, o.now.getTime())
+      fs.writeFileSync(marker, JSON.stringify({ root, name, swapping: mark }), { flush: true })
+      swapping = true
+      swap(lives, mark)
+      fs.rmSync(marker, { force: true })
+      if (mark === OLD) for (const l of lives) try { remove(aside(l, OLD)) } catch { /* the next start tries again */ }
       return { restored: name }
     }
     if (!s.enabled) return {}
     const root = backupRoot(s, o.src)
-    const latest = listBackups(root)[0]
+    const latest = ownBackups(root, o.dataDir)[0]
     if (latest ? latest.appVersion !== o.appVersion : fs.existsSync(path.join(o.src.data!, 'engine.db'))) {
       o.onCopy?.()
       await createBackup({ src: o.src, root, appVersion: o.appVersion, reason: 'before-update', now: o.now, keep: s.keep })
@@ -314,6 +474,11 @@ export async function backupAtStart(o: { src: Sources; dataDir: string; appVersi
     return {}
   } catch (e) {
     failed(codeOf(e), restoring)
+    if (restoring) {
+      if (swapping && livesOf(o.src).some((l) => fs.existsSync(aside(l, mark)))) throw e // not all of it could be put back: the next start does
+      fs.rmSync(marker, { force: true }) // one attempt: a restore that fails must not run on every start
+      for (const l of livesOf(o.src)) try { remove(l + NEW) } catch { /* the next restore removes it */ }
+    }
     return { error: (e as Error).message }
   }
 }
@@ -331,7 +496,7 @@ export async function backupIfDue(o: { src: Sources; dataDir: string; appVersion
   const s = readBackupSettings(o.dataDir)
   if (!s.enabled) return undefined
   const root = backupRoot(s, o.src)
-  const latest = listBackups(root)[0]
+  const latest = ownBackups(root, o.dataDir)[0]
   if (latest && o.now.getTime() - latest.createdAt < DAY) return undefined
   try {
     const made = await createBackup({ src: o.src, root, appVersion: o.appVersion, reason: 'daily', now: o.now, keep: s.keep })

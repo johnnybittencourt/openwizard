@@ -394,6 +394,10 @@ import(${JSON.stringify(pathToFileURL(HERE).href)})\n`)
 // --- fake launcher ---------------------------------------------------------------------------------
 if (process.argv[1] && path.resolve(process.argv[1]) === HERE) {
   const q = process.argv.splice(2, 1)[0]!
+  if (process.argv[2] === 'login') { // `codex login status`: never takes a queued recording
+    console.log('Logged in using ChatGPT')
+    process.exit(0)
+  }
   let taken: string | undefined
   for (const f of fs.existsSync(q) ? fs.readdirSync(q).filter((f) => f.endsWith('.json')).sort() : []) {
     try {

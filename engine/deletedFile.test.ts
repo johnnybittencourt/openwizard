@@ -10,7 +10,7 @@ import { systemClock } from './clock.js'
 import { openDb, tx } from './db.js'
 import { diffRoutes } from './diff.js'
 import { createGit } from './gitexec.js'
-import { testEnv } from './gitkit.js'
+import { gitRaw, testEnv } from './gitkit.js'
 import { DEFAULT_SETTINGS, type FileView } from './model.js'
 import { findCli } from './procs.js'
 import { ADAPTERS } from './providers/index.js'
@@ -177,6 +177,36 @@ test('restore never writes through a folder that became a link to outside the pr
   fs.unlinkSync(path.join(repoDir, 'sub'))
   assert.equal((await go()).status, 200, 'the folder gone: created again')
   assert.equal(fs.readFileSync(path.join(repoDir, 'sub', 'file.txt'), 'utf8'), 'x')
+})
+
+test('a file deleted in a project inside a bigger repository is shown and restored by its repository path; a file written again is never overwritten', async (t) => {
+  const env = setup()
+  t.after(() => env.cleanup())
+  if (!(await env.git.available()).ok) return t.skip('git not available')
+  const { db, git, cp, repoDir } = env
+  assert.equal(gitRaw(repoDir, ['init', '-q']).code, 0)
+  const sub = path.join(repoDir, 'sub'), file = path.join(sub, 'x.txt')
+  fs.mkdirSync(sub)
+  db.prepare('UPDATE conversations SET cwd = ?').run(sub)
+  await cp.beforeTurn('t1')
+  fs.writeFileSync(file, 'old\n')
+  await cp.afterTurn('t1')
+  await git.drain()
+  fs.rmSync(file)
+  const c = { db, git, now: () => Date.now() } as unknown as RouteCtx
+  const go = (method: string, p: string, body?: unknown) => {
+    const url = new URL(`http://localhost/api/conversations/c1/${p}`)
+    const r = diffRoutes.find((x) => x.method === method && x.path.test(url.pathname))!
+    return r.run(c, dummyReq, url, r.path.exec(url.pathname)!, body)
+  }
+  const seen = (await go('GET', 'file?path=sub/x.txt&base=root')).body as FileView
+  assert.deepEqual([seen.deleted, seen.text], [true, 'old\n'])
+  fs.writeFileSync(file, 'written again\n')
+  assert.deepEqual(await go('POST', 'file/restore', { path: 'sub/x.txt', base: 'root' }), { status: 409, body: { error: 'exists' } })
+  assert.equal(fs.readFileSync(file, 'utf8'), 'written again\n')
+  fs.rmSync(file)
+  assert.equal((await go('POST', 'file/restore', { path: 'sub/x.txt', base: 'root' })).status, 200)
+  assert.equal(fs.readFileSync(file, 'utf8'), 'old\n')
 })
 
 test('turn summary sets logged only when an ok log_entry tool ran', async (t) => {

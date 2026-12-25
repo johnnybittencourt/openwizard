@@ -176,8 +176,8 @@ export function recover(db: Db, ctx: LostCtx & { prevClean: boolean }): EventDat
       for (const k of Object.keys(n) as (keyof LostCounts)[]) out[k] += n[k]
     }
     failpoint('recover.mid')
-    // c. Questions left open.
-    for (const a of many<Attention>(db, `SELECT * FROM attention WHERE state = 'pending'`)) {
+    // c. Questions left open. One about calling a bot waits in the database alone, so it stays.
+    for (const a of many<Attention>(db, `SELECT * FROM attention WHERE state = 'pending' AND provider_request_id NOT LIKE 'pass:%'`)) {
       const closed = { state: 'expired', decision: 'deny', closed_at: w.now } as const
       patch(db, 'attention', a.id, closed)
       emit(w, conv(a.conversation_id), 'attention.changed', { attention: attentionView({ ...a, ...closed }) })

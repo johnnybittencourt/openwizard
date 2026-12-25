@@ -1,8 +1,9 @@
 // Live provider sessions, the effect worker (one effect per lane), delta coalescing and the 1 s tick:
 // watchdog (silence is not an end), first-reply, ack and ready deadlines, attention expiry, idle close, compact chip.
 // Adapters only emit normalized events; every fact goes through Facts (one transaction each).
+import { stat } from 'node:fs/promises'
 import type { Clock } from './clock.js'
-import { onCommit, tx, type Db } from './db.js'
+import { onCommit, sqliteCode, tx, type Db } from './db.js'
 import type { Checkpoints } from './checkpoint.js'
 import { ACTIVE_TURN, Crash, crashed, failpoint, MAX, MS, OUTWARD, type Attention, type Bin, type Effect, type EffectPayload,
   type Facts, type Failure, type FailureClass, type LiveSession, type OpenOpts, type ProviderAdapter, type ProviderEvent, type ProviderId,
@@ -20,6 +21,7 @@ export class Coalescer {
   private bytes = 0
   private fresh = false // text arrived since the last timed flush
   private timer: NodeJS.Timeout | undefined
+  private refused = false // out threw: only the timer tries again, not every piece that arrives
   constructor(private out: (chunk: string) => void, private ms: number = MS.flush, private max: number = MAX.flushBytes) {}
   get pending(): boolean {
     return this.buf.length > 0
@@ -28,18 +30,26 @@ export class Coalescer {
     this.buf += s
     this.bytes += Buffer.byteLength(s)
     this.fresh = true
-    if (this.bytes >= this.max) this.flush(true)
+    if (this.bytes >= this.max && !this.refused) this.flush(true)
     else this.timer ??= setTimeout(() => this.tick(), this.ms)
   }
-  /** Everything now; keepWord holds back the trailing partial word (all of it when the buffer has no whitespace). */
-  flush(keepWord = false): void {
+  /** Everything now; keepWord holds back the trailing partial word (all of it when the buffer has no whitespace).
+   *  When out throws, the text stays here and is tried again in a second: false. */
+  flush(keepWord = false): boolean {
     this.cancelTimer()
     const cut = keepWord ? this.buf.search(/\s\S*$/) + 1 || (this.bytes >= this.max ? this.buf.length : 0) : this.buf.length
-    if (!cut) return
-    const s = this.buf.slice(0, cut)
+    if (!cut) return true
+    try {
+      this.out(this.buf.slice(0, cut))
+    } catch {
+      this.refused = true
+      this.timer = setTimeout(() => this.tick(), MS.tick)
+      return false
+    }
+    this.refused = false
     this.buf = this.buf.slice(cut)
     this.bytes = Buffer.byteLength(this.buf)
-    this.out(s)
+    return true
   }
   cancel(): void {
     this.cancelTimer()
@@ -51,7 +61,7 @@ export class Coalescer {
     const keep = this.fresh
     this.fresh = false
     this.flush(keep) // a quiet window flushes the held word too
-    if (this.buf) this.timer = setTimeout(() => this.tick(), this.ms)
+    if (this.buf) this.timer ??= setTimeout(() => this.tick(), this.ms)
   }
   private cancelTimer() {
     clearTimeout(this.timer)
@@ -63,11 +73,15 @@ export class Coalescer {
 type Cur = { id: string; lastFrame: number; tools: Set<string>; typing?: Set<string> /* calls that type into a page */; reading?: Set<string> /* and that read its fields */; sendAt?: number; writtenAt?: number; ackedAt?: number; firstOut?: boolean
   slowSent?: boolean; stopAt?: number; stallAt?: number; retry?: { n: number; at: number /* of the last one */; failure: Failure }
   resetsAt?: number; waitAck?: (acked: boolean) => void; done?: boolean; quietSent?: boolean /* turn.quiet told, until a frame */
+  pendingEnd?(): void /* its end could not be saved: tried again at every tick, before any deadline */
   parked?: number /* interrupt effect waiting on the ack */; start?: number /* startTurn effect waiting on open() or the write */
   before?: Promise<void> /* the checkpoint of before the write, saved: the later captures wait for it */
   gone: Promise<undefined>; release(): void /* finish() resolves gone: an open or a write nobody waits for anymore */ }
-type Live = LiveSession & { sid: string; detached: boolean; exited?: string; gotLine: boolean; lastActivity: number
+type Live = LiveSession & { sid: string; detached: boolean; exited?: string; guest?: true /* OpenOpts.guest */; stale?: boolean /* its login changed: the next turn opens it again */; gotLine: boolean; lastActivity: number
   real: number /* performance.now() of the last activity, for idle() */; text: Coalescer; cur?: Cur }
+
+/** Full, or a disk that fails for a moment: the transaction rolled back whole, so the same write can be tried again. */
+const canRetry = (e: unknown) => [5, 10, 13].includes(sqliteCode(e) ?? 0) // BUSY, IOERR, FULL
 
 /** What the agent types into a page never reaches the store, the events or the screen: not the input, nor a result that echoes the fields. */
 function withoutTyped<E extends ProviderEvent>(c: Cur, e: E): E {
@@ -98,6 +112,7 @@ export type RuntimeDeps = { db: Db; clock: Clock; facts: Facts; adapters: Partia
   cp?: Checkpoints /* restore points: before each turn's write, after outward tools, after each end; never fail a turn */ }
 export type Runtime = { readonly live: ReadonlyMap<string, LiveSession>; wake(): void; tick(): void; idle(): Promise<void>
   warm(o: WarmOpts): void /* opens it now; the lane's next turn takes it when it would open the very same thing */
+  relogin(provider: ProviderId, accountId: string | null): void /* that login changed: what is open still holds the old one */
   detach(): void; close(): Promise<void>; abandon(): void
   quiet(turnId: string): number | undefined /* the last provider frame while turn.quiet holds, for the snapshot */ }
 
@@ -138,14 +153,20 @@ export function createRuntime(d: RuntimeDeps): Runtime {
   }
   const one = <T>(sql: string, ...a: (string | number)[]) => db.prepare(sql).get(...a) as T | undefined
   const at = (now: number): W => ({ db, clock, now })
-  const liveFor = (turnId: string) => [...live.values()].find((l) => l.cur?.id === turnId && !l.cur.done)
+  const liveFor = (turnId: string) => [...live.values()].find((l) => l.cur?.id === turnId && !l.cur.done && !l.cur.pendingEnd)
   const ownToolOpen = (turnId: string, tool: string | null) => tool !== null && (OPEN_TOOLS.has(tool) || (tool === 'delegate_task' && !!d.delegates?.(turnId)))
 
   // --- live sessions ---------------------------------------------------------------------------
 
   const closing = new Map<string, Promise<unknown>>()
   const openCli = (a: ProviderAdapter, provider: ProviderId, o: OpenOpts, on: (ev: ProviderEvent) => void): Promise<ProviderSession> => {
-    const start = () => a.open({ ...o, bin: d.bins?.[provider] ?? o.bin, env: d.env ?? o.env, secrets: knownSecrets }, on)
+    const start = async () => {
+      // Started in a folder that is gone, a CLI fails as if it were not installed. A guest's AI has the folder on their machine.
+      if (a === d.adapters[provider] && a.caps.process !== 'none' && !(await stat(o.cwd).catch(() => null))?.isDirectory())
+        throw { class: 'other', code: 'cwd_unavailable', message: '', source: 'status' } satisfies Failure
+      if (stopped) throw failure('no_start', 'closing')
+      return a.open({ ...o, bin: d.bins?.[provider] ?? o.bin, env: d.env ?? o.env, secrets: knownSecrets }, on)
+    }
     const old = closing.get(o.sessionRowId)
     if (!old) return start()
     return old.then(() => {
@@ -178,14 +199,23 @@ export function createRuntime(d: RuntimeDeps): Runtime {
     warmed.delete(w.lane)
     void Promise.resolve(w.opening).then((s) => s?.close()).catch(noop).then(() => w.unused?.())
   }
+  function relogin(provider: ProviderId, accountId: string | null) {
+    for (const l of live.values()) if (l.provider === provider && (l.account ?? null) === accountId) l.stale = true
+    for (const w of [...warmed.values()]) if (w.provider === provider) cool(w)
+  }
   function newLive(sid: string, provider: ProviderId, lane: string): Live {
     const l: Live = { sid, provider, lane, state: 'opening', detached: false, gotLine: false, lastActivity: clock.now(),
-      real: performance.now(), text: new Coalescer((chunk) => guard(() => {
+      real: performance.now(), text: new Coalescer((chunk) => {
         const c = l.cur
         if (!c || c.done || l.detached) return
-        failpoint('delta.before_flush')
-        facts.text(c.id, redact(chunk))
-      })) }
+        try {
+          failpoint('delta.before_flush')
+          facts.text(c.id, redact(chunk))
+        } catch (e) {
+          fail(e)
+          if (canRetry(e)) throw e
+        }
+      }) }
     return l
   }
   function curOf(id: string): Cur {
@@ -238,6 +268,17 @@ export function createRuntime(d: RuntimeDeps): Runtime {
     facts.lost(c.id, { stderrTail: redact(stderrTail).slice(-MAX.stderrTail), reason })
     finish(l, c)
   }
+  /** The end of a turn: one the disk refuses is tried again at every tick, after its last words. */
+  function settle(l: Live, c: Cur, end: () => void) {
+    c.pendingEnd = () => settle(l, c, end)
+    if (!l.text.flush()) return
+    try {
+      end()
+    } catch (e) {
+      if (!canRetry(e)) c.pendingEnd = undefined
+      throw e
+    }
+  }
   function endNow(l: Live, c: Cur, failure: Failure, reason?: TurnEndReason) {
     l.text.flush()
     facts.ended(c.id, { outcome: 'failed', failure, reason })
@@ -258,12 +299,16 @@ export function createRuntime(d: RuntimeDeps): Runtime {
     }
     if (raw.t === 'exit') {
       if (l.state === 'opening') return void (l.exited = raw.stderrTail || `exit ${raw.code ?? raw.signal}`)
-      if (c) lostNow(l, c, 'exit', raw.stderrTail) // gone without an end: never an end
-      return kill(l)
+      if (c?.pendingEnd) return void (l.exited = 'ended') // it had finished: only the saving is late
+      if (!c) return kill(l)
+      return settle(l, c, () => { // gone without an end: never an end
+        lostNow(l, c, 'exit', raw.stderrTail)
+        kill(l)
+      })
     }
     if (raw.t === 'session') return facts.sessionId(l.sid, raw.id)
     if (raw.t === 'models' && raw.models.length) return void d.onModels?.(l.provider, raw.models)
-    if (raw.t === 'limitInfo' && raw.windows?.length) facts.limits(l.provider, raw.windows) // plan usage: not tied to a turn
+    if (raw.t === 'limitInfo' && raw.windows?.length && !l.stale) facts.limits(l.provider, raw.windows, l.account) // plan usage: not tied to a turn; a stale one runs on the login of before
     if (raw.t === 'wake') return c ? undefined : wakeUp(l, raw.what) // a turn is opening: that run is told in it
     if (raw.t === 'finished') return facts.finished(l.sid, redact(raw.what), raw.failed)
     if (!c) return
@@ -300,6 +345,8 @@ export function createRuntime(d: RuntimeDeps): Runtime {
           && (ownToolOpen(c.id, ownToolAsked(e.detail)) || facts.answeredAhead(c.id, e)))
           return void l.session?.answer(e.id, { allow: true }).catch(noop)
         return void facts.request(c.id, e)
+      case 'requestGone':
+        return facts.requestGone(c.id, e.id)
       case 'usage':
         return facts.usage(c.id, e.usage, !!e.cumulative)
       case 'limitInfo':
@@ -318,11 +365,13 @@ export function createRuntime(d: RuntimeDeps): Runtime {
           outcome = 'failed', failure = { class: 'stalled', message: '', source: 'status' }
         if (outcome === 'failed') failure ??= { class: 'other', message: '', source: 'status' }
         if (failure?.class === 'limit' && c.resetsAt !== undefined && (failure.resetsAt === undefined || c.resetsAt > now)) failure = { ...failure, resetsAt: c.resetsAt }
-        facts.ended(c.id, { outcome, failure, reason: c.stallAt !== undefined && outcome === 'failed' ? 'stalled' : undefined,
-          permissionDenials: e.permissionDenials, notice: e.notice, summary: e.summary })
-        finish(l, c)
-        // A person's Stop also ends what the turn left in the background: the CLI would go on by itself when that ends.
-        if (c.stallAt !== undefined || (leftWork(l) && one('SELECT 1 FROM turns WHERE id = ? AND stop_requested_at IS NOT NULL', c.id))) kill(l)
+        const reason = c.stallAt !== undefined && outcome === 'failed' ? 'stalled' : undefined
+        settle(l, c, () => {
+          facts.ended(c.id, { outcome, failure, reason, permissionDenials: e.permissionDenials, notice: e.notice, summary: e.summary })
+          finish(l, c)
+          // A person's Stop also ends what the turn left in the background: the CLI would go on by itself when that ends.
+          if (c.stallAt !== undefined || (leftWork(l) && one('SELECT 1 FROM turns WHERE id = ? AND stop_requested_at IS NOT NULL', c.id))) kill(l)
+        })
       }
     }
   }
@@ -399,11 +448,15 @@ export function createRuntime(d: RuntimeDeps): Runtime {
     const sid = c.open.sessionRowId
     let l = live.get(sid)
     const spawned = l?.session?.spawned
-    if (l && (l.exited || l.state === 'closing' || (spawned && adapter?.caps.respawnOn.some((k) => spawned[k] !== c.input[k])))) {
-      kill(l) // model, level or effort fixed at spawn changed: close and resume
+    if (l && (l.exited || l.stale || (l.account ?? null) !== (c.account ?? null) || l.guest !== c.open.guest || l.state === 'closing' || (spawned && adapter?.caps.respawnOn.some((k) => spawned[k] !== c.input[k])))) {
+      kill(l) // model, level or effort fixed at spawn changed, or its login, or the connectors it may use: close and resume
       l = undefined
     }
-    if (!l) live.set(sid, (l = newLive(sid, provider, e.lane))) // before any await: the running effect has a live owner
+    if (!l) { // before any await: the running effect has a live owner
+      live.set(sid, (l = newLive(sid, provider, e.lane)))
+      l.account = c.account ?? null
+      l.guest = c.open.guest
+    }
     const cur = curOf(c.turnId)
     const L = l
     L.cur = cur
@@ -545,6 +598,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
           AND hold_reason IS NOT 'stopped' AND hold_reason IS NOT 'no_ai' AND NOT (hold_reason IS 'rest' AND hold_until > ?)`, l.lane, now)) kill(l)
       return
     }
+    if (c.pendingEnd) return c.pendingEnd()
     const t = one<Turn>('SELECT * FROM turns WHERE id = ?', c.id)
     if (!t || !ACTIVE_TURN.has(t.state)) return
     if (t.acked_at !== null) c.ackedAt ??= t.acked_at
@@ -619,7 +673,8 @@ export function createRuntime(d: RuntimeDeps): Runtime {
   const busy = () => scheduled || lanes.size > waiting.size || claimable() || [...live.values()].some((l) =>
     l.text.pending || l.state === 'opening' || (l.cur && !l.cur.done && performance.now() - l.real < (l.gotLine ? QUIET_MS : SPAWN_QUIET_MS)))
 
-  function detach() { // from here on no fact is written: turns stay active for the next boot
+  function detach(flush = true) { // from here on no fact is written: turns stay active for the next boot
+    if (flush && !stopped) for (const l of live.values()) l.text.flush() // the last words: the session believes they were delivered
     stopped = true
     unsub()
     for (const l of live.values()) {
@@ -632,6 +687,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
   return {
     live,
     warm,
+    relogin,
     wake,
     tick,
     async idle() {
@@ -655,7 +711,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
       await Promise.race([Promise.allSettled(all.map(async (s) => (await s)?.close())), sleep(MS.shutdownCap)])
     },
     abandon() {
-      detach()
+      detach(false)
       for (const l of live.values()) void l.session?.close().catch(noop) // the reaper does this after a real crash
       live.clear()
       for (const w of warmed.values()) cool(w)

@@ -42,6 +42,7 @@ export function nextRun(c: Cron, after: number): number | null {
     if (!day) { d.setDate(d.getDate() + 1); d.setHours(0, 0); continue }
     if (!c.f[1]!.has(d.getHours())) { d.setHours(d.getHours() + 1, 0); continue }
     if (!c.f[0]!.has(d.getMinutes())) { d.setMinutes(d.getMinutes() + 1); continue }
+    if (d.getTime() <= after) { d.setHours(d.getHours() + 1, 0); continue } // the hour that repeats when the clocks go back
     return d.getTime()
   }
   return null

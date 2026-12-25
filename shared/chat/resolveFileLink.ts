@@ -153,10 +153,12 @@ export function pickBestWorkspaceMatch(relPath: string, files: readonly string[]
   const needle = norm.toLowerCase()
   const suffix = `/${needle}`
 
+  const name = needle.slice(needle.lastIndexOf('/') + 1)
   let exactCi: string | null = null
   const suffixMatches: string[] = []
 
   for (const raw of files) {
+    if (!raw.toLowerCase().includes(name)) continue // the list may be a whole repository
     const f = normalizeRelPath(raw)
     if (f === norm) return f
     const low = f.toLowerCase()

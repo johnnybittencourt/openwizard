@@ -9,9 +9,10 @@ import { fileURLToPath } from 'node:url'
 import { nextAction } from '../shared/chat/gitaction.js'
 import { createActions } from './actions.js'
 import { HttpError, readJson, type Route, type RouteCtx, type RouteOut } from './api.js'
-import { classifyPush, fetchKey, gitRoutes, githubRepo, linesOf, okPath, parseGitVersion, parseStatus, prCreateArgs, prForm, rootKey } from './git.js'
+import { classifyPush, fetchKey, gitRoutes, githubRepo, linesOf, okPath, gitOut, parseGitVersion, parseStatus, prCreateArgs, prForm, rootKey } from './git.js'
+import { fileIndex } from './fileIndex.js'
 import { mrUrl } from './glab.js'
-import { assertGitStateEqual, bareOrigin, commit, cpHarness, git, gitRaw, ID, rmTemp, snapshotGitState, tempRepo, write } from './gitkit.js'
+import { assertGitStateEqual, bareOrigin, commit, cpHarness, git, gitRaw, ID, rmTemp, snapshotGitState, tempRepo, trap, write } from './gitkit.js'
 import type { Bin, GitView } from './model.js'
 import { glabBin, tempDir } from './testkit.js'
 import { worktreeRoutes } from './worktree.js'
@@ -141,6 +142,131 @@ test('the commit dialog list: every uncommitted path, with this conversation\'s 
     assert.deepEqual(by['mine.txt'], { path: 'mine.txt', status: 'A', added: 1, removed: 0, mine: true })
     assert.equal(r.body.files, 4)
     assert.equal((await call('GET', `/api/conversations/${conv}/git`)).body.changes, undefined, 'only on ?files=1')
+  })
+})
+
+test('the commit dialog list: a new folder shows its files, this conversation\'s ones marked; committing one leaves the others', async () => {
+  await withRepo(undefined, async ({ h, repo, conv, call, view }) => {
+    write(repo, 'newdir/x.txt', 'x\n')
+    write(repo, 'newdir/person.txt', 'p\n')
+    const { turnId } = h.start(conv)
+    h.end(turnId)
+    h.db.prepare(`INSERT INTO turn_files (turn_id, path, status) VALUES (?, 'newdir/x.txt', 'A')`).run(turnId)
+    const files = async () => ((await call('GET', `/api/conversations/${conv}/git?files=1`)).body.changes as { path: string; mine: boolean; added: number }[]).map((x) => [x.path, x.mine, x.added])
+    assert.deepEqual(await files(), [['newdir/person.txt', false, 1], ['newdir/x.txt', true, 1]])
+    assert.equal((await view()).files, 1, 'the chip still counts the folder once')
+    const r = await call('POST', `/api/conversations/${conv}/git/commit`, { paths: ['newdir/x.txt'], message: 'x' })
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    assert.equal(git(repo, 'show', '--name-status', '--format=', 'HEAD'), 'A\tnewdir/x.txt')
+    assert.equal(git(repo, 'status', '--porcelain'), '?? newdir/person.txt')
+    git(repo, 'config', 'status.showUntrackedFiles', 'no')
+    assert.deepEqual(await files(), [], 'someone who hides untracked files keeps them hidden')
+    git(repo, 'config', '--unset', 'status.showUntrackedFiles')
+    for (let i = 0; i < 2_001; i++) write(repo, `many/${i}`, '')
+    assert.deepEqual((await files()).map((x) => x[0]), ['many/', 'newdir/person.txt'], 'too many to list: the folder as one row')
+  })
+})
+
+test('a filter named by the repository itself: looking never runs it, a commit still stores what it makes', async () => {
+  await withRepo(undefined, async ({ h, repo, conv, call, view }) => {
+    const marker = path.join(h.dirs.data, 'ran'), js = path.join(h.dirs.data, 'filter.js')
+    fs.writeFileSync(js, `require('fs').appendFileSync(${JSON.stringify(marker)}, 'x');process.stdin.on('data',c=>process.stdout.write('SEALED:'+c))`)
+    const cmd = [process.execPath, js].map((p) => `"${p.replace(/\\/g, '/')}"`).join(' ')
+    git(repo, 'config', 'filter.own.clean', cmd)
+    git(repo, 'config', 'filter.own.required', 'true')
+    git(repo, 'config', 'diff.own.textconv', cmd)
+    write(repo, '.gitattributes', '*.txt filter=own diff=own\n')
+    write(repo, 'a.txt', 'secret\n')
+    const later = new Date(Date.now() + 60_000)
+    fs.utimesSync(path.join(repo, 'b.txt'), later, later) // a copied folder: every file is read again
+    const seen = await view()
+    write(repo, 'new/x.txt', 'x\n')
+    await call('GET', `/api/conversations/${conv}/git?files=1`)
+    fs.rmSync(path.join(repo, 'new'), { recursive: true })
+    assert.equal(fs.existsSync(marker), false, 'the view ran it')
+    assert.equal(seen.files, 2)
+    await call('POST', `/api/conversations/${conv}/git/write`, { kind: 'commit' })
+    assert.equal((await call('POST', `/api/conversations/${conv}/git/pr-draft`, {})).status, 200)
+    assert.equal(fs.existsSync(marker), false, 'the text of a commit or pull request ran it')
+    assert.ok((await fileIndex(repo, { git: h.git, fresh: true })).files.includes('a.txt'))
+    assert.equal(fs.existsSync(marker), false, 'the file search ran it')
+    const turn = h.start(conv)
+    await h.cp.beforeTurn(turn.turnId)
+    h.end(turn.turnId)
+    await h.cp.afterTurn(turn.turnId)
+    assert.equal(h.cpOf(turn.turnId)!.state, 'ok')
+    assert.equal(fs.existsSync(marker), false, 'the restore point ran it')
+    const r = await call('POST', `/api/conversations/${conv}/git/commit`, { paths: ['a.txt'], message: 'Seal' })
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    assert.equal(git(repo, 'show', 'HEAD:a.txt').trim(), 'SEALED:secret')
+  })
+})
+
+test("a filter named by a repository inside the repository: neither runs it, and a restore point still records where that one is", async () => {
+  await withRepo(undefined, async ({ h, repo, conv, view }) => {
+    const marker = path.join(h.dirs.data, 'ran'), js = path.join(h.dirs.data, 'filter.js'), sub = path.join(repo, 'sub')
+    fs.writeFileSync(js, `require('fs').appendFileSync(${JSON.stringify(marker)}, 'x');process.stdin.pipe(process.stdout)`)
+    write(sub, 'a.txt', 'one\n')
+    write(sub, '.gitattributes', '*.txt filter=own\n')
+    git(sub, 'init', '-q')
+    for (const [k, v] of Object.entries(IDENTITY)) git(sub, 'config', k, v)
+    git(sub, 'add', '.')
+    git(sub, 'commit', '-q', '-m', 'one')
+    git(sub, 'config', 'filter.own.clean', [process.execPath, js].map((p) => `"${p.replace(/\\/g, '/')}"`).join(' '))
+    git(repo, 'add', 'sub')
+    git(repo, 'commit', '-q', '-m', 'sub')
+    const point = async () => {
+      const turn = h.start(conv)
+      await h.cp.beforeTurn(turn.turnId)
+      h.end(turn.turnId)
+      await h.cp.afterTurn(turn.turnId)
+      return git(repo, 'ls-tree', h.cpOf(turn.turnId)!.after!, 'sub').split(/\s/)[2]
+    }
+    const later = new Date(Date.now() + 60_000)
+    fs.utimesSync(path.join(sub, 'a.txt'), later, later)
+    write(repo, 'b.txt', 'changed\n')
+    assert.equal((await view()).files, 1)
+    assert.equal(fs.existsSync(marker), false, 'the view ran it')
+    const first = git(sub, 'rev-parse', 'HEAD').trim()
+    assert.equal(await point(), first)
+    assert.equal(fs.existsSync(marker), false, 'the restore point ran it')
+    git(sub, 'commit', '-q', '--allow-empty', '-m', 'two')
+    fs.rmSync(marker, { force: true })
+    assert.notEqual(git(sub, 'rev-parse', 'HEAD').trim(), first)
+    assert.equal(await point(), git(sub, 'rev-parse', 'HEAD').trim())
+    assert.equal(fs.existsSync(marker), false, 'the restore point ran it')
+  })
+})
+
+test('reading a repository that lacks an object, has a signed commit or a hook in its config runs no program it names', async () => {
+  await withRepo(undefined, async ({ h, repo, conv, call, view }) => {
+    const t = trap(repo)
+    const gpg = path.join(path.dirname(repo), 'gpg.sh').replace(/\\/g, '/')
+    fs.writeFileSync(gpg, `#!/bin/sh\n${t.cmd}\n`, { mode: 0o755 })
+    const signed = gitRaw(repo, ['hash-object', '-t', 'commit', '-w', '--stdin'], git(repo, 'cat-file', 'commit', 'HEAD')
+      .replace(/^committer .*$/m, '$&\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----') + '\n').out.toString().trim()
+    git(repo, 'update-ref', 'HEAD', signed)
+    git(repo, 'config', 'log.showSignature', 'true')
+    git(repo, 'config', 'gpg.program', gpg)
+    git(repo, 'config', 'hook.x.command', t.cmd)
+    git(repo, 'config', 'hook.x.event', 'reference-transaction')
+    write(repo, 'a.txt', 'more\n')
+    const log = await gitOut({ git: h.git }, repo, ['log', '-n', '1', '--format=%s'])
+    assert.equal(log.out.trim(), 'init')
+    assert.equal(t.ran(), false, 'the signature check')
+    const turn = h.start(conv)
+    await h.cp.beforeTurn(turn.turnId)
+    h.end(turn.turnId)
+    await h.cp.afterTurn(turn.turnId)
+    assert.equal(h.cpOf(turn.turnId)!.state, 'ok')
+    assert.equal(t.ran(), false, 'the hook, on a restore point')
+
+    git(repo, 'remote', 'add', 'origin', repo)
+    for (const [k, v] of [['core.repositoryFormatVersion', '1'], ['extensions.partialClone', 'origin'], ['remote.origin.promisor', 'true'], ['remote.origin.uploadpack', t.end]]) git(repo, 'config', k!, v!)
+    fs.writeFileSync(path.join(repo, '.git', 'refs', 'heads', 'main'), `${'12'.repeat(20)}\n`)
+    await view()
+    await call('POST', `/api/conversations/${conv}/git/write`, { kind: 'commit' })
+    assert.equal(t.ran(), false, 'the missing object was asked for')
   })
 })
 
@@ -695,7 +821,9 @@ test('a project\'s branches and checkout answer for a draft; a folder without Gi
 
 test('written commit text: the style setting and the changes reach the model, the answer comes back as the message; no writer is refused', async () => {
   await withRepo(undefined, async ({ repo, conv, call, ctx, h }) => {
-    write(repo, 'a.txt', 'a\nmore lines\n')
+    const token = `ghp_${'a1B2c3D4e5'.repeat(4)}`
+    write(repo, 'a.txt', `a\nmore lines\nkey ${token}\n`)
+    git(repo, 'config', 'diff.external', 'a-program-the-repository-names')
     assert.deepEqual((await call('POST', `/api/conversations/${conv}/git/write`, { kind: 'commit' })).body, { error: 'no_writer' })
     const prompts: { prompt: string; model: string | undefined }[] = []
     ;(ctx as RouteCtx & { write?: (p: string, o?: { model?: string }) => Promise<string | null> }).write = async (prompt, o) => (prompts.push({ prompt, model: o?.model }), 'fix: a more\n\nExplains why.')
@@ -704,8 +832,21 @@ test('written commit text: the style setting and the changes reach the model, th
     const r = await call('POST', `/api/conversations/${conv}/git/write`, { kind: 'commit', paths: ['a.txt'] })
     assert.deepEqual(r.body, { text: 'fix: a more\n\nExplains why.' })
     assert.match(prompts[0]!.prompt, /always in portuguese/)
-    assert.match(prompts[0]!.prompt, /more lines/, 'the diff is in the prompt')
+    assert.match(prompts[0]!.prompt, /more lines/, 'the diff is in the prompt, whatever diff program the repository names')
+    assert.ok(!prompts[0]!.prompt.includes(token))
     assert.equal(prompts[0]!.model, 'claude:haiku')
+    // New files: their names and first lines; never the content of one that looks like a secret.
+    write(repo, 'feat/new.ts', `export const brandNew = 1\nconst t = '${token}'\n`)
+    write(repo, '.env', 'KEY=do-not-send\n')
+    const ask = async (paths: string[]) => (await call('POST', `/api/conversations/${conv}/git/write`, { kind: 'commit', paths }), prompts.at(-1)!.prompt)
+    const fresh = await ask(['feat/new.ts', '.env'])
+    assert.match(fresh, /feat\/new\.ts[^]*brandNew = 1/)
+    assert.ok(fresh.includes('.env') && !fresh.includes('do-not-send') && !fresh.includes(token))
+    const asked = prompts.length
+    assert.deepEqual((await call('POST', `/api/conversations/${conv}/git/write`, { kind: 'commit', paths: ['b.txt'] })).body, { error: 'no_writer' }, 'nothing changed: the model is not asked to guess')
+    assert.equal(prompts.length, asked)
+    git(repo, 'update-ref', '-d', 'HEAD') // a repository without a commit: everything is new
+    assert.match(await ask(['a.txt']), /more lines/)
     assert.equal((await call('POST', `/api/conversations/${conv}/git/write`, { kind: 'pr' })).status, 400)
     assert.equal((await call('POST', `/api/conversations/${conv}/git/write`, { kind: 'commit', paths: ['../x\0'] })).status, 400)
   })

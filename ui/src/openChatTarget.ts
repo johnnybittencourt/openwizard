@@ -76,7 +76,7 @@ export function openChatTarget(input: OpenChatTargetInput): boolean {
     ...candidates.map((c) => `candidate=${enc(c)}`),
     ...(input.turnId ? [`turn=${enc(input.turnId)}`] : []),
   ].join('&')
-  void getJson<{ ok?: boolean; path?: string; kind?: 'file' | 'dir' }>(`/api/conversations/${enc(convId)}/file/resolve?${qs}`)
+  void getJson<{ ok?: boolean; path?: string; kind?: 'file' | 'dir'; base?: 'root' }>(`/api/conversations/${enc(convId)}/file/resolve?${qs}`)
     .then((r) => {
       if (seq !== lookupSeq) return
       if (r.status === 200 && r.body?.ok && r.body.path) {
@@ -84,7 +84,7 @@ export function openChatTarget(input: OpenChatTargetInput): boolean {
           openFolderTab(convId, r.body.path)
           return
         }
-        openFileTab(convId, r.body.path, openOpts)
+        openFileTab(convId, r.body.path, r.body.base === 'root' ? { ...openOpts, root: true } : openOpts)
         return
       }
       openFileTab(convId, parsed.path, openOpts)

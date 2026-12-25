@@ -21,7 +21,7 @@ test('bot preamble: identity, Tools, SOUL, fenced memory, Rules, in that order',
   assert.match(text.slice(at('Rules')), /project Site/)
 })
 
-test('bot preamble: memory over the cap is cut by lines; the hash follows the content', () => {
+test('bot preamble: memory over the cap is cut by lines; the hash follows everything but the memory', () => {
   const long = Array.from({ length: BOT_MEMORY_LINES + 10 }, (_, i) => `fact ${i}`).join('\n')
   const { text } = buildBotPreamble({ ...base, memory: long })
   assert.ok(text.includes(`fact ${BOT_MEMORY_LINES - 1}\n`))
@@ -29,7 +29,7 @@ test('bot preamble: memory over the cap is cut by lines; the hash follows the co
   const h = buildBotPreamble(base).hash
   assert.equal(buildBotPreamble(base).hash, h)
   assert.notEqual(buildBotPreamble({ ...base, instructions: 'other' }).hash, h)
-  assert.notEqual(buildBotPreamble({ ...base, memory: 'other' }).hash, h)
+  assert.equal(buildBotPreamble({ ...base, memory: 'other' }).hash, h, 'a new fact does not send the instructions again')
 })
 
 test('bot preamble: in its own chat somebody always waits, so it is never told how to stay silent', () => {

@@ -716,9 +716,14 @@ export function useSlowRetry(row: TurnRow, resend: () => void): void {
 const ACTION: Record<string, 'providers' | 'retry' | 'compact' | null> = { limit: null, refused: null, too_many_files: 'compact', billing: 'providers',
   auth: 'providers', no_start: 'providers', model_missing: 'providers', context_overflow: 'compact' }
 
+export function ChangeFolderLink({ projectId }: { projectId: string }) {
+  const t = useT()
+  return <a className="link-btn" href={`#/configuracoes/projetos/${encodeURIComponent(projectId)}`}>{t('sp.projects.changeFolder')}</a>
+}
+
 /** "Você parou aqui." or the failure line with at most one action. */
-export function EndLine({ row, turn, provider, model, onRetry, onCompact }: { row: TurnRow; turn: TurnView | null; provider: string
-  model: string; onRetry?(): void; onCompact?(): void /* absent: a guest may not */ }) {
+export function EndLine({ row, turn, provider, model, ownFolderOf, onRetry, onCompact }: { row: TurnRow; turn: TurnView | null; provider: string
+  model: string; ownFolderOf?: string | null /* the project whose folder the chat works in */; onRetry?(): void; onCompact?(): void /* absent: a guest may not */ }) {
   const t = useT()
   const { lang } = usePrefs()
   const live = turn?.id === row.id ? turn : null
@@ -732,6 +737,15 @@ export function EndLine({ row, turn, provider, model, onRetry, onCompact }: { ro
       <p className="tl-end tl-failed" role="alert" data-testid="peer-offline-end">
         <AlertIcon size={14} /> <span>{t('share.peerOffline', { name: failure.message })}</span>
         <button type="button" className="link-btn" data-testid="retry" onClick={onRetry}>{t('common.retry')}</button>
+      </p>
+    )
+  }
+  if (failure.code === 'cwd_unavailable') {
+    return (
+      <p className="tl-end tl-failed" role="alert" data-testid="folder-gone-end">
+        <AlertIcon size={14} /> <span>{t(ownFolderOf ? 'error.project_folder_missing' : 'error.cwd_unavailable')}</span>
+        {ownFolderOf && <ChangeFolderLink projectId={ownFolderOf} />}
+        {onRetry && <button type="button" className="link-btn" data-testid="retry" onClick={onRetry}>{t('common.retry')}</button>}
       </p>
     )
   }

@@ -102,9 +102,7 @@ export function UpdateEverythingDialog({
         releasedAt: desktopUpdate.releasedAt,
       })
     }
-    if (appManual || confirm(t('upd.confirm', { version: desktopUpdate.version }))) {
-      window.desktop?.installUpdate?.()
-    }
+    window.desktop?.installUpdate?.() // the shell asks first when an AI is working
   }
 
   const handleCheckAll = async () => {

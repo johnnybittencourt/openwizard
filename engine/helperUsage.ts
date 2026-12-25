@@ -1,6 +1,7 @@
 // Helper model token usage store: tracks tokens spent by internal helper calls (titles, prompt suggestions,
 // branch names, commit/PR writing, review guides) separately from conversation usage.
 import type { HelperUsageByKind, HelperUsageDay, HelperUsageKind, HelperUsageSummary } from '../shared/views.js'
+import { windowStart } from '../shared/usageView.js'
 import type { Db } from './db.js'
 import { many } from './rows.js'
 
@@ -79,7 +80,7 @@ export function recordHelperUsage(db: Db, entry: HelperUsageRecord): void {
 
 /** Daily and per-kind helper token totals over the last `days`, grouped in the viewer's timezone. */
 export function helperUsageReport(db: Db, q: { now: number; days: number; tzOffsetMin: number }): HelperUsageSummary {
-  const since = q.now - q.days * 86_400_000
+  const since = windowStart(q.now, q.days, q.tzOffsetMin)
   const day = `strftime('%Y-%m-%d', (at + ${Math.trunc(q.tzOffsetMin) * 60_000}) / 1000, 'unixepoch')`
   const byDay = many<HelperUsageDay>(
     db,

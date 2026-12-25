@@ -3,6 +3,7 @@
 import type { Lang } from '../i18n/index.js'
 
 const MARK = /\p{M}/gu
+const LATIN_MARK = /[\u0300-\u036f]/g, OTHER_MARKS = /[\u0483-\u1dff\u20d0-\uffff]/ // where every other mark lives: \p{M} is slow
 const SPACE = /\s/u
 
 /** Normalized text plus, for each of its UTF-16 units, the index of the source unit it came from.
@@ -25,7 +26,12 @@ export function normMap(s: string, lang: Lang | string): { s: string; map: numbe
   return { s: out, map }
 }
 
-export const norm = (s: string, lang: Lang | string): string => normMap(s, lang).s
+/** normMap(s, lang).s, many times faster: a search reads whole histories. The final sigma is the one letter whose lower case depends on its neighbours. */
+export function norm(s: string, lang: Lang | string): string {
+  if (/^(tr|az|lt)\b/i.test(lang)) return normMap(s, lang).s
+  const d = s.replaceAll('Σ', 'σ').toLowerCase().normalize('NFD')
+  return d.replace(OTHER_MARKS.test(d) ? MARK : LATIN_MARK, '').replace(/\s+/g, ' ')
+}
 
 /** Non-overlapping occurrences of q in text, both normalized; an empty query counts nothing. */
 export function countHits(text: string, q: string, lang: Lang | string): number {

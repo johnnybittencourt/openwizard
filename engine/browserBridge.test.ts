@@ -415,6 +415,56 @@ test('browser site-allow skips repeat approvals while sensitive actions still as
   assert.deepEqual(delRes, { ok: false, error: 'denied' })
 })
 
+test('what the page says is sensitive asks with its real name, then goes once more; a page that changed again stops', async (t) => {
+  const s = await setup(t)
+  let says = 'sensitive:send:Send message'
+  const ui = connectFakeUi(s, (a) => a.op === 'key' && a.sensitive !== (/:(\w+):/.exec(says)?.[1]) ? { ok: false, error: says }
+    : { ok: true, data: { tabId: 'browser:1', url: 'https://a.example/', ...(a.op === 'read' ? { elements: [] } : {}) } })
+  t.after(() => ui.close())
+  await ui.ready()
+  s.db.prepare(`INSERT INTO kv (key, value) VALUES ('settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+    .run(JSON.stringify({ prefs: { browserAllowedSites: '["https://a.example"]' } }))
+  const at = '/api/conversations/c-ask/browser'
+  await s.req('POST', at, { op: 'read' })
+  const enter = () => s.req('POST', at, { op: 'key', key: 'Enter' }).then((r) => JSON.parse(r.body) as BrowserActionResult)
+  const keys = () => ui.seen.filter((r) => r.op === 'key')
+
+  const yes = enter()
+  const card = await answerNext(s, 'allow', 'press-1') as { sensitive?: string; input?: { target?: string } }
+  assert.deepEqual([card.sensitive, card.input?.target], ['send', 'Send message'])
+  assert.equal((await yes).ok, true)
+  assert.deepEqual(keys().map((r) => r.sensitive), [undefined, 'send'])
+  assert.notEqual(keys()[0]!.id, keys()[1]!.id)
+
+  const no = enter()
+  await answerNext(s, 'deny', 'press-2')
+  assert.deepEqual(await no, { ok: false, error: 'denied' })
+  assert.equal(keys().length, 3, 'a no presses nothing')
+
+  const moved = enter()
+  await answerNext(s, 'allow', 'press-3').then(() => (says = 'sensitive:delete:Delete'))
+  const r = await moved
+  assert.match(r.ok ? '' : r.error, /^page_changed/)
+})
+
+test('one action that is sensitive in two ways asks for each, and goes with both', async (t) => {
+  const s = await setup(t)
+  const ui = connectFakeUi(s, (a) => {
+    const yes = 'sensitive' in a ? [a.sensitive, ...(a.approved ?? [])] : []
+    const lacks = a.op === 'fill' ? ['payment', 'password'].find((r) => !yes.includes(r as never)) : undefined
+    return lacks ? { ok: false, error: `sensitive:${lacks}:` } : { ok: true, data: { tabId: 'browser:1', url: 'https://a.example/', ...(a.op === 'read' ? { elements: [] } : {}) } }
+  })
+  t.after(() => ui.close())
+  await ui.ready()
+  const at = '/api/conversations/c-ask/browser'
+  await s.req('POST', at, { op: 'read' })
+  const done = s.req('POST', at, { op: 'fill', fields: [{ ref: 'e1', value: '4' }, { ref: 'e2', value: 'x' }] })
+  await answerNext(s, 'allow', 'two-1')
+  assert.equal((await answerNext(s, 'allow', 'two-2') as { sensitive?: string }).sensitive, 'payment')
+  assert.equal((await answerNext(s, 'allow', 'two-3') as { sensitive?: string }).sensitive, 'password')
+  assert.equal((JSON.parse((await done).body) as BrowserActionResult).ok, true)
+})
+
 test('what is typed is never stored, whatever the field looks like', async (t) => {
   const s = await setup(t)
   const ui = connectFakeUi(s, (a) => ({ ok: true, data: { tabId: 'browser:1', url: 'https://a.example/', ...(a.op === 'read' ? { elements: [{ ref: 'e1', tag: 'input', type: 'text', label: 'Code' }] } : {}) } }))

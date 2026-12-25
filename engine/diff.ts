@@ -265,10 +265,11 @@ export const diffRoutes: Route[] = [
       if (!conv) return { status: 404, body: { error: 'not_found' } }
       const p = url.searchParams.get('path')
       const allowOutside = url.searchParams.get('outside') === '1'
-      const f = await locateRead(c, conv.cwd, p, { allowOutside, maxSize: CAPS.file, allowDir: true })
+      const base = url.searchParams.get('base') === 'root' ? 'root' : undefined
+      const f = await locateRead(c, conv.cwd, p, { allowOutside, maxSize: CAPS.file, allowDir: true, base })
       if ('status' in f) {
         if (f.status === 404 && !allowOutside && p) {
-          const fromCp = await loadCheckpointBlob(c, conv, p, url.searchParams.get('turn'))
+          const fromCp = await loadCheckpointBlob(c, conv, p, url.searchParams.get('turn'), base)
           if (fromCp) {
             if ('status' in fromCp) return fromCp
             if (fromCp.buf.subarray(0, CAPS.binarySniff).includes(0)) return { status: 415, body: { error: 'binary' } }
@@ -299,7 +300,7 @@ export const diffRoutes: Route[] = [
       const { text, utf8 } = textOf(b)
       return {
         status: 200,
-        body: { path: p!, text, size: b.length, rev: revOf(b), ...(!utf8 && { encoding: 'other', readOnly: true }), ...(f.outside ? { outside: true, readOnly: true } : {}) } satisfies FileView,
+        body: { path: p!, text, size: b.length, rev: revOf(b), ...(f.fromRoot ? { base: 'root' as const } : {}), ...(!utf8 && { encoding: 'other', readOnly: true }), ...(f.outside ? { outside: true, readOnly: true } : {}) } satisfies FileView,
       }
     },
   },
@@ -314,8 +315,9 @@ export const diffRoutes: Route[] = [
       const mime = p ? RAW_MEDIA_MIME[path.extname(p).slice(1).toLowerCase()] : undefined
       if (!mime) return { status: 415, body: { error: 'unsupported_media_type' } }
       const allowOutside = url.searchParams.get('outside') === '1'
+      const base = url.searchParams.get('base') === 'root' ? 'root' : undefined
       const maxSize = mime.startsWith('video/') ? RAW_VIDEO_MAX : mime.startsWith('application/vnd.openxml') ? RAW_OFFICE_MAX : RAW_MEDIA_MAX
-      const f = await locateRead(c, conv.cwd, p, { allowOutside, maxSize })
+      const f = await locateRead(c, conv.cwd, p, { allowOutside, maxSize, base })
       if ('status' in f) return f
       if (f.dir) return { status: 404, body: { error: 'missing' } }
       const raw = fs.readFileSync(f.file)
@@ -341,9 +343,10 @@ export const diffRoutes: Route[] = [
     async run(c, _req, _url, m, body) {
       const conv = convOf(c, m)
       if (!conv) return { status: 404, body: { error: 'not_found' } }
-      const o = (typeof body === 'object' && body !== null ? body : {}) as { path?: unknown; text?: unknown; rev?: unknown; force?: unknown }
+      const o = (typeof body === 'object' && body !== null ? body : {}) as { path?: unknown; text?: unknown; rev?: unknown; force?: unknown; base?: unknown }
       if (typeof o.text !== 'string') return bad('bad_text')
-      const f = await locate(c, conv.cwd, typeof o.path === 'string' ? o.path : null)
+      const base = o.base === 'root' ? 'root' : undefined
+      const f = await locate(c, conv.cwd, typeof o.path === 'string' ? o.path : null, base)
       if ('status' in f) return f
       const cur = fs.readFileSync(f.file)
       const typed = Buffer.from(o.text, 'utf8')
@@ -363,12 +366,13 @@ export const diffRoutes: Route[] = [
     async run(c, _req, _url, m, body) {
       const conv = convOf(c, m)
       if (!conv) return { status: 404, body: { error: 'not_found' } }
-      const o = (typeof body === 'object' && body !== null ? body : {}) as { path?: unknown; turnId?: unknown }
+      const o = (typeof body === 'object' && body !== null ? body : {}) as { path?: unknown; turnId?: unknown; base?: unknown }
       const p = typeof o.path === 'string' ? o.path : null
       const turnId = typeof o.turnId === 'string' ? o.turnId : null
+      const base = o.base === 'root' ? 'root' : undefined
       if (!p || path.isAbsolute(p) || p.split(/[\\/]/).includes('..')) return bad('bad_path')
       if (isSecretPath(p)) return { status: 403, body: { error: 'secret' } }
-      const found = await loadCheckpointBlob(c, conv, p, turnId)
+      const found = await loadCheckpointBlob(c, conv, p, turnId, base)
       if (!found) return { status: 404, body: { error: 'missing' } }
       if ('status' in found) return found
       const target = path.resolve(found.repo.root, found.rel)
@@ -382,7 +386,12 @@ export const diffRoutes: Route[] = [
       try { real = fs.realpathSync.native(near) } catch { /* a link to nothing */ }
       if (st?.isSymbolicLink() || !real || !within(real, fs.realpathSync.native(found.repo.root))) return bad('bad_path')
       fs.mkdirSync(path.dirname(target), { recursive: true })
-      fs.writeFileSync(target, found.buf)
+      try {
+        fs.writeFileSync(target, found.buf, { flag: 'wx' })
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'EEXIST') return { status: 409, body: { error: 'exists' } }
+        throw e
+      }
       return { status: 200, body: { path: p, size: found.buf.length, rev: revOf(found.buf) } }
     },
   },
@@ -397,22 +406,24 @@ export const diffRoutes: Route[] = [
       const norm = normalizeRelPath(rawPath)
       if (!norm || norm.startsWith('..') || path.isAbsolute(rawPath)) return { status: 200, body: { ok: false, path: rawPath } }
 
-      const tryCandidate = async (cand: string): Promise<{ ok: true; path: string; kind: 'file' | 'dir' } | null> => {
+      const reqBase = url.searchParams.get('base') === 'root' ? 'root' : undefined
+
+      const tryCandidate = async (cand: string, base?: 'root'): Promise<{ ok: true; path: string; kind: 'file' | 'dir'; base?: 'root' } | null> => {
         const clean = normalizeRelPath(cand)
         if (!clean || clean.startsWith('..')) return null
-        const f = await locateRead(c, conv.cwd, clean, { allowOutside: false, maxSize: CAPS.file, allowDir: true })
+        const f = await locateRead(c, conv.cwd, clean, { allowOutside: false, maxSize: CAPS.file, allowDir: true, base })
         if ('status' in f) return null
-        return { ok: true, path: f.dir ? f.rel : clean, kind: f.dir ? 'dir' : 'file' }
+        return { ok: true, path: f.dir ? f.rel : clean, kind: f.dir ? 'dir' : 'file', ...(f.fromRoot ? { base: 'root' as const } : {}) }
       }
 
       // 1. Literal path relative to cwd / worktree / project root
-      const direct = await tryCandidate(norm)
+      const direct = await tryCandidate(norm, reqBase)
       if (direct) return { status: 200, body: direct }
 
       // 2. Caller-supplied candidates (e.g. folder mentioned in the same reply + relative path)
       const candidates = url.searchParams.getAll('candidate').slice(0, 20)
       for (const cand of candidates) {
-        const hit = await tryCandidate(cand)
+        const hit = await tryCandidate(cand, reqBase)
         if (hit) return { status: 200, body: hit }
       }
 
@@ -428,7 +439,7 @@ export const diffRoutes: Route[] = [
           )
       const touchedMatch = pickBestWorkspaceMatch(norm, touched.map((r) => r.path))
       if (touchedMatch) {
-        const hit = await tryCandidate(touchedMatch)
+        const hit = await tryCandidate(touchedMatch, 'root')
         if (hit) return { status: 200, body: hit }
       }
 
@@ -440,10 +451,10 @@ export const diffRoutes: Route[] = [
         top = null
       }
       if (top) {
-        const { files } = fileIndex(top, Date.now(), true)
-        const wsMatch = pickBestWorkspaceMatch(norm, files)
-        if (wsMatch) {
-          const hit = await tryCandidate(wsMatch)
+        // Git's list first; then the walk, for links to files Git ignores.
+        for (const git of [c.git, undefined]) {
+          const wsMatch = pickBestWorkspaceMatch(norm, (await fileIndex(top, { git, fresh: true })).files)
+          const hit = wsMatch && await tryCandidate(wsMatch)
           if (hit) return { status: 200, body: hit }
         }
       }
@@ -462,6 +473,7 @@ async function loadCheckpointBlob(
   conv: { id: string; cwd: string },
   p: string,
   turnId: string | null,
+  base?: 'root',
 ): Promise<{ buf: Buffer; repo: Repo; rel: string; turnId: string } | RouteOut | null> {
   if (path.isAbsolute(p) || p.split(/[\\/]/).includes('..') || isSecretPath(p)) return null
   const norm = p.replace(/\\/g, '/').replace(/^(\.\/)+/, '')
@@ -475,7 +487,7 @@ async function loadCheckpointBlob(
       conv.id,
     )
   }
-  const relFor = (row: Checkpoint): string => relTo(row.root, path.resolve(real(conv.cwd), norm)) ?? norm
+  const relFor = (row: Checkpoint): string => (base === 'root' ? norm : (relTo(row.root, path.resolve(real(conv.cwd), norm)) ?? norm))
   const readFrom = async (row: Checkpoint): Promise<{ buf: Buffer; repo: Repo; rel: string; turnId: string } | RouteOut | null> => {
     const rel = relFor(row)
     if (!rel || rel.split('/').includes('..') || isSecretPath(rel)) return null
@@ -548,8 +560,8 @@ async function locateRead(
   c: RouteCtx,
   cwd: string,
   p: string | null,
-  opts: { allowOutside: boolean; maxSize: number; allowDir?: boolean },
-): Promise<{ file: string; outside: boolean; dir: false } | { file: string; rel: string; outside: boolean; dir: true } | RouteOut> {
+  opts: { allowOutside: boolean; maxSize: number; allowDir?: boolean; base?: 'root' },
+): Promise<{ file: string; outside: boolean; dir: false; fromRoot: boolean } | { file: string; rel: string; outside: boolean; dir: true; fromRoot: boolean } | RouteOut> {
   if (!p) return bad('bad_path')
   if (!opts.allowOutside && (path.isAbsolute(p) || p.split(/[\\/]/).includes('..'))) return bad('bad_path')
   if (isSecretPath(p)) return { status: 403, body: { error: 'secret' } }
@@ -567,7 +579,9 @@ async function locateRead(
     }
   }
   const topCwd = realOrNull(cwd)
-  const topRepo = repoRoot && repoRoot !== cwd ? realOrNull(repoRoot) : null
+  const topRepoRaw = repoRoot ? realOrNull(repoRoot) : null
+  const topRepo = topRepoRaw && topRepoRaw !== topCwd ? topRepoRaw : null
+  const rootOnly = opts.base === 'root' && !!topRepo
   const top = topCwd ?? topRepo
 
   let file: string | null = null
@@ -578,8 +592,8 @@ async function locateRead(
       file = null
     }
   } else {
-    // Check cwd first (covers worktrees and subprojects inside a parent git repo), then repo root.
-    const bases = repoRoot && repoRoot !== cwd ? [cwd, repoRoot] : [cwd]
+    // Check cwd first (covers worktrees and subprojects inside a parent git repo), then repo root; base='root' uses repo root only.
+    const bases = rootOnly ? [repoRoot!] : topRepo ? [cwd, repoRoot!] : [cwd]
     for (const b of bases) {
       try {
         file = fs.realpathSync.native(path.join(b, p))
@@ -592,27 +606,27 @@ async function locateRead(
   if (!file) return { status: 404, body: { error: 'missing' } }
   const insideCwd = !!topCwd && within(file, topCwd)
   const insideRepo = !!topRepo && within(file, topRepo)
-  const inside = insideCwd || insideRepo
-  const activeTop = insideCwd ? topCwd : insideRepo ? topRepo : top
+  const inside = rootOnly ? insideRepo : insideCwd || insideRepo
+  const activeTop = rootOnly ? topRepo : insideCwd ? topCwd : insideRepo ? topRepo : top
   if (!inside && !opts.allowOutside) return bad('bad_path')
   if (isSecretPath(inside && activeTop ? (relTo(activeTop, file) ?? file) : file)) return { status: 403, body: { error: 'secret' } }
   const st = fs.statSync(file)
   if (st.isDirectory()) {
     if (!opts.allowDir) return { status: 404, body: { error: 'missing' } }
     const rel = inside && activeTop ? (relTo(activeTop, file) ?? '') : file
-    return { file, rel, outside: !inside, dir: true }
+    return { file, rel, outside: !inside, dir: true, fromRoot: rootOnly }
   }
   if (!st.isFile()) return { status: 404, body: { error: 'missing' } }
   if (st.size > opts.maxSize) return { status: 413, body: { error: 'too_big' } }
-  return { file, outside: !inside, dir: false }
+  return { file, outside: !inside, dir: false, fromRoot: rootOnly }
 }
 
 /**
  * A project file the editor saves: relative to the checkpoint root (what the diff lists: the repo
  * root around cwd, or cwd itself), resolved on disk, inside that root, an existing file up to CAPS.file, never a secret.
  */
-async function locate(c: RouteCtx, cwd: string, p: string | null): Promise<{ file: string } | RouteOut> {
-  const f = await locateRead(c, cwd, p, { allowOutside: false, maxSize: CAPS.file })
+async function locate(c: RouteCtx, cwd: string, p: string | null, base?: 'root'): Promise<{ file: string } | RouteOut> {
+  const f = await locateRead(c, cwd, p, { allowOutside: false, maxSize: CAPS.file, base })
   if ('status' in f) return f
   if (f.dir) return { status: 404, body: { error: 'missing' } }
   return { file: f.file }

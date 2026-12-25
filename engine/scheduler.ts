@@ -42,7 +42,8 @@ type Row = Delivery & { a_provider: ProviderId | ''; a_model: string | null; a_a
 
 /** Starts what can start (delivery -> 'starting' + a pending startTurn effect), records why the rest waits.
  *  Priority: person and system first, then front, then age. Returns how many turns it queued to start. */
-export function pump(db: Db, clock: Clock, o: { closing?: boolean; fallback?: Target | null; autoFallback?: boolean } = {}): number {
+export function pump(db: Db, clock: Clock, o: { closing?: boolean; fallback?: Target | null; autoFallback?: boolean
+  failed?(d: Delivery): void /* in the same transaction: no AI is left to run it */ } = {}): number {
   if (o.closing) return 0
   const now = clock.now()
   const w: W = { db, clock, now }
@@ -124,7 +125,11 @@ export function pump(db: Db, clock: Clock, o: { closing?: boolean; fallback?: Ta
     const pinEnabled = !pin || (pin.provider === primary.provider ? primaryEnabled : !disabledLogins.has(`default:${pin.provider}`))
     const pick = pin ? (!pinEnabled ? null : restUntil(pin, rests, now) ? { wait: restUntil(pin, rests, now) } : { target: pin }) // a continuation respects rests
       : pickTarget(cands, JSON.parse(d.tried) as string[], rests, now)
-    if (!pick) { end(d, 'failed', 'exhausted', { code: 'exhausted' }); continue }
+    if (!pick) {
+      end(d, 'failed', 'exhausted', { code: 'exhausted' })
+      writes.push(() => o.failed?.(d))
+      continue
+    }
     if ('wait' in pick) { hold(d, 'rest', pick.wait); continue }
 
     // Waiting person messages in the same lane go together: one call instead of N, never mixing plan turns. rows are in

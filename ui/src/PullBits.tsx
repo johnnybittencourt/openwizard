@@ -11,7 +11,7 @@ import { ago } from './Sidebar.js'
 
 export const openExternal = (url: string): void => void (/^https:\/\//.test(url) && window.open(url, '_blank', 'noopener,noreferrer'))
 
-const CODES = ['gh_missing', 'gh_login', 'glab_missing', 'glab_login', 'not_found', 'forbidden', 'rate_limited', 'too_large', 'offline', 'no_checkout', 'no_writer', 'no_head', 'bad_request'] as const
+const CODES = ['gh_missing', 'gh_login', 'glab_missing', 'glab_login', 'not_found', 'forbidden', 'rate_limited', 'too_large', 'changed', 'offline', 'no_checkout', 'no_writer', 'no_head', 'bad_request'] as const
 /** The text for a refusal code of /api/pulls/*; anything else says "other". */
 export const errKey = (code: string | null | undefined): Key => ((CODES as readonly string[]).includes(code ?? '') ? `pull.err.${code}` : 'pull.err.other') as Key
 

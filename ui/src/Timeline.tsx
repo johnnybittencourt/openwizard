@@ -3,6 +3,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { lineLabel } from '../../shared/chat/diff.js'
 import { drafts, fromSent, refill } from '../../shared/chat/drafts.js'
+import { follow } from '../../shared/chat/follow.js'
 import { parseMentions } from '../../shared/chat/mentions.js'
 import { parse, plainText } from '../../shared/chat/markdown.js'
 import { applyToolVisibility, unfoldsFor, type ToolVisibility } from '../../shared/chat/visibility.js'
@@ -38,14 +39,14 @@ import { ago } from './Sidebar.js'
 import { appNow, compact, copyText, deleteMessage, dismiss, downloadAttachment, edit, failed, loadOlder, markRead, openChanges, openTurn,
   PROVIDER_NAMES, resend, retry, send, settleConversation, stop, toast, undoRewind, useConv, useConvMeta, useEngineState, useStore } from './store.js'
 import { openNotesTab } from './panelStore.js'
-import { EndLine, FoldRow, LoopNotice, ToolItems, TurnSummaryCard, TurnTimeSplit, useFolds, useNow, useSlowRetry, WorkingPill } from './ToolRows.js'
+import { ChangeFolderLink, EndLine, FoldRow, LoopNotice, reveal, toggleFold, ToolItems, TurnSummaryCard, TurnTimeSplit, useFolds, useNow, useSlowRetry, WorkingPill } from './ToolRows.js'
 import { readAloud, stopReading, useReading } from './voice.js'
 import { WorktreeCard } from './WorktreeCard.js'
 
 /** Why going back or forking must wait (null: it can go): the agent at work, a queue, a rewind under way. */
 type Wait = { rewind: Key | null; fork: Key | null }
 type ChannelAgentInfo = { name: string; shape: number; color: number; expr: BotExpr; isLeader: boolean }
-type Ctx = { convId: string; agent: AgentView | null; agentsById: ReadonlyMap<string, AgentView>; cwd: string; provider: string; queue: QueueItemView[]; turnIds: string[]
+type Ctx = { convId: string; ownFolderOf: string | null /* the project whose folder the chat works in */; agent: AgentView | null; agentsById: ReadonlyMap<string, AgentView>; cwd: string; provider: string; queue: QueueItemView[]; turnIds: string[]
   wait: Wait; onRewind(m: MessageView): void; onImage(img: { src: string; file: AttachmentView }): void; isLeader: boolean; isAgentLeader(a: AgentView | null): boolean; channelAgents: readonly ChannelAgentInfo[]
   multiAuthor: boolean; viewerDeviceId: string | null; people: People | null; renderAuthor?: (m: MessageView) => ReactNode; timeFormat: unknown /* the rows write times */ }
 const OPEN_QUEUE = new Set(['queued', 'starting', 'running'])
@@ -183,7 +184,7 @@ function List({ convId }: { convId: string }) {
   const renderAuthor = useMemo(() => people ? (m: MessageView) => <SharedAuthor m={m} people={people} />
     : multiAuthor ? (m: MessageView) => <PersonAuthor m={m} viewerDeviceId={viewerDeviceId} /> : undefined, [people, multiAuthor, viewerDeviceId])
   const ctx = useRef<Ctx | null>(null)
-  const x = ctx.current = keepEqual<Ctx>(ctx.current, { convId, agent, agentsById, cwd: entry?.cwd ?? '', provider: agent?.provider ? PROVIDER_NAMES[agent.provider] : '', queue: conv?.queue ?? [],
+  const x = ctx.current = keepEqual<Ctx>(ctx.current, { convId, ownFolderOf: (!guest && state?.projects.find((p) => p.id === entry?.projectId && p.folder === entry.cwd)?.id) || null, agent, agentsById, cwd: entry?.cwd ?? '', provider: agent?.provider ? PROVIDER_NAMES[agent.provider] : '', queue: conv?.queue ?? [],
     turnIds: list.flatMap((r) => (r.k === 'turn' ? [r.id] : [])), wait: waitOf(conv), onRewind: setRewinding, onImage: setViewing, isLeader, isAgentLeader, channelAgents,
     multiAuthor, viewerDeviceId, people, renderAuthor, timeFormat })
   const cwd = x.cwd
@@ -193,13 +194,19 @@ function List({ convId }: { convId: string }) {
   const sc = useRef<HTMLDivElement>(null)
   const col = useRef<HTMLDivElement>(null)
   const bottom = useRef(true)
-  const keep = useRef<number | null>(null) // distance from the end while an older page loads
+  const lastTop = useRef(0)
+  const sends = useRef(0)
+  const heldOpen = useRef<string | null>(null) // the running turn kept open because the person reads higher up
   // The newest rows paint first; the ones above join a few per frame. How many are still out: counted from the top, so a row
   // that arrives meanwhile pushes none away. 0 once all are in.
   const [above, setAbove] = useState<number | null>(null)
   const skip = Math.min(above ?? Infinity, Math.max(0, list.length - STEP))
   const partial = skip > 0
-  const top = useRef<{ el: HTMLElement; y: number } | null>(null) // the first drawn row: what joins above it moves the scroll as much
+  const top = useRef<{ el: HTMLElement; y: number } | null>(null) // the first drawn message: what joins above it moves the scroll as much
+  const rowsAbove = (el: HTMLElement) => { // without the "loading older" line, which comes and goes
+    const line = col.current!.querySelector<HTMLElement>(':scope > .tl-older')
+    return el.offsetTop - (line ? line.offsetHeight + 2 * parseFloat(getComputedStyle(line).marginTop) : 0)
+  }
   const [atBottom, setAtBottom] = useState(true)
   const [awayFrom, setAwayFrom] = useState<number | null>(null)
   const [older, setOlder] = useState<'idle' | 'loading' | 'failed'>('idle')
@@ -210,15 +217,27 @@ function List({ convId }: { convId: string }) {
     for (const r of list) if (r.k === 'turn' && r.loading) void Promise.resolve(openTurn(r.id)).catch(() => {})
   }, [list])
 
-  const end = () => sc.current && (sc.current.scrollTop = sc.current.scrollHeight)
+  const scrollBy = (by: number) => {
+    const el = sc.current
+    if (el && by) (el.scrollTop += by), (lastTop.current = el.scrollTop)
+  }
+  // Follows from the call on: text written before the scroll event lands would leave it short of the end, read as not following.
+  const end = () => (bottom.current = true, scrollBy(sc.current?.scrollHeight ?? 0))
+  const fromEnd = () => { const el = sc.current!; return el.scrollHeight - el.scrollTop - el.clientHeight }
+  const near = (b: boolean) => (setAtBottom(b), setAwayFrom(b ? null : (a) => a ?? maxN))
   useLayoutEffect(() => {
     const el = sc.current
     if (!el) return
-    if (keep.current != null) (el.scrollTop = el.scrollHeight - keep.current), (keep.current = null)
-    else if (bottom.current) end()
-    else if (top.current?.el.isConnected) el.scrollTop += top.current.el.offsetTop - top.current.y
-    const first = partial ? col.current?.firstElementChild as HTMLElement | null : null
-    top.current = first && { el: first, y: first.offsetTop }
+    const sent = conv?.pending.length ?? 0
+    if (sent > sends.current && atBottom) bottom.current = true // the person's own message, sent from near the end, is followed
+    sends.current = sent
+    if (bottom.current) end()
+    else {
+      if (top.current?.el.isConnected) scrollBy(rowsAbove(top.current.el) - top.current.y)
+      if (fromEnd() > 80) near(false) // what is being written below went out of sight
+    }
+    const first = col.current?.querySelector<HTMLElement>(':scope > .tl-row')
+    top.current = first ? { el: first, y: rowsAbove(first) } : null
     if (list.length && above !== 0) setAbove(el.scrollHeight < el.clientHeight * 1.5 ? Math.max(0, skip - STEP) : skip) // the first paint fills the screen
   }, [list, above])
   useEffect(() => { // not a transition, nor tied to the list: a fast reply would hold the older rows back until it ended
@@ -235,18 +254,20 @@ function List({ convId }: { convId: string }) {
   }, [])
 
   const more = () => {
-    const el = sc.current
-    if (!el || older === 'loading') return
-    keep.current = el.scrollHeight - el.scrollTop
+    if (older === 'loading') return
     setOlder('loading')
     void Promise.resolve(loadOlder(convId)).then((r) => setOlder(r === false ? 'failed' : 'idle'), () => setOlder('failed'))
   }
   const onScroll = () => {
     const el = sc.current!
-    const b = el.scrollHeight - el.scrollTop - el.clientHeight <= 80
-    bottom.current = b
-    setAtBottom(b)
-    setAwayFrom(b ? null : (a) => a ?? maxN)
+    const dist = fromEnd()
+    const turn = conv?.turn?.id
+    bottom.current = follow({ was: bottom.current, top: el.scrollTop, lastTop: lastTop.current, dist, live: !!turn })
+    lastTop.current = el.scrollTop
+    // Reading higher up when the turn ends must not fold the text away; back at the end, it folds as always.
+    if (turn && !bottom.current && !folds.has(turn)) (heldOpen.current = turn), reveal(convId, [turn])
+    else if (turn && bottom.current && heldOpen.current === turn) (heldOpen.current = null), toggleFold(convId, turn)
+    near(dist <= 80)
     if (el.scrollTop < 200 && !partial && conv?.hasMore && older === 'idle') more()
   }
 
@@ -741,6 +762,7 @@ function MentionText({ text, bots, convId, cwd }: { text: string; bots: readonly
 
 function PendingState({ p, x }: { p: Pending; x: Ctx }) {
   const t = useT()
+  const guest = useStore((app) => !!app.state?.caller?.guest)
   const now = useNow(500, p.state === 'sending' && Date.now() - p.at < 1500)
   const late = now - p.at > RETRY_MS
   const typed = useSyncExternalStore(drafts.subscribe, () => !!drafts.get(x.convId)?.text?.trim())
@@ -758,6 +780,7 @@ function PendingState({ p, x }: { p: Pending; x: Ctx }) {
   return (
     <p className="tl-state" data-testid="send-state" data-bad={p.state === 'failed' || undefined} data-warn={p.state === 'unconfirmed' || undefined} aria-live="polite">
       {p.state === 'failed' ? <><AlertIcon size={14} /> {t('tl.failed', { reason: t(errorKey(p.error ?? '')) })}</> : t('tl.unconfirmed')}
+      {!guest && p.error === 'project_folder_missing' && p.create?.projectId && <ChangeFolderLink projectId={p.create.projectId} />}
       {can && <button type="button" className="link-btn" data-testid="retry" title={p.state === 'unconfirmed' ? t('tl.retrySafe') : undefined}
         onClick={() => void retry(x.convId, p.messageId)}>{t('common.retry')}</button>}
       {(p.state === 'failed' || late) && !typed && <button type="button" className="link-btn" onClick={() => back(x.convId, p.messageId)}>{t('common.edit')}</button>}
@@ -830,7 +853,7 @@ function Turn({ r, x }: { r: TurnRow; x: Ctx }) {
     )}
     <ToolItems row={row} x={rowCtx} now={isActive ? liveNow : undefined} />
     {row.active && turn?.id === row.id && turn.state === 'running' && <LoopNotice turn={turn} tools={tools} agent={author.displayName} />}
-    <EndLine row={row} turn={turn} provider={author.providerName} model={author.model} onCompact={guest ? undefined : () => void compact(x.convId)}
+    <EndLine row={row} turn={turn} provider={author.providerName} model={author.model} ownFolderOf={x.ownFolderOf} onCompact={guest ? undefined : () => void compact(x.convId)}
       onRetry={guest && compaction ? undefined : () => (failedQ && !compaction ? void resendQ(failedQ) : again())} />
     <TurnSummaryCard row={row} convId={x.convId} cwd={x.cwd} />
     <TurnTimeSplit row={row} convId={x.convId} />

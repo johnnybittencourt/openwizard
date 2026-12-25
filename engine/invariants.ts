@@ -34,7 +34,8 @@ export function checkInvariants(db: Db, live: { has(sessionRowId: string): boole
 
   // I4 a final turn has no pending attention, and its deliveries are final or back in the queue
   // (except a native steer whose write is still in flight: its effect decides it).
-  add('I4', `SELECT q.id, q.turn_id FROM attention q JOIN turns t ON t.id = q.turn_id WHERE q.state = 'pending' AND t.state NOT IN ${ACTIVE}`,
+  add('I4', `SELECT q.id, q.turn_id FROM attention q JOIN turns t ON t.id = q.turn_id WHERE q.state = 'pending' AND t.state NOT IN ${ACTIVE}
+      AND q.provider_request_id NOT LIKE 'pass:%'`, // a bot this turn's reply calls: the person says whether it may run
     (r) => `attention ${r.id} pending on final turn ${r.turn_id}`)
   add('I4', `SELECT d.id, d.state, d.turn_id FROM deliveries d JOIN turns t ON t.id = d.turn_id
       WHERE t.state NOT IN ${ACTIVE} AND d.state IN ('starting','running') AND NOT (d.state = 'starting'

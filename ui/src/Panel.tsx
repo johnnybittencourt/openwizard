@@ -366,7 +366,7 @@ export function Panel({ open, entry, focus, onClose, onOpenFile, activePath = nu
                 <Changes convId={entry.id} focus={focus} comments={draft?.comments ?? []} onComment={(x) => void (addComment(entry.id, x) || toast({ key: 'cmt.max', vars: { n: MAX.comments } }))}
                   fullscreen={full} onFullscreen={() => setFull(!full)} />
               ) : tab === 'pr' ? <PullPane key={item.id} url={item.url} convId={entry.id} />
-              : tab === 'file' ? (item.url ? <FileTab key={item.id} convId={entry.id} path={item.url} line={item.line} lineSeq={item.lineSeq} openSeq={item.openSeq} outside={item.outside} turnId={item.turnId} onClose={() => act((s) => P.close(s, item.id))} onOpenFolder={(dir) => { act((s) => P.close(s, item.id)); openFolderTab(entry.id, dir) }} /> : null)
+              : tab === 'file' ? (item.url ? <FileTab key={item.id} convId={entry.id} path={item.url} line={item.line} lineSeq={item.lineSeq} openSeq={item.openSeq} outside={item.outside} root={item.root} turnId={item.turnId} onClose={() => act((s) => P.close(s, item.id))} onOpenFolder={(dir) => { act((s) => P.close(s, item.id)); openFolderTab(entry.id, dir) }} /> : null)
               : <Terminal key={item.id} convId={entry.id} tabId={item.id} name={item.action} onName={(n) => act((s) => P.patch(s, item.id, { action: n }))} />
           ) : null}
           {liveBrowsers.map((b) => {
@@ -395,10 +395,10 @@ export function Panel({ open, entry, focus, onClose, onOpenFile, activePath = nu
 }
 
 /** A file from the chat, editable beside it (the same editor as a file opened from the tree), or read-only when outside the project. */
-function FileTab({ convId, path, line, lineSeq, openSeq, outside, turnId, onClose, onOpenFolder }: { convId: string; path: string; line?: number; lineSeq?: number; openSeq?: number; outside?: boolean; turnId?: string; onClose(): void; onOpenFolder(dir: string): void }) {
+function FileTab({ convId, path, line, lineSeq, openSeq, outside, root, turnId, onClose, onOpenFolder }: { convId: string; path: string; line?: number; lineSeq?: number; openSeq?: number; outside?: boolean; root?: boolean; turnId?: string; onClose(): void; onOpenFolder(dir: string): void }) {
   const [wrap, setWrap] = useState(() => getClientSetting('wordWrap') === true)
   return (
-    <FilePreview convId={convId} path={path} line={line} lineSeq={lineSeq} openSeq={openSeq} outside={outside} turnId={turnId} wrap={wrap} onWrap={() => setWrap(!wrap)} onBack={onClose} onOpenFolder={onOpenFolder} canComment={false} cards={NO_CARDS}
+    <FilePreview convId={convId} path={path} line={line} lineSeq={lineSeq} openSeq={openSeq} outside={outside} root={root} turnId={turnId} wrap={wrap} onWrap={() => setWrap(!wrap)} onBack={onClose} onOpenFolder={onOpenFolder} canComment={false} cards={NO_CARDS}
       onComment={() => {}} editable={!outside} />
   )
 }

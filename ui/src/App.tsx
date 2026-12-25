@@ -348,7 +348,7 @@ function Workspace({ hash, modalOpen }: { hash: string; modalOpen: boolean }) {
     })
   }, [animateSide])
   const [focus, setFocus] = useState<ChangesFocus | null>(null)
-  const [find, setFind] = useState(false)
+  const [find, setFind] = useState<{ q?: string; n?: number; seq: number } | null>(null)
   const [skillOpen, setSkillOpen] = useState(false)
   useEffect(() => { const on = () => setPanel(true); addEventListener(PANEL_OPEN, on); return () => removeEventListener(PANEL_OPEN, on) }, [])
   const routed = /^#\/c\/(.+)$/.exec(hash)?.[1]
@@ -383,7 +383,7 @@ function Workspace({ hash, modalOpen }: { hash: string; modalOpen: boolean }) {
   useEffect(() => (convId ? show(convId) : undefined), [convId])
   const afterOpen = useRef<{ id: string; act: (a: ConvActions) => void } | null>(null) // what a sidebar row asked of a chat not open yet
   useEffect(() => {
-    setFind(false)
+    setFind(null)
     setFocus(null)
     setSkillOpen(false)
     const next = afterOpen.current
@@ -706,7 +706,7 @@ function Workspace({ hash, modalOpen }: { hash: string; modalOpen: boolean }) {
     const on = (e: KeyboardEvent) => {
       if (e.defaultPrevented || inEditorOrTerminal(e.target) || !matchChord(e, chords.find)) return
       e.preventDefault()
-      setFind(true)
+      setFind((cur) => cur ?? { seq: 0 })
       document.querySelector<HTMLInputElement>('[data-testid=find] input')?.focus()
     }
     addEventListener('keydown', on)
@@ -717,12 +717,12 @@ function Workspace({ hash, modalOpen }: { hash: string; modalOpen: boolean }) {
   // Ctrl/Cmd+P: quick open a project file; it opens in the panel's Arquivos tab.
   const [quick, setQuick] = useState(false)
   // Files open as tabs in the main area (the tree stays in the panel). Each belongs to its conversation's project.
-  const [fileTabs, setFileTabs] = useState<{ key: string; conv: string; path: string; line?: number | undefined; seq: number }[]>([])
+  const [fileTabs, setFileTabs] = useState<{ key: string; conv: string; path: string; line?: number | undefined; seq: number; root?: boolean }[]>([])
   const [fileOn, setFileOn] = useState<string | null>(null)
   const openPath = (path: string, line?: number) => {
     if (!convId) return
-    const key = `${convId}\0${path}`
-    setFileTabs((l) => (l.some((f) => f.key === key) ? l.map((f) => (f.key === key ? { ...f, line, seq: f.seq + 1 } : f)) : [...l, { key, conv: convId, path, line, seq: 0 }]))
+    const key = `${convId}\0${path}\0root`
+    setFileTabs((l) => (l.some((f) => f.key === key) ? l.map((f) => (f.key === key ? { ...f, line, seq: f.seq + 1 } : f)) : [...l, { key, conv: convId, path, line, seq: 0, root: true }]))
     setFileOn(key)
   }
   const closeFile = (key: string) => (setFileTabs((l) => l.filter((f) => f.key !== key)), fileOn === key && setFileOn(null))
@@ -763,8 +763,9 @@ function Workspace({ hash, modalOpen }: { hash: string; modalOpen: boolean }) {
     const inApp = getClientSetting('inAppNotificationsEnabled') === true && document.visibilityState === 'visible' && document.hasFocus()
     if (!prev || (!popup && !sound && !inApp)) return
     const routines = new Set((s.routines ?? []).map((r) => r.conversationId))
-    for (const n of notices(prev, s.conversations, { focusedConv: document.hasFocus() ? (convId ?? null) : null, routines })) {
-      if (sound) beep()
+    const news = notices(prev, s.conversations, { focusedConv: document.hasFocus() ? (convId ?? null) : null, routines })
+    if (sound && news.length) beep() // one, however many chats
+    for (const n of news) {
       if (inApp) {
         toast({ text: `${t(`notify.${n.kind}`)}: ${n.title || t('chat.newTitle')}`, open: n.convId })
         continue
@@ -794,8 +795,9 @@ function Workspace({ hash, modalOpen }: { hash: string; modalOpen: boolean }) {
   const convActions: ConvActions | null = convId ? {
     openPanel: openPanelTab,
     openQuickOpen: () => (setQuick(true), side.close()),
-    openFind: () => {
-      setFind(true)
+    openFind: (q, n) => {
+      setFileOn(null) // the bar is part of the chat, which a file tab covers
+      setFind((cur) => (q ? { q, n, seq: (cur?.seq ?? 0) + 1 } : cur ?? { seq: 0 }))
       side.close()
       requestAnimationFrame(() => document.querySelector<HTMLInputElement>('[data-testid=find] input')?.focus())
     },
@@ -960,7 +962,7 @@ function Workspace({ hash, modalOpen }: { hash: string; modalOpen: boolean }) {
           {convId === null && <NewDraft scope={scope} />}
           {convId && activeFile && (
             <div className="file-main" data-testid="file-main">
-              <FilePreview key={activeFile.key} convId={convId} path={activeFile.path} {...(activeFile.line ? { line: activeFile.line } : {})} lineSeq={activeFile.seq} wrap={wrap} onWrap={() => setWrap(!wrap)} onBack={() => closeFile(activeFile.key)}
+              <FilePreview key={activeFile.key} convId={convId} path={activeFile.path} {...(activeFile.line ? { line: activeFile.line } : {})} lineSeq={activeFile.seq} root={activeFile.root} wrap={wrap} onWrap={() => setWrap(!wrap)} onBack={() => closeFile(activeFile.key)}
                 canComment={false} cards={NO_FILE_CARDS} onComment={() => {}} editable />
             </div>
           )}
@@ -971,7 +973,7 @@ function Workspace({ hash, modalOpen }: { hash: string; modalOpen: boolean }) {
                 <PaneHeader convId={convId} s={s} active={activePane === convId}
                   onClose={() => ((location.hash = `#/c/${encodeURIComponent(second)}`), setSplit(null))} />
               )}
-              {find && <Find convId={convId} onClose={() => setFind(false)} />}
+              {find && <Find key={`${convId}:${find.seq}`} convId={convId} initial={find.q} n={find.n} onClose={() => setFind(null)} />}
               <ConvBody convId={convId} />
               <div className="chat-foot">
                 {toastsInChat && <Toasts />}

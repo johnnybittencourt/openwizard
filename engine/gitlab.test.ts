@@ -213,6 +213,18 @@ test('the patch, viewed marks (kept by the app), and the writes: each goes to th
   assert.equal(rb.status, 200, 'a rebase that GitLab finished (no longer in progress) is done')
 })
 
+test('a merge request that moved since it was shown is not merged nor rebased; one that did not is merged at the commit shown', async () => {
+  const [shown, pushed] = ['a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5', 'ffffffffffffffffffffffffffffffffffffffff']
+  const act = async (sha: string, mergeMethod: string) => {
+    const k = rig({ api: { ...API, [`GET ${P}/merge_requests/7`]: mrRow(7, { sha }) } })
+    const r = await k.call('POST', '/api/pulls/action', { repo: REPO, number: 7, action: 'merge', mergeMethod, headSha: shown })
+    return { status: r.status, error: (r.body as { error?: string }).error, puts: k.calls().filter((x) => x.request?.startsWith('PUT')).length, merged: k.sent(`PUT ${P}/merge_requests/7/merge`) }
+  }
+  for (const m of ['merge', 'rebase']) assert.deepEqual(await act(pushed, m), { status: 409, error: 'changed', puts: 0, merged: [] }, m)
+  assert.deepEqual(await act(shown, 'merge'), { status: 200, error: undefined, puts: 1, merged: [{ sha: shown }] })
+  assert.equal(glabError(1, 'glab: 409 SHA does not match HEAD of source branch: ' + shown.replace('a1b', '404')).error, 'changed')
+})
+
 test('a review is replayed in order: the verdict that needs the reviewer role, the line comments on their exact lines, the summary, the approval last', async () => {
   const k = rig()
   const r = await k.call('POST', '/api/pulls/review', { repo: REPO, number: 7, verdict: 'approve', body: 'ship it', comments: [{ path: 'src/a.ts', line: 4, side: 'right', body: 'on the added line' }, { path: 'src/a.ts', line: 3, side: 'right', body: 'on context' }, { path: 'src/a.ts', line: 4, side: 'left', body: 'on the removed line' }] })

@@ -421,12 +421,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.notepad-priv {
-  flex: none;
-  font-size: var(--fs-11);
-  color: var(--text-3);
-  white-space: nowrap;
-}
 .notepad-toggle {
   flex: none;
   display: inline-flex;

@@ -8,7 +8,7 @@ import { PROVIDERS } from '../../shared/views.js'
 import { SECTIONS } from '../../shared/settingsDefs.js'
 import { pickerModels } from '../../shared/modelPrefs.js'
 import type { ConversationEntry, ProjectView, ProviderId } from '../../shared/views.js'
-import { setScope } from './store.js'
+import { failed, setScope, useScope } from './store.js'
 import { Pop, replaceHash } from './App.js'
 import { name as providerName } from './status.js'
 import notices from '../../legal/THIRD_PARTY_NOTICES.md?raw'
@@ -20,7 +20,7 @@ import { resolveTeam } from '../../shared/team.js'
 import { listed } from '../../shared/threadState.js'
 import { Choice, Row, Switch } from './Settings.js'
 import { EmptyState } from './EmptyState.js'
-import { OpenFolderButton } from './OpenFolder.js'
+import { openFolder, OpenFolderButton } from './OpenFolder.js'
 import { SelectMenu } from './SelectMenu.js'
 import { BackIcon, CheckIcon, ChevronRightIcon, GitBranchIcon, PlusIcon, ProviderMark, SearchIcon, XIcon } from './icons.js'
 import { ServiceMark } from './SourceControl.js'
@@ -529,6 +529,12 @@ function Copy({ text, label }: { text: string; label: string }) {
   return <button type="button" className="btn" aria-live="polite" onClick={() => void navigator.clipboard.writeText(text).then(() => (setDone(true), setTimeout(() => setDone(false), 1500)), () => {})}>{done ? t('common.copied') : label}</button>
 }
 
+async function listProject(projectId: string, on: boolean): Promise<boolean> {
+  const r = await command('project.update', { projectId, archived: !on })
+  if (!r?.ok) failed(r)
+  return !!r?.ok
+}
+
 /** Projetos, as in production: one row per project (icon, name, folder, chevron); a row opens that project's page with its
  *  overview and what can be set per project. The personal default team stays on the list, above the projects. */
 export function Projects({ initialProjectId }: { initialProjectId?: string } = {}) {
@@ -536,6 +542,7 @@ export function Projects({ initialProjectId }: { initialProjectId?: string } = {
   const s = useEngineState()
   const meta = useExtra('projects', parseMeta)
   const projects = (s?.projects ?? []).filter((p) => !p.archived)
+  const removed = (s?.projects ?? []).filter((p) => p.archived)
   const shown = projects.find((p) => p.id === initialProjectId) // the address says which one is open
   if (shown) {
     return (
@@ -562,6 +569,14 @@ export function Projects({ initialProjectId }: { initialProjectId?: string } = {
           </button>
         ))}
       </div>
+      {removed.length > 0 && <>
+        <h3 className="group-title">{t('sp.projects.removed')}</h3>
+        <div className="card" data-testid="set-projects-removed">
+          {removed.map((p) => (
+            <Row key={p.id} title={p.name} desc={p.folder}><button type="button" className="btn" onClick={() => void listProject(p.id, true)}>{t('sp.projects.putBack')}</button></Row>
+          ))}
+        </div>
+      </>}
       <h3 className="group-title">{t('sp.team.personalGroup')}</h3>
       <div className="card" data-testid="personal-team-card">
         <div className="row" data-testid="personal-team">
@@ -585,6 +600,12 @@ function ProjectPage({ project: p, meta, onBack }: { project: ProjectView; meta:
   const edit = (patch: Partial<ProjectMeta[string]>) => setExtra('projects', { ...meta, [p.id]: { icon: '', actions: '', ...meta[p.id], ...patch } }, parseMeta)
   const n = listed(s?.conversations.filter((c) => c.projectId === p.id && !c.deleted && !c.archived) ?? []).length
   const resolved = resolveTeam(p.team ?? null, s?.personalTeam ?? null)
+  const scope = useScope()
+  const remove = async () => {
+    if (!(await listProject(p.id, false))) return
+    if (scope === p.id) setScope(null)
+    onBack()
+  }
   return (
     <div data-testid="set-projects">
       <div className="set-proj-head">
@@ -598,7 +619,12 @@ function ProjectPage({ project: p, meta, onBack }: { project: ProjectView; meta:
       </div>
       <h3 className="group-title">{t('sp.projects.overview')}</h3>
       <div className="card">
-        <Row title={t('sp.projects.folder')} desc={p.folder}><Copy text={p.folder} label={t('sp.projects.copy')} /></Row>
+        <Row title={t('sp.projects.folder')} desc={p.folder}>
+          <span className="row-actions">
+            <Copy text={p.folder} label={t('sp.projects.copy')} />
+            <button type="button" className="btn" data-testid="set-project-folder" onClick={() => void openFolder(p.id)}>{t('sp.projects.changeFolder')}</button>
+          </span>
+        </Row>
         <Row title={t('sp.projects.chats')} desc={t('sp.projects.convs', { n })}>
           <a className="btn" href="#/" onClick={() => setScope(p.id)} data-testid="set-project-open">{t('sp.projects.openChats')}</a>
         </Row>
@@ -629,6 +655,9 @@ function ProjectPage({ project: p, meta, onBack }: { project: ProjectView; meta:
             {t('sp.team.editInPage')}
           </a>
         </div>
+        <Row title={t('sp.projects.remove')} desc={t('sp.projects.removeHint')}>
+          <button type="button" className="btn" data-testid="set-project-remove" onClick={() => void remove()}>{t('sp.projects.remove')}</button>
+        </Row>
       </div>
     </div>
   )

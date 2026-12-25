@@ -8,7 +8,7 @@ import { isAllowedBrowserUrl, normalizeBrowserSite } from '../shared/browserCont
 import { HttpError, type Route, type RouteCtx } from './api.js'
 import { lookAt } from './browse.js'
 import { requestBrowserApproval } from './browserBridge.js'
-import { fileIndex, isHiddenPath } from './fileIndex.js'
+import { breathe, fileIndex, isHiddenPath, type FileIndexOpts } from './fileIndex.js'
 import { MAX_NOTEPAD, readNotepad, saveNotepad } from './notepad.js'
 import { one, within } from './rows.js'
 
@@ -54,9 +54,9 @@ export function rankFiles(files: readonly string[], q: string, limit = 50): stri
     const low = f.toLowerCase(), name = low.slice(low.lastIndexOf('/') + 1)
     if (name.includes(needle)) return 1000 - name.length - (name.startsWith(needle) ? 0 : 50)
     if (low.includes(needle)) return 500 - low.length
-    let i = 0
-    for (const ch of low) if (ch === needle[i]) i++
-    return i === needle.length ? 100 - low.length / 10 : -1
+    let at = -1
+    for (const ch of needle) if ((at = low.indexOf(ch, at + 1)) < 0) return -1
+    return 100 - low.length / 10
   }
   return files.map((f) => [f, score(f)] as const).filter(([, s]) => s >= 0).sort((a, b) => b[1] - a[1]).slice(0, limit).map(([f]) => f)
 }
@@ -73,8 +73,13 @@ export const explorerRoutes: Route[] = [
   { method: 'GET', path: /^\/api\/conversations\/([^/]+)\/quickopen$/, async run(c, _req, url, m) {
     const top = await rootOf(c, m)
     if (typeof top !== 'string') return top
-    const { files, cut } = fileIndex(top)
-    return { status: 200, body: { files: rankFiles(files, url.searchParams.get('q') ?? ''), cut } }
+    const { files, cut } = await fileIndex(top, { git: c.git })
+    let best: string[] = []
+    for (let i = 0; i < files.length; i += 10_000) {
+      if (i) await breathe()
+      best = rankFiles([...best, ...files.slice(i, i + 10_000)], url.searchParams.get('q') ?? '')
+    }
+    return { status: 200, body: { files: best, cut } }
   } },
 ]
 
@@ -99,14 +104,15 @@ explorerRoutes.push({ method: 'GET', path: /^\/api\/ports$/, async run(_c, req) 
 export type GrepHit = { path: string; line: number; text: string }
 /** Lines holding q (case-insensitive) in the indexed text files; small files only, capped. ponytail: a plain scan of
  *  the name index (no ripgrep shipped); fine for app-sized repos, add a native search when big monorepos matter. */
-export async function grep(top: string, q: string, max = 200, stopped = () => false): Promise<{ hits: GrepHit[]; cut: boolean }> {
+export async function grep(top: string, q: string, max = 200, stopped = () => false, indexOpts?: FileIndexOpts): Promise<{ hits: GrepHit[]; cut: boolean }> {
   const needle = q.toLowerCase()
   const hits: GrepHit[] = []
   if (needle.length < 2) return { hits, cut: false }
   const inFile = async (f: string): Promise<GrepHit[]> => {
     let b: Buffer
     try {
-      if ((await fs.promises.stat(path.join(top, f))).size > 512 * 1024) return []
+      const st = await fs.promises.lstat(path.join(top, f)) // a link may lead out of the project
+      if (!st.isFile() || st.size > 512 * 1024) return []
       b = await fs.promises.readFile(path.join(top, f))
     } catch {
       return []
@@ -118,17 +124,17 @@ export async function grep(top: string, q: string, max = 200, stopped = () => fa
       if (lines[i]!.toLowerCase().includes(needle)) found.push({ path: f, line: i + 1, text: lines[i]!.trim().slice(0, 200) })
     return found
   }
-  const { files } = fileIndex(top)
+  const { files, cut: indexCut } = await fileIndex(top, indexOpts)
   for (let i = 0; i < files.length && !stopped(); i += 16) {
     hits.push(...(await Promise.all(files.slice(i, i + 16).map(inFile))).flat())
     if (hits.length >= max) return { hits: hits.slice(0, max), cut: true }
   }
-  return { hits, cut: false }
+  return { hits, cut: indexCut }
 }
 explorerRoutes.push({ method: 'GET', path: /^\/api\/conversations\/([^/]+)\/grep$/, async run(c, req, url, m) {
   const top = await rootOf(c, m)
   if (typeof top !== 'string') return top
-  return { status: 200, body: await grep(top, url.searchParams.get('q') ?? '', 200, () => req.socket.destroyed) }
+  return { status: 200, body: await grep(top, url.searchParams.get('q') ?? '', 200, () => req.socket.destroyed, { git: c.git }) }
 } })
 
 // --- the agent's look at a page (MCP look_at_page) ----------------------------------------------

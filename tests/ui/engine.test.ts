@@ -10,7 +10,7 @@ import { after, test } from 'node:test'
 
 const require = createRequire(import.meta.url)
 // dist/tests/ui -> repo root
-const { startEngine, startOnSavedPort, stopEngine } = require(path.join(import.meta.dirname, '..', '..', '..', 'desktop', 'engine.cjs'))
+const { askBeforeClose, restartDelay, startEngine, startOnSavedPort, stopEngine } = require(path.join(import.meta.dirname, '..', '..', '..', 'desktop', 'engine.cjs'))
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-test-'))
 after(() => fs.rmSync(dir, { recursive: true, force: true }))
 // What the real engine does with OPENWIZARD_STDIN_LIFELINE=1: stdin EOF = shut down cleanly.
@@ -20,6 +20,18 @@ const fake = (name: string, code: string): string => {
   fs.writeFileSync(file, code)
   return file
 }
+
+test('an engine that dies comes back after 1, 5 and 15 s, then waits for a person until 5 quiet minutes passed', () => {
+  const t = 1_000_000
+  assert.deepEqual([[], [t], [t, t + 2_000], [t, t + 2_000, t + 9_000]].map((x) => restartDelay(x, t + 60_000)), [1_000, 5_000, 15_000, null])
+  assert.equal(restartDelay([t, t + 2_000, t + 9_000], t + 9_000 + 5 * 60_000), 1_000)
+})
+
+test('closing asks only while an AI works, never when quitting, shutting down or in an automatic run', () => {
+  assert.equal(askBeforeClose({ busy: true }), true)
+  assert.equal(askBeforeClose({ busy: false }), false)
+  for (const k of ['quitting', 'shuttingDown', 'automatic']) assert.equal(askBeforeClose({ busy: true, [k]: true }), false, k)
+})
 
 test('resolves on the listening line, even split across writes, and stops the engine', async () => {
   const script = fake('ok', LIFELINE + `process.stdout.write('booting\\nlistening http://127.0.0.1:12')
@@ -71,15 +83,14 @@ setInterval(() => {}, 1000)`)
   assert.equal(alive(pid), false)
 })
 
-test('an engine copying data before it opens gets more time, and says so once', async () => {
+test('an engine copying or changing data before it opens is never cut by the clock, and says so once', async () => {
   const script = fake('copying', LIFELINE + `process.stdout.write('copying data\\n')
 setTimeout(() => process.stdout.write('listening http://127.0.0.1:7777\\n'), 4000)
 setInterval(() => {}, 1000)`)
   let copies = 0
-  const { child, url } = await startEngine(script, { timeout: 3000, onCopy: () => copies++ })
+  const { child, url } = await startEngine(script, { timeout: 3000, copyTimeout: 100 /* the old second limit */, onCopy: () => copies++ })
   await stopEngine(child)
   assert.deepEqual([url, copies], ['http://127.0.0.1:7777', 1])
-  await assert.rejects(startEngine(script, { timeout: 3000, copyTimeout: 100 }), /não respondeu/, 'more time, not forever')
 })
 
 test('keeps the saved port between launches; a taken one gets a new port, saved', async () => {

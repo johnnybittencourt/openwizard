@@ -30,3 +30,18 @@ export function optionKey(e: KeyLike, fieldEmpty: boolean): number | null {
   if (!fieldEmpty || composing(e) || e.altKey || e.ctrlKey || e.metaKey || !/^[1-9]$/.test(e.key)) return null
   return Number(e.key)
 }
+
+/** A key that writes text: anything typed in a field, or a letter outside one that is no approval shortcut. */
+export const isTypingKey = (e: KeyLike, editable: boolean): boolean =>
+  !e.ctrlKey && !e.metaKey && (editable ? e.key.length === 1 || composing(e) : /^\p{L}$/u.test(e.key) && !/^[arc]$/i.test(e.key))
+
+/** What a key does to a waiting approval card. null = the key is not for it; 'ignore' = kept from every card (still held from
+ *  the one before, or this one is already sending its answer). A key within a second of typing is part of the text. */
+export function approvalKey(e: KeyLike & { repeat?: boolean }, o: { editable: boolean; dialog: boolean; sinceTyped: number
+  busy: boolean; refusing: boolean; risky: boolean; chat: boolean }): 'allow' | 'hold' | 'chat' | 'refuse' | 'ignore' | null {
+  const k = e.key.toLowerCase()
+  if (!/^[arc]$/.test(k) || e.ctrlKey || e.metaKey || e.altKey || composing(e) || o.editable || o.dialog || o.sinceTyped < 1000) return null
+  if (e.repeat || o.busy) return 'ignore'
+  if (o.refusing) return null
+  return k === 'r' ? 'refuse' : k === 'a' ? (o.risky ? 'hold' : 'allow') : o.chat ? 'chat' : null
+}

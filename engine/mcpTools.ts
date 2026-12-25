@@ -14,7 +14,7 @@ import {
 } from '../shared/browserControl.js'
 import { M365_TOOL_CAP, m365ToolsFor } from '../shared/m365.js'
 import { format } from '../shared/i18n/index.js'
-import { channelNode, filterChannelPeers, resolveTeam } from '../shared/team.js'
+import { filterChannelPeers, resolveTeam } from '../shared/team.js'
 import { AGENT_PANEL_KINDS, type WorkspaceSnapshot } from '../shared/workspace.js'
 import type { ConversationEntry, FlowStep, RoutineView, Snapshot, StateView } from '../shared/views.js'
 
@@ -41,7 +41,7 @@ export type ToolSession = { url: string; token: string; conversation: string; ag
   eager?: readonly string[] /* on demand, listed with the core ones (delegation for leaders, chat tools in a project) */
   bot?: boolean /* on demand, an open browser tab does not bring the browser tools */
   hide?: readonly string[] /* never offered nor run (open_chat/delegate_task for a bot called into another chat) */ }
-export type ToolMessage = { id?: number | string; method?: string; params?: { name?: string; arguments?: Args; protocolVersion?: string; clientInfo?: { name?: string } } }
+export type ToolMessage = { id?: number | string; method?: string; params?: { name?: string; arguments?: Args; protocolVersion?: string; clientInfo?: { name?: string }; requestId?: number | string } }
 /** Mid-call: `notify` reaches the client before the reply; `signal` tells that nobody waits for the reply anymore. */
 export type ToolCallCtx = { notify(m: unknown): void; signal?: AbortSignal }
 /** One message in, its reply out (null: a notification, nothing to answer). */
@@ -366,6 +366,8 @@ export const catalog = (m365: readonly string[]): readonly McpToolSpec[] => [
   ...m365ToolsFor(m365),
 ]
 
+const TASK_NEXT = 'its result will arrive here as a message, so go on with other work or end your turn, do not poll.'
+
 export function openTools(o: ToolSession): ToolServer {
   const { url: URL_, token: TOKEN, conversation: CONVERSATION, agent: AGENT } = o
   const HIDE = new Set(o.hide)
@@ -420,15 +422,27 @@ export function openTools(o: ToolSession): ToolServer {
     await command('message.send', { conversationId: to.id, messageId, text: `[Do chat "${me.title || me.id}"]\n${text}` })
     return messageId
   }
-  /** Waits for the reply to one message: the agent text after it once its delivery ended. ponytail: polls the snapshot twice a
-   *  second for up to 5 min (no event stream here); a longer job comes back as "still working". */
-  async function answer(to: ConversationEntry, messageId: string, signal?: AbortSignal): Promise<string> {
-    for (const end = Date.now() + DELEGATE_WAIT_MS; !signal?.aborted && Date.now() < end; await new Promise((ok) => setTimeout(ok, 500))) {
+  /** Waits for the reply to one message: the agent text after it once its delivery ended. ponytail: polls the snapshot (twice a
+   *  second, then every 2 s) for up to 5 min (no event stream here); a longer job comes back as "still working".
+   *  task: a sub-chat of this chat, whose answer still arrives as a message when nobody here is left to read it. */
+  async function answer(to: Pick<ConversationEntry, 'id' | 'title'>, messageId: string, signal?: AbortSignal, task = false): Promise<string> {
+    const waits = { person: false, paused: false }
+    const got = await reply(to, messageId, waits, signal)
+    if (task && (got === null || waits.paused || signal?.aborted)) await api(`/api/conversations/${encodeURIComponent(CONVERSATION)}/agent/task-release`, { taskId: to.id, messageId }).catch(() => {})
+    return got ?? `"${to.title}" is ${waits.person ? "waiting for the person's OK in that chat (tell them)" : `still working${task ? '' : ' on it'}`}; ${task ? TASK_NEXT : 'its answer will show in that chat.'}`
+  }
+  /** null: the time was over, or nobody waits any more. */
+  async function reply(to: Pick<ConversationEntry, 'id' | 'title'>, messageId: string, waits: { person: boolean; paused: boolean }, signal?: AbortSignal): Promise<string | null> {
+    const from = Date.now()
+    // Ends before handedOver (store.ts) does, 10 s from the end: past that the result also goes as a message.
+    for (; !signal?.aborted && Date.now() < from + DELEGATE_WAIT_MS - 15_000; await new Promise((ok) => setTimeout(ok, Date.now() < from + 10_000 ? 500 : 2_000))) {
       const snap = await api<Snapshot>(`/api/conversations/${encodeURIComponent(to.id)}`)
+      waits.person = snap.attention?.some((x) => x.state === 'pending') ?? false
       const mine = snap.messages.find((m) => m.id === messageId)
       const q = snap.queue.find((x) => x.messageId === messageId)
-      if (mine && q?.state === 'queued' && q.holdReason === 'rest')
-        return `"${to.title}" has not answered: its AI is at its usage limit or overloaded${q.holdUntil ? ` and goes on by itself after ${new Date(q.holdUntil).toLocaleString('sv')}` : ''}. Do not wait: do that part yourself or give it to another AI, and tell the person why.`
+      waits.paused = !!mine && q?.state === 'queued' && q.holdReason === 'rest'
+      if (waits.paused)
+        return `"${to.title}" has not answered: its AI is at its usage limit or overloaded${q?.holdUntil ? ` and goes on by itself after ${new Date(q.holdUntil).toLocaleString('sv')}` : ''}. Do not wait: do that part yourself or give it to another AI, and tell the person why.`
       if (!mine || (q && !DONE.has(q.state))) continue
       const reply = snap.messages.filter((m) => m.author === 'agent' && m.kind === 'text' && m.n > mine.n && m.status === 'done').at(-1)
       if (reply) {
@@ -440,7 +454,7 @@ export function openTools(o: ToolSession): ToolServer {
       const state = q ? (q.state === 'done' ? null : q.state) : !snap.turn && snap.queue.every((x) => DONE.has(x.state) || x.holdReason === 'stopped') && turn && (turn.state === 'completed' || DONE.has(turn.state)) ? turn.state : null
       if (state) return `"${to.title}" did not answer (${[state, turn?.failure?.message || turn?.failure?.class].filter(Boolean).join(': ')}).`
     }
-    return `"${to.title}" is still working on it; its answer will show in that chat.`
+    return null
   }
   async function call(name: string, a: Args, ctx: ToolCallCtx): Promise<string | McpContent[]> {
     if (HIDE.has(name)) throw new Error(BOT_CALL_REFUSAL)
@@ -568,9 +582,9 @@ export function openTools(o: ToolSession): ToolServer {
         throw new Error(r.message || r.error || 'failed')
       }
       if (a.wait === false) {
-        return JSON.stringify({ taskId: r.taskId, title: r.title, agentName: r.agentName, state: 'working', ...(r.branch && { branch: r.branch, note: r.note }) })
+        return JSON.stringify({ taskId: r.taskId, title: r.title, agentName: r.agentName, state: 'working', next: TASK_NEXT, ...(r.branch && { branch: r.branch, note: r.note }) })
       }
-      const text = await answer({ id: r.taskId, title: r.title || r.agentName || r.taskId } as ConversationEntry, r.messageId, ctx.signal)
+      const text = await answer({ id: r.taskId, title: r.title || r.agentName || r.taskId }, r.messageId, ctx.signal, true)
       return `[taskId ${r.taskId}]\n${text}${r.note ? `\n\n${r.note}` : ''}`
     }
     if (name === 'task_status') {
@@ -695,6 +709,12 @@ export function openTools(o: ToolSession): ToolServer {
     }
     if (name === 'ask_chat' || name === 'send_to_chat') {
       const { me, to } = peer(s, String(a.chat ?? ''))
+      if (name === 'ask_chat' && workerParent(to.channel) === me.id) {
+        const r = await api<{ messageId?: string; error?: string }>(`/api/conversations/${encodeURIComponent(me.id)}/agent/ask`,
+          { taskId: to.id, message: String(a.message ?? ''), ...(AGENT && { callerAgent: AGENT }) })
+        if (!r.messageId) throw new Error(r.error || 'failed')
+        return await answer(to, r.messageId, ctx.signal, true)
+      }
       const id = await deliver(me, to, String(a.message ?? ''))
       return name === 'send_to_chat' ? `Sent to "${to.title}".` : await answer(to, id, ctx.signal)
     }
@@ -705,23 +725,10 @@ export function openTools(o: ToolSession): ToolServer {
       const task = String(a.task ?? '')
       if (!title) throw new Error('title required')
       if (!task.trim()) throw new Error('empty task')
-      if (a.own_copy === true) {
-        const r = await api<{ branch?: string; note?: string; error?: string; message?: string }>(`/api/conversations/${encodeURIComponent(me.id)}/agent/delegate`,
-          { self: true, title, task, wait: false, ownCopy: true, ...(AGENT && { callerAgent: AGENT }) })
-        if (r.error || !r.branch) throw new Error(r.message || r.error || 'failed')
-        return `Started "${title}". Its result will come back to this chat when it finishes. ${r.note ?? ''}`.trim()
-      }
-      const conversationId = randomUUID()
-      await command('conversation.create', {
-        conversationId,
-        agentId: me.agentId,
-        title,
-        cwd: me.cwd,
-        ...(me.projectId && { projectId: me.projectId }),
-        channel: JSON.stringify({ worker_of: me.id, task: title, ...(channelNode(me.channel) && { node: channelNode(me.channel) }) }),
-      })
-      await deliver(me, { id: conversationId }, task)
-      return `Started "${title}". Its result will come back to this chat when it finishes.`
+      const r = await api<{ taskId?: string; note?: string; error?: string; message?: string }>(`/api/conversations/${encodeURIComponent(me.id)}/agent/delegate`,
+        { self: true, title, task, wait: false, ...(a.own_copy === true && { ownCopy: true }), ...(AGENT && { callerAgent: AGENT }) })
+      if (r.error || !r.taskId) throw new Error(r.message || r.error || 'failed')
+      return `Started "${title}" [taskId ${r.taskId}]. Its result will come back to this chat when it finishes. ${r.note ?? ''}`.trim()
     }
     if (name === 'list_workers') {
       const me = s.conversations.find((c) => c.id === CONVERSATION)
@@ -860,8 +867,12 @@ export function openTools(o: ToolSession): ToolServer {
     return `Forgot memory [id ${id}].`
   }
 
+  const running = new Map<number | string, AbortController>()
   return async (m, ctx) => {
-    if (m.id === undefined) return null // notifications (initialized, cancelled)
+    if (m.id === undefined) { // a notification
+      if (m.method === 'notifications/cancelled') running.get(m.params?.requestId ?? '')?.abort()
+      return null
+    }
     const reply = (result: unknown) => ({ jsonrpc: '2.0', id: m.id, result })
     if (m.method === 'initialize') onDemand = m.params?.clientInfo?.name === 'opencode'
     if (m.method === 'initialize') return reply({ protocolVersion: m.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: { listChanged: true } },
@@ -877,12 +888,16 @@ export function openTools(o: ToolSession): ToolServer {
         ? tools.map((t) => (t.name === 'tool_search' ? { ...t, description: `${t.description} ${BROWSER_ON_DEMAND}` } : t)) : tools })
     }
     if (m.method === 'tools/call') {
+      const gone = new AbortController()
+      running.set(m.id, gone)
       try {
-        const out = await call(String(m.params?.name), m.params?.arguments ?? {}, ctx)
+        const out = await call(String(m.params?.name), m.params?.arguments ?? {}, { ...ctx, signal: ctx.signal ? AbortSignal.any([ctx.signal, gone.signal]) : gone.signal })
         const content: McpContent[] = typeof out === 'string' ? [{ type: 'text', text: out }] : out
         return reply({ content })
       } catch (e) {
         return reply({ content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true })
+      } finally {
+        if (running.get(m.id) === gone) running.delete(m.id)
       }
     }
     return { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'method not found' } }

@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { Route, RouteCtx, RouteOut } from './api.js'
 import { gitOut, repoAt, rootKey, say, tail } from './git.js'
+import type { Repo } from './gitexec.js'
 import { DEFAULT_SETTINGS, KV, type Project, type Settings } from './model.js'
 import { folderKey, getConv, kvGet, one, slug, within, worktreeDir } from './rows.js'
 import { isSet, pick } from '../shared/settings.js'
@@ -38,6 +39,7 @@ export async function create(c: RouteCtx, body: unknown): Promise<RouteOut> {
   if (picked && (!/^[\w./@+-]+$/.test(picked) || picked.startsWith('-'))) return say(400, { error: 'bad_request' })
   const project = one<Project>(c.db, 'SELECT * FROM projects WHERE id = ?', b.projectId)
   if (!project) return say(404, { error: 'not_found' })
+  if (!fs.statSync(project.folder, { throwIfNoEntry: false })?.isDirectory()) return say(409, { error: 'project_folder_missing' }) // first: repoAt remembers
   const repo = await repoAt(c, project.folder)
   if (!repo || repo.shadow) return say(409, { error: 'not_repo' })
   const root = repo.root
@@ -91,12 +93,12 @@ export async function create(c: RouteCtx, body: unknown): Promise<RouteOut> {
     let branch = keep ?? `${prefix}${name}`
     if (!keep) for (let i = 2; !free(branch) && i < 1_000; i++) branch = `${prefix}${name}-${i}`
     if ((await gitOut(c, root, ['check-ref-format', '--branch', branch])).code !== 0) return say(409, { error: 'bad_branch' })
-    // Hooks stay off (runner); smudge filters run, so LFS and line endings come out as in a normal checkout.
+    // Hooks stay off (runner); the filters the person installed, LFS and line endings come out as in a normal checkout.
     // Only a choice the person made starts from the origin (it needs the network); the default stays the project's HEAD.
-    const origin = !tips.has(branch) && (typeof b.fromOrigin === 'boolean' ? b.fromOrigin : isSet(prefs, 'newWorktreesStartFromOrigin') && prefs?.newWorktreesStartFromOrigin === true) ? await originBase(c, root, baseName) : null
-    const r = await gitOut(c, root, ['worktree', 'add', ...(tips.has(branch) ? [dir, branch] : ['-b', branch, dir, origin?.sha ?? start.out.trim()])], { timeoutMs: 120_000 })
+    const origin = !tips.has(branch) && (typeof b.fromOrigin === 'boolean' ? b.fromOrigin : isSet(prefs, 'newWorktreesStartFromOrigin') && prefs?.newWorktreesStartFromOrigin === true) ? await originBase(c, root, baseName, typeof b.fromOrigin !== 'boolean') : null
+    const r = await gitOut(c, root, ['worktree', 'add', ...(tips.has(branch) ? [dir, branch] : ['-b', branch, dir, origin?.sha ?? start.out.trim()])], { timeoutMs: 120_000, noFilters: repo })
     if (r.code !== 0) return say(409, { error: 'other', text: tail(r.err) })
-    await submodules(c, dir, String(pick(prefs, 'worktreeSubmodules')))
+    await submodules(c, dir, String(pick(prefs, 'worktreeSubmodules')), repo)
     return say(200, { cwd: dir, branch, ...(!tips.has(branch) && { made: origin?.sha ?? start.out.trim() }), base: `${origin?.ref ?? baseName}@${(tips.get(branch) ?? origin?.sha ?? start.out.trim()).slice(0, 7)}`, deps: deps() })
   })
 }
@@ -117,7 +119,7 @@ export async function discard(c: RouteCtx, folder: string, dir: string, branch: 
 }
 
 /** "Novos worktrees partem da origem": the remote branch the base branch follows (else origin/<base>), fetched; null when there is none or the fetch fails. */
-async function originBase(c: RouteCtx, root: string, base: string): Promise<{ sha: string; ref: string } | null> {
+async function originBase(c: RouteCtx, root: string, base: string, bySetting: boolean): Promise<{ sha: string; ref: string } | null> {
   if (base === 'HEAD') return null
   const remotes = (await gitOut(c, root, ['remote'])).out.split(/\r?\n/).filter(Boolean)
   const up = (await gitOut(c, root, ['for-each-ref', '--format=%(upstream:remotename)\t%(upstream:remoteref)', `refs/heads/${base}`])).out.trim().split('\t')
@@ -125,17 +127,17 @@ async function originBase(c: RouteCtx, root: string, base: string): Promise<{ sh
   // A remote of "." tracks another local branch: not a remote.
   const [remote, branch] = remotes.includes(up[0] ?? '') && upRef.startsWith('refs/heads/') ? [up[0]!, upRef.slice(11)] : ['origin', base]
   if (!remotes.includes(remote)) return null
-  const f = await gitOut(c, root, ['fetch', '--quiet', '--no-tags', '--', remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`], { timeoutMs: 60_000 })
+  const f = await gitOut(c, root, ['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--', remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`], { timeoutMs: 60_000, ...(bySetting && { unattended: true as const }) })
   if (f.code !== 0) return null // a missing remote branch can leave a stale tracking ref: never used
   const r = await gitOut(c, root, ['rev-parse', '--verify', '--quiet', `refs/remotes/${remote}/${branch}^{commit}`])
   return r.code === 0 ? { sha: r.out.trim(), ref: `${remote}/${branch}` } : null
 }
 
 /** "Submódulos": `worktree add` leaves them empty; initialised as the setting says. Failures leave them empty (the work is still usable). */
-async function submodules(c: RouteCtx, dir: string, mode: string): Promise<void> {
+async function submodules(c: RouteCtx, dir: string, mode: string, repo: Pick<Repo, 'gitDir' | 'commonDir'>): Promise<void> {
   if (mode === 'none' || !fs.existsSync(path.join(dir, '.gitmodules'))) return
-  await gitOut(c, dir, ['submodule', 'init'])
-  await gitOut(c, dir, ['submodule', 'update', '--init', ...(mode === 'recursive' ? ['--recursive'] : [])], { timeoutMs: 300_000 })
+  await gitOut(c, dir, ['submodule', 'init'], { unattended: true })
+  await gitOut(c, dir, ['submodule', 'update', '--init', ...(mode === 'recursive' ? ['--recursive'] : [])], { timeoutMs: 300_000, noFilters: repo, unattended: true })
 }
 
 export const worktreeRoutes: Route[] = [

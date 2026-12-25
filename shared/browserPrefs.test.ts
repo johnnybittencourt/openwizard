@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createHistoryRecorder, type HistoryTimer } from './browserPrefs.js'
+import { createHistoryRecorder, type HistoryTimer, latest } from './browserPrefs.js'
+
+test('the list of local servers is asked again every time; two asks at once are one; a failed one keeps the last list', async () => {
+  const answers: (number[] | undefined)[] = [[], [5173], undefined]
+  let asked = 0
+  const ports = latest(async () => answers[asked++])
+  assert.equal(ports.last(), null)
+  assert.deepEqual(await Promise.all([ports.ask(), ports.ask()]), [[], []])
+  assert.equal(asked, 1)
+  assert.deepEqual(await ports.ask(), [5173])
+  assert.deepEqual(await ports.ask(), [5173])
+  assert.deepEqual([asked, ports.last()], [3, [5173]])
+  const failing = latest<number[]>(async () => { throw new Error('offline') })
+  assert.equal(await failing.ask(), null)
+})
 
 function fakeTimer() {
   let nextId = 1

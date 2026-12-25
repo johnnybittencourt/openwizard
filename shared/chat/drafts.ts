@@ -1,7 +1,8 @@
 // Composer drafts and failed/unconfirmed sends, kept in browser storage (injected, so tests run in node).
 // A memory map is the source of truth for this page; storage is written 300 ms after a change or on flush().
 import * as texts from '../i18n/e3/changes.js'
-import { attachLimit, MAX, type AttachmentView } from '../views.js'
+import { guestMessage, guestName } from '../guestMessage.js'
+import { attachLimit, MAX, type AttachmentView, type MessageView } from '../views.js'
 import { withComments } from './diff.js'
 
 /** A line comment from Mudanças, sent as context before the text (≤ MAX.comments per draft). Lines are 1-based, from ≤ to. */
@@ -74,6 +75,16 @@ export function refill(d: Draft, sent: string): Draft {
   const { text, comments } = back.comments.some((c) => had.some((x) => sameLines(x, c))) || back.comments.length + had.length > MAX.comments
     ? { text: sent, comments: [] } : back
   return { ...d, text: [text, d.text].filter((x) => x.trim()).join('\n\n'), ...(comments.length ? { comments: [...comments, ...had] } : {}) }
+}
+
+/** The last message this person wrote here (`me`: a guest's name, null for the owner), as they wrote it. Another chat's work,
+ *  a task's result, a summary request and somebody else's message are also stored as 'person': none of them is theirs. */
+export function lastTyped(messages: readonly MessageView[], me: string | null): string | undefined {
+  for (const m of messages.toReversed()) {
+    if (m.author !== 'person' || m.kind !== 'text' || m.meta.memo || /^\[Do chat ".*"\]\n/.test(m.text)) continue
+    const g = guestMessage(m.text)
+    if (me === null ? !g : g?.name === guestName(me)) return g?.text ?? m.text
+  }
 }
 
 /** A new chat's draft with `text` after what the person had already typed (attachments and choices stay). */

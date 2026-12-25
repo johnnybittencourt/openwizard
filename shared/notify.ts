@@ -1,6 +1,8 @@
 // Which system notices a state change deserves: a turn that ended (done or failed) and an agent that started waiting
 // for the person. Never for the conversation already on screen in a focused window; a routine's run tells only when it
-// waits (its end has its own result). At most one notice per conversation per change.
+// waits (its end has its own result), and so does a task another chat handed over: that chat gets the result and tells.
+// At most one notice per conversation per change.
+import { parseChannelMeta } from './executionTree.js'
 import type { ConversationEntry } from './views.js'
 
 export type Notice = { convId: string; kind: 'done' | 'failed' | 'waiting'; title: string }
@@ -12,12 +14,19 @@ export function snapshotOf(list: readonly ConversationEntry[]): Prev {
 
 export function notices(prev: Prev, list: readonly ConversationEntry[], o: { focusedConv: string | null; routines: ReadonlySet<string> }): Notice[] {
   const out: Notice[] = []
+  const told = (c: ConversationEntry) => {
+    const boss = parseChannelMeta(c.channel)?.worker_of
+    return !!boss && boss !== c.id && list.some((x) => x.id === boss && !x.archived)
+  }
   for (const c of list) {
     const was = prev.get(c.id)
     if (!was || c.id === o.focusedConv) continue
     const title = c.title || ''
     if (!was.waiting && c.pendingAttention > 0) out.push({ convId: c.id, kind: 'waiting', title })
-    else if (was.working && !c.activeTurn && !o.routines.has(c.id)) out.push({ convId: c.id, kind: c.lastTurn === 'failed' ? 'failed' : 'done', title })
+    else if (was.working && !c.activeTurn && !o.routines.has(c.id) && !told(c)) {
+      if (c.lastTurn === 'failed') out.push({ convId: c.id, kind: 'failed', title })
+      else if (!c.queued) out.push({ convId: c.id, kind: 'done', title }) // with a queue, it goes straight on
+    }
   }
   return out
 }

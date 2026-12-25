@@ -10,7 +10,7 @@ import { actionRoutes, createActions, npmCli, pmOf, scriptsOf } from './actions.
 import { cpHarness } from './gitkit.js'
 import type { ActionView } from './model.js'
 import { findCli } from './procs.js'
-import { alive, chat, rows, run, tempDir, until } from './testkit.js'
+import { accepted, alive, chat, rows, run, tempDir, until } from './testkit.js'
 
 const TOKEN = `ghp_${'a1B2c3D4e5'.repeat(4)}`
 /** A folder with a package.json and the little scripts the tests run. */
@@ -137,6 +137,47 @@ test('stop kills the whole tree; at most 4 at once per conversation; stopAll on 
     rm(dir)
     for (const f of pids) rm(path.dirname(f))
   }
+})
+
+test('a command that leaves a server behind: the time limit ends the server too', { skip: process.platform === 'win32' && 'process groups are POSIX' }, async () => {
+  const dir = tempDir('actions-')
+  const held = new Set<number>()
+  const actions = createActions({ db: null as never, facts: { action: () => {} }, reaper: { add: (p) => void held.add(p), del: (p) => void held.delete(p) } })
+  try {
+    const r = await actions.runCommand('c1', dir, 'sleep 30 & echo $!', { timeoutMs: 500 })
+    assert.ok('output' in r && r.timedOut)
+    const pid = Number(r.output)
+    assert.ok(pid > 0)
+    await until(() => !alive(pid), 'the background child is gone')
+    // A child in its own group keeps the pipes open: the shell's pid, free to be reused, is not kept to be killed later.
+    fs.writeFileSync(path.join(dir, 'away.cjs'), `require('child_process').spawn('sleep', ['5'], { detached: true, stdio: 'inherit' }).unref()\n`)
+    const away = await actions.runCommand('c1', dir, `"${process.execPath}" away.cjs`, { timeoutMs: 2_000 })
+    assert.ok('output' in away && away.timedOut)
+    assert.equal(held.size, 0)
+  } finally {
+    actions.stopAll()
+    rm(dir)
+  }
+})
+
+test('deleting a chat stops what it was running, and nothing of another chat', async () => {
+  await run({}, async (te) => {
+    const dirs = [await chat(te), await chat(te, { conversationId: 'c2', create: false })]
+    const pid = (c: string) => path.join(te.dir, `${c}.pid`)
+    const actions = te.engine.kit!.actions
+    for (const [i, c] of ['c1', 'c2'].entries()) {
+      fs.writeFileSync(path.join(dirs[i]!, 'package.json'), JSON.stringify({ scripts: { dev: `node hang.cjs ${JSON.stringify(pid(c))}` } }))
+      fs.writeFileSync(path.join(dirs[i]!, 'hang.cjs'), `require('fs').writeFileSync(process.argv[2], String(process.pid)); setInterval(() => {}, 1000)\n`)
+      assert.equal((actions.run(c, dirs[i]!, 'dev') as ActionView).state, 'running')
+    }
+    const command = actions.runCommand('c1', dirs[0]!, `node hang.cjs ${JSON.stringify(pid('cmd'))}`, { timeoutMs: 60_000 })
+    await until(() => ['c1', 'c2', 'cmd'].every((c) => pidIn(pid(c)) > 0), 'all started')
+    accepted(te.cmd('conversation.delete', { conversationId: 'c1' }))
+    await until(() => !alive(pidIn(pid('c1'))) && !alive(pidIn(pid('cmd'))), 'the deleted chat runs nothing')
+    await until(() => actions.list('c1', dirs[0]!)[0]!.state === 'stopped', 'shown as stopped')
+    await command
+    assert.equal(alive(pidIn(pid('c2'))), true)
+  })
 })
 
 test('the engine kills running actions on close, and GET is the truth after the restart', async () => {

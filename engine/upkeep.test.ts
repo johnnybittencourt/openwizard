@@ -6,7 +6,7 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { createActions } from './actions.js'
 import { readJson, type RouteCtx } from './api.js'
-import { bareOrigin, commit, cpHarness, git, rmTemp, tempRepo, write } from './gitkit.js'
+import { bareOrigin, commit, cpHarness, git, gitEnv, gitRaw, rmTemp, tempRepo, trap, write } from './gitkit.js'
 import { DEFAULT_SETTINGS } from './model.js'
 import { cleanupReason, fetchEveryMs, fetchProjects, type FetchWaits, keepsWork, sweepWorktrees, wtRules, type WtFacts } from './upkeep.js'
 import { worktreeRoutes } from './worktree.js'
@@ -79,6 +79,21 @@ test('worktree sweep: unchanged goes after the quiet hour, work stays by "Manter
   })
 })
 
+test('worktree sweep: looking runs no filter named by the repository itself', async () => {
+  await withWorktree(async ({ h, repo, dir, sweep }) => {
+    const t = trap(repo)
+    write(dir, '.gitattributes', '*.txt filter=own\n')
+    git(repo, 'config', 'filter.own.clean', t.cmd)
+    const later = new Date(Date.now() + 60_000)
+    fs.utimesSync(path.join(dir, 'a.txt'), later, later)
+    h.clock.advance(2 * 3_600_000)
+    assert.deepEqual(await sweep({ worktreeUnchanged: true }), [])
+    assert.equal(t.ran(), false)
+    fs.rmSync(path.join(dir, '.gitattributes'))
+    assert.deepEqual(await sweep({ worktreeUnchanged: true }), ['conv-wt000001'])
+  })
+})
+
 test('worktree sweep: a commit of its own keeps it from "unchanged"; a deleted thread goes at once under its rule; a pinned one never', async () => {
   await withWorktree(async ({ h, dir, sweep }) => {
     h.clock.advance(2 * 3_600_000)
@@ -90,6 +105,28 @@ test('worktree sweep: a commit of its own keeps it from "unchanged"; a deleted t
     assert.deepEqual(await sweep({ worktreeOnDelete: true }), [], 'pinned: never')
     h.db.prepare('UPDATE conversations SET pinned_at = NULL WHERE id = ?').run('conv-wt000001')
     assert.deepEqual(await sweep({ worktreeOnDelete: true }), ['conv-wt000001'])
+    assert.equal(fs.existsSync(dir), false)
+  })
+})
+
+test('worktree sweep: a folder another live chat works in stays, whatever happened to the chat that made it', async () => {
+  await withWorktree(async ({ h, dir, sweep }) => {
+    h.ok(h.cmd('conversation.create', { conversationId: 'conv-wt000002', agentId: 'wt-agent', projectId: 'proj-12345678', cwd: dir, worktree: { branch: 'b', base: 'main' } }))
+    const del = (id: string, at: number | null = 1) => h.db.prepare('UPDATE conversations SET deleted_at = ? WHERE id = ?').run(at, id)
+    del('conv-wt000001')
+    assert.deepEqual(await sweep({ worktreeOnDelete: true }), [])
+    assert.ok(fs.existsSync(dir))
+    // The other chat comes back while the sweep waits for Git: the folder stays too.
+    del('conv-wt000002')
+    let back = false
+    const slow: typeof h.git = { ...h.git, run: (args, o) => {
+      if (args.includes('--ignored') && !back) (back = true), del('conv-wt000002', null)
+      return h.git.run(args, o)
+    } }
+    assert.deepEqual(await sweepWorktrees({ db: h.db, git: slow, clock: h.clock, settings: () => ({ ...DEFAULT_SETTINGS, prefs: { worktreeOnDelete: true } }), dirs: h.dirs }), [])
+    assert.ok(back && fs.existsSync(dir))
+    del('conv-wt000002')
+    assert.equal((await sweep({ worktreeOnDelete: true })).length, 1)
     assert.equal(fs.existsSync(dir), false)
   })
 })
@@ -140,5 +177,92 @@ test('background fetch: projects with a remote are fetched, those without are sk
     await h.close()
     rmTemp(withRemote)
     rmTemp(plain)
+  }
+})
+
+test('background fetch: no program named by the repository itself runs, what people keep there still works, and the computer\'s own settings stay', async () => {
+  const h = await cpHarness()
+  const repo = tempRepo({ files: { 'a.txt': 'a\n' }, commit: true })
+  const globalConfig = gitEnv.GIT_CONFIG_GLOBAL!
+  try {
+    const origin = bareOrigin(repo)
+    git(repo, 'push', '-q', '-u', 'origin', 'main')
+    h.ok(h.cmd('project.create', { projectId: 'p-hostile1', name: 'Zip', conversationId: h.conv(repo) }))
+    const fetched = () => fetchProjects({ db: h.db, git: h.git, clock: h.clock, settings: () => DEFAULT_SETTINGS })
+    const t = trap(repo), file = path.join(repo, '.git', 'config'), clean = fs.readFileSync(file, 'utf8')
+    const news = () => void git(origin, 'update-ref', `refs/heads/n${Math.random().toString(36).slice(2)}`, 'main') // a ref to bring: the hooks fire
+    const config = (...pairs: [string, string][]) => { fs.writeFileSync(file, clean); for (const [k, v] of pairs) git(repo, 'config', k, v); news() }
+    const nowhere = 'http://127.0.0.1:1/x.git'
+    write(path.dirname(repo), 'more.inc', `[remote "origin"]\n\tuploadpack = "${t.end}"\n`)
+    const refused: [string, string][][] = [
+      [['remote.origin.uploadpack', t.end]],
+      [['include.path', '../../more.inc']],
+      [['core.sshCommand', t.end], ['remote.origin.url', 'ssh://127.0.0.1/x']],
+      [['credential.helper', `!${t.end}`], ['remote.origin.url', nowhere]],
+      [['credential.http://127.0.0.1:1.helper', `!${t.end}`], ['remote.origin.url', nowhere]],
+      [['core.askPass', t.end], ['remote.origin.url', nowhere]],
+      [['core.gitProxy', t.end], ['remote.origin.url', 'git://127.0.0.1:1/x']],
+      [['core.alternateRefsCommand', t.end]],
+      [['remote.origin.vcs', 'zed'], ['alias.remote-zed', `!${t.end}`]],
+      [['remote.origin.url', 'zed::x'], ['alias.remote-zed', `!${t.end}`]],
+      [['remote.origin.url', `ext::sh -c touch% ${path.dirname(repo).replace(/\\/g, '/')}/trap-ran`], ['protocol.ext.allow', 'always']],
+      [['remote.origin.url', 'fd::1/x'], ['protocol.fd.allow', 'always']],
+      [['url.ext::sh -c touch% .insteadOf', 'x:'], ['remote.origin.url', `x:${path.dirname(repo).replace(/\\/g, '/')}/trap-ran`], ['protocol.allow', 'always']],
+      [['http.saveCookies', 'true'], ['http.cookieFile', '../x'], ['remote.origin.url', nowhere]],
+    ]
+    for (const pairs of refused) {
+      config(...pairs)
+      assert.equal(await fetched(), 0, JSON.stringify(pairs))
+      assert.equal(t.ran(), false, JSON.stringify(pairs))
+    }
+    config(['remote.origin.uploadpack', t.end])
+    gitRaw(repo, ['fetch', '-q', 'origin'])
+    assert.equal(t.ran(), true, 'the trap does work')
+
+    const allowed: [string, string][][] = [
+      [['core.hooksPath', '.husky/_'], ['protocol.version', '2'], ['http.postBuffer', '1048576']],
+      [['core.sshCommand', 'ssh -i ~/.ssh/work_key -o IdentitiesOnly=yes'], ['credential.https://github.com.username', 'ana']],
+      [['core.sshCommand', 'ssh -i "C:/Users/Ana Maria/.ssh/id" -F /dev/null'], ['credential.helper', 'manager']],
+      [['credential.https://github.com.helper', ''], ['credential.helper', '!gh auth git-credential']],
+      [['filter.lfs.process', 'git-lfs filter-process'], ['lfs.repositoryformatversion', '0']],
+      [['hook.x.command', t.end], ['hook.x.event', 'reference-transaction']], // Git 2.54+: a hook no hooksPath turns off
+    ]
+    for (const pairs of allowed) {
+      config(...pairs)
+      assert.equal(await fetched(), 1, JSON.stringify(pairs))
+      assert.equal(t.ran(), false, JSON.stringify(pairs))
+    }
+
+    fs.writeFileSync(globalConfig, `[remote "origin"]\n\tuploadpack = "${t.end}"\n`)
+    config(['core.hooksPath', '.husky/_'])
+    await fetched()
+    assert.equal(t.ran(), true, 'set by the person for the whole computer')
+  } finally {
+    fs.writeFileSync(globalConfig, '')
+    await h.close()
+    rmTemp(repo)
+  }
+})
+
+test('background fetch: a repository inside the repository is not fetched with its own settings', async () => {
+  const h = await cpHarness()
+  const repo = tempRepo({ files: { 'a.txt': 'a\n' }, commit: true }), sub = path.join(repo, 'sub')
+  try {
+    const origin = bareOrigin(repo)
+    git(repo, 'push', '-q', '-u', 'origin', 'main')
+    git(repo, 'clone', '-q', origin, sub)
+    write(repo, '.gitmodules', `[submodule "sub"]\n\tpath = sub\n\turl = ${origin.replace(/\\/g, '/')}\n`)
+    git(repo, '-c', 'advice.addEmbeddedRepo=false', 'add', '.')
+    commit(repo, 'sub')
+    git(repo, 'config', 'submodule.sub.url', origin)
+    git(repo, 'config', 'fetch.recurseSubmodules', 'true')
+    const t = trap(repo)
+    git(sub, 'config', 'remote.origin.uploadpack', t.end)
+    h.ok(h.cmd('project.create', { projectId: 'p-hostile2', name: 'Zip', conversationId: h.conv(repo) }))
+    assert.equal(await fetchProjects({ db: h.db, git: h.git, clock: h.clock, settings: () => DEFAULT_SETTINGS }), 1)
+    assert.equal(t.ran(), false)
+  } finally {
+    await h.close()
+    rmTemp(repo)
   }
 })

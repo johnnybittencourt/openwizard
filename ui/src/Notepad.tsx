@@ -1,4 +1,4 @@
-// Private per-conversation notepad: Markdown stored on disk by the engine, never sent to agents.
+// Per-conversation notepad: Markdown stored on disk by the engine. Agents read it on demand (notes_read).
 // Renders formatted text by default with a small Edit toggle to switch to the auto-saving textarea.
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { EmptyState } from './EmptyState.js'
@@ -137,7 +137,6 @@ export function Notepad({ convId }: { convId: string }) {
       <header className="notepad-head">
         <div className="notepad-heading">
           <h3 className="notepad-title" title={title}>{title}</h3>
-          <span className="notepad-priv" title={t('notes.emptyHint')}>{t('notes.private')}</span>
         </div>
         <span className="notepad-status" role="status" data-state={state} data-testid="notepad-status">
           {label}

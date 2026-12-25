@@ -60,7 +60,8 @@ test('a Git command that only reads still asks when the repository\'s own settin
   put('x.inc', '[core]\nfsmonitor = ./x.sh\n')
   for (const bad of ['[core]\n fsmonitor = ./x.sh', '[core] fsmonitor = ./x.sh', '[CORE]\nFSMonitor=./x.sh', '[core]\nfsmonitor = \\\n./x.sh', '[core]\n# note \\\nfsmonitor = ./x.sh', '[core]\ny = a\\\\\nfsmonitor = ./x.sh',
     '[diff "a"]\n\ttextconv = ./x', '[diff]\nexternal = ./x', '[include]\npath = ../../x.inc', '[filter "a"]\nclean = ./x', '[core]\nhooksPath = hk # shared', '[core]\nhooksPath = h"k"', '[core]\nalternateRefsCommand = ./x',
-    '[remote "o"]\npromisor = true\n[core]\nsshCommand = ./x', '[remote "o"]\npromisor = true\n[protocol "ext"]\nallow = always', '[gpg]\nprogram = ./x']) {
+    '[remote "o"]\npromisor = true\n[core]\nsshCommand = ./x', '[remote "o"]\npromisor = true\n[protocol "ext"]\nallow = always', '[gpg]\nprogram = ./x',
+    '[hook "x"]\ncommand = ./x\nevent = post-index-change', '[lfs "extension.x"]\nclean = ./x', '[remote "o"]\npromisor = true\nurl = zed::x\n[alias]\nremote-zed = !./x']) {
     config(bad)
     assert.equal(ok('git status'), false, bad)
     assert.equal(ok('cat a.txt'), true, 'files are still read')
@@ -92,4 +93,16 @@ test('a chat in a folder of a bigger repository, or in a worktree of one, reads 
   git('repo', '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'x')
   git('repo', 'worktree', 'add', '-q', '../tree')
   for (const at of ['repo/pkg', 'tree']) assert.equal(staysHere({ command: 'git status' }, path.join(top, at)), true, at)
+})
+
+test('a pattern with many stars is answered at once and names the same files', (t) => {
+  const { put, link, ok } = setup(t)
+  put('out/secret.txt')
+  link('out', 'app/Away.d')
+  put(`app/${'a'.repeat(60)}c`)
+  for (const step of ['a*', '?*']) assert.equal(ok(`ls ${step.repeat(26)}b`), true, 'a matcher that goes back over every star never ends here')
+  for (const c of ['a*.d', '*way.d', 'AW?Y.D', '*', '*.*', 'Away.d*', '?way*', '*w*y*d', '**way.d']) assert.equal(ok(`ls ${c}`), false, c)
+  link('out', 'app/\u{1F600}') // one ? for bash, two for PowerShell
+  for (const c of ['ls ?', 'ls ??']) assert.equal(ok(c), false, c)
+  for (const c of ['a*.x', 'way*', '*.dd', 'Awa.d', '?Away.d', 'Awa?.', 'A*?????d', '*.d?', 'Away+*']) assert.equal(ok(`ls ${c}`), true, c)
 })

@@ -7,14 +7,14 @@ const brand = require('../shared/brand.json')
 const { format } = require('../dist/shared/i18n/index.js')
 
 const READY = /^listening (http:\/\/127\.0\.0\.1:\d+)\r?\n/m
-const COPYING = /^copying data\r?\n/m // the copy before an update or a restore: it blocks the engine, for minutes with a lot of data
+const COPYING = /^copying data\r?\n/m // a copy, a restore or a change of the database: it blocks the engine, for minutes with a lot of data
 
 /**
  * Runs `script` with this executable as Node (ELECTRON_RUN_AS_NODE; plain Node ignores it). We hold its stdin: closing it
  * (stopEngine, or this process dying) makes the engine shut down cleanly by itself. Resolves { child, url, token } on
- * the listening line ("copying data" before it calls onCopy and allows copyTimeout more), with the per-launch API token handed to the engine in its env (ADR-039); rejects with a reason in `lang` (err.detail = the engine's last stderr) if it exits or stays silent.
+ * the listening line ("copying data" before it calls onCopy and lifts the time limit: killed halfway, the work would start from zero every time), with the per-launch API token handed to the engine in its env (ADR-039); rejects with a reason in `lang` (err.detail = the engine's last stderr) if it exits or stays silent.
  */
-function startEngine(script, { env = {}, timeout = 15_000, copyTimeout = 10 * 60_000, onOutput, onCopy, lang = 'pt-BR' } = {}) {
+function startEngine(script, { env = {}, timeout = 15_000, onOutput, onCopy, lang = 'pt-BR' } = {}) {
   const token = randomBytes(32).toString('base64url')
   const child = spawn(process.execPath, [script], {
     env: { ...process.env, ...env, ELECTRON_RUN_AS_NODE: '1', [`${brand.envPrefix}_STDIN_LIFELINE`]: '1', [`${brand.envPrefix}_TOKEN`]: token },
@@ -34,8 +34,7 @@ function startEngine(script, { env = {}, timeout = 15_000, copyTimeout = 10 * 60
       void stopEngine(child, 2000)
       reject(Object.assign(new Error(format(lang, key, vars)), { detail: err.slice(-2000) }))
     }
-    const limit = (ms) => setTimeout(() => fail('error.engineTimeout', { s: Math.round(ms / 1000) }), ms)
-    let timer = limit(timeout)
+    const timer = setTimeout(() => fail('error.engineTimeout', { s: Math.round(timeout / 1000) }), timeout)
     // Always drained: a full pipe would block the engine.
     child.stdout.on('data', (d) => {
       onOutput?.(d)
@@ -44,7 +43,6 @@ function startEngine(script, { env = {}, timeout = 15_000, copyTimeout = 10 * 60
       if (!copying && COPYING.test(out)) {
         copying = true
         clearTimeout(timer)
-        timer = limit(copyTimeout)
         onCopy?.()
       }
       const m = READY.exec(out)
@@ -86,6 +84,12 @@ async function startOnSavedPort(script, portFile, opts = {}) {
   return started
 }
 
+/** How long to wait before starting again an engine that died by itself, given when it did before; null = it keeps dying, a person decides. */
+const restartDelay = (exits, now) => [1_000, 5_000, 15_000][exits.filter((t) => now - t < 5 * 60_000).length] ?? null
+
+/** Closing now would cut an AI at work. Never asked while the computer shuts down or in an automatic run: nobody would answer. */
+const askBeforeClose = ({ busy, quitting, shuttingDown, automatic }) => Boolean(busy && !quitting && !shuttingDown && !automatic)
+
 /** Ends the engine: closes its stdin (it shuts down cleanly), then after `wait` ms kills the tree (taskkill /T /F, or SIGKILL). */
 function stopEngine(child, wait = 5000) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
@@ -100,4 +104,4 @@ function stopEngine(child, wait = 5000) {
   })
 }
 
-module.exports = { startEngine, startOnSavedPort, stopEngine }
+module.exports = { askBeforeClose, restartDelay, startEngine, startOnSavedPort, stopEngine }

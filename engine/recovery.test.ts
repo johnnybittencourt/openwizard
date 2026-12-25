@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, test } from 'node:test'
-import { listBackups } from './backup.js'
+import { createBackup, listBackups } from './backup.js'
 import { openMemory } from './brain/memory.js'
 import { fixedClock } from './clock.js'
-import { onCommit, openDb, readEvents, tx, type Db } from './db.js'
+import { onCommit, openDb, readEvents, SCHEMA_VERSION, tx, type Db } from './db.js'
 import { checkInvariants } from './invariants.js'
-import { armFailpoint, Crash, DEFAULT_SETTINGS, type Caps, type Delivery, type Message, type Settings, type Turn } from './model.js'
+import { armFailpoint, Crash, DEFAULT_SETTINGS, type Caps, MAX, type Delivery, type Message, type Settings, type Turn } from './model.js'
 import { acquireLease, cutNote, LeaseHeld, onLost, recover, type LostCtx } from './recovery.js'
 import { accepted, chat, run, tempDir } from './testkit.js'
+import pkg from '../package.json' with { type: 'json' }
 
 const START = Date.UTC(2026, 0, 1)
 const CAPS: Caps = { verified: true, resume: true, steer: 'restart', interruptAck: true, approvals: true, compact: 'native',
@@ -271,7 +273,7 @@ test('lease: a heartbeat only touches its own lease and wakes nobody', () => {
   off()
 })
 
-test('an app left open: the daily backup and the memory tidy run after 30 idle minutes, whatever commits in the background', async () => {
+test('an app left open: the daily backup runs after 2 idle minutes and the memory tidy after 30, whatever commits in the background', async () => {
   await run({}, async (te) => {
     await chat(te)
     const mem = openMemory(path.join(te.dir, 'data'))
@@ -285,15 +287,104 @@ test('an app left open: the daily backup and the memory tidy run after 30 idle m
         await te.engine.idle()
       }
     }
-    await minutes(20)
+    await minutes(1)
     accepted(te.cmd('conversation.create', { conversationId: 'c2', agentId: 'a1', cwd: te.dir })) // somebody is here
-    await minutes(29)
+    await minutes(1)
     assert.deepEqual([copies(), facts()], [[], 2])
+    await minutes(1)
+    assert.deepEqual([copies(), facts()], [['daily'], 2])
+    accepted(te.cmd('conversation.create', { conversationId: 'c3', agentId: 'a1', cwd: te.dir }))
+    await minutes(29)
+    assert.deepEqual([copies(), facts()], [['daily'], 2], 'one a day')
     await minutes(1)
     assert.deepEqual([copies(), facts()], [['daily'], 1])
     await minutes(23 * 60, 30)
     assert.equal(copies().length, 1, 'not again within the day')
     await minutes(90, 30)
     assert.deepEqual(copies(), ['daily', 'daily'])
+  })
+})
+
+test('an app left open: old text chunks leave the events; every message, every other event and the newest ones stay', async () => {
+  await run({}, async (te) => {
+    await chat(te)
+    const db = te.engine.db
+    const add = db.prepare('INSERT INTO events (stream, type, at, data) VALUES (?, ?, 0, ?)')
+    tx(db, () => {
+      for (let i = 0; i < 14_500; i++) add.run('conv:c1', i % 10 ? 'message.delta' : 'turn.slow', JSON.stringify({ id: 'm', rev: i, append: 'x' }))
+    })
+    const rest = () => db.prepare(`SELECT * FROM events WHERE type <> 'message.delta' ORDER BY seq`).all().map((r) => ({ ...r }))
+    const messages = () => db.prepare('SELECT * FROM messages ORDER BY n').all().map((r) => ({ ...r }))
+    const deltas = (sql = '') => (db.prepare(`SELECT count(*) n FROM events WHERE type = 'message.delta' ${sql}`).get() as { n: number }).n
+    const [top, others, said, old] = [readEvents(db).at(-1)!.seq, rest(), messages(), deltas()]
+    const recent = deltas(`AND seq > ${top - MAX.sseBacklog}`)
+    te.advance(29 * 60_000)
+    await te.engine.idle() // the daily copy, which goes first
+    assert.equal(deltas(), old, 'not while the person may be here')
+    te.advance(60_000)
+    assert.ok(deltas() > recent, 'a batch at a time, never the whole at once')
+    await te.engine.idle()
+    assert.deepEqual([deltas(), deltas(`AND seq > ${top - MAX.sseBacklog}`)], [recent, recent])
+    assert.deepEqual(rest().slice(0, others.length), others)
+    assert.deepEqual(messages(), said)
+  })
+})
+
+test('a routine that cannot be saved (disk full) ends neither the engine nor the others due with it', async () => {
+  await run({}, async (te) => {
+    await chat(te)
+    for (const id of ['r1', 'r2']) accepted(te.cmd('routine.create', { routineId: id, name: id, agentId: 'a1', schedule: '0 9 * * *',
+      steps: [{ id: 's1', kind: 'approval', question: 'Posso?' }, { id: 's2', kind: 'agent', prompt: 'Vai' }] }))
+    te.engine.db.exec(`CREATE TEMP TRIGGER full BEFORE INSERT ON main.routine_runs WHEN NEW.routine_id = 'r1' BEGIN SELECT RAISE(ABORT, 'full'); END;
+      UPDATE routines SET next_at = 1`)
+    te.tick()
+    assert.deepEqual(te.engine.db.prepare('SELECT routine_id id FROM routine_runs').all().map((r) => r.id), ['r2'])
+  })
+})
+
+test('a damaged database: the app opens with the newest whole copy and keeps the damaged file; a newer schema is not damage', async () => {
+  await run({}, async (te) => {
+    await chat(te)
+    const data = path.join(te.dir, 'data')
+    const file = path.join(data, 'engine.db')
+    const src = { data, brain: path.join(te.dir, 'brain') }
+    const copy = (day: number) => createBackup({ src, root: path.join(te.dir, 'backups'), appVersion: pkg.version, reason: 'manual', now: new Date(2020, 0, day), keep: 7 })
+    const good = await copy(1)
+    const bad = await copy(2)
+    const wreck = (f: string) => {
+      const h = fs.openSync(f, 'r+')
+      fs.writeSync(h, Buffer.alloc(100, 7), 0, 100, 0)
+      fs.closeSync(h)
+    }
+    wreck(path.join(te.dir, 'backups', bad.name, 'data', 'engine.db'))
+    fs.mkdirSync(path.join(data, 'attachments'), { recursive: true })
+    fs.writeFileSync(path.join(data, 'attachments', 'novo.txt'), 'x')
+    const damaged = () => fs.readdirSync(data).filter((f) => f.startsWith('engine.db.'))
+    accepted(te.cmd('conversation.create', { conversationId: 'c2', agentId: 'a1', cwd: te.dir })) // after the copies
+    await te.engine.close()
+    wreck(file)
+    await te.restart()
+    const chats = () => te.engine.db.prepare('SELECT id FROM conversations').all().map((r) => r.id)
+    assert.deepEqual(chats(), ['c1'])
+    assert.deepEqual(te.engine.state().engine.replaced, { from: good.createdAt })
+    assert.equal(damaged().length, 1)
+    assert.match(damaged()[0]!, /^engine\.db\.damaged-/)
+    assert.ok(fs.existsSync(path.join(data, 'attachments', 'novo.txt')), 'the attachments on the disk are newer and stay')
+    await te.restart()
+    assert.equal(te.engine.state().engine.replaced, undefined, 'said once')
+
+    te.engine.db.exec('PRAGMA user_version = 9999')
+    await te.engine.close()
+    await assert.rejects(te.restart(), /newer than this app knows/)
+    assert.equal(damaged().length, 1)
+    // No copy at all: it opens empty, and the file is still there.
+    const db = new DatabaseSync(file)
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+    db.close()
+    wreck(file)
+    fs.rmSync(path.join(te.dir, 'backups'), { recursive: true })
+    te.clock.advance(1_000)
+    await te.restart()
+    assert.deepEqual([chats(), te.engine.state().engine.replaced, damaged().length], [[], { from: null }, 2])
   })
 })

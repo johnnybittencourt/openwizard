@@ -47,8 +47,8 @@ export type UsageProbeDeps = {
   bin(provider: ProviderId): Bin | undefined
   /** Lists accounts to probe, including each provider's default login (accountId: null). */
   accounts(): UsageAccount[]
-  /** True while that provider has an active turn running (probe skips because the turn reports limits itself). */
-  isProviderBusy(provider: ProviderId): boolean
+  /** True while that login (none given: any of the provider) runs a turn: the probe skips it, the turn reports its limits itself. */
+  isProviderBusy(provider: ProviderId, accountId?: string | null): boolean
   /** True when the account/provider is enabled; disabled accounts are never probed. */
   isAccountEnabled?(provider: ProviderId, accountId: string | null): boolean
   /** True when the provider already has a live model list (extra accounts only populate when empty). */
@@ -112,10 +112,10 @@ export function parseClaudeUsagePayload(payload: unknown): LimitWindow[] | null 
     const m = /^(five_hour|seven_day)(?:_([a-z0-9_]+))?$/.exec(key)
     if (!m || !isRecord(win)) continue
     const util = win.utilization
-    if (typeof util !== 'number' || !Number.isFinite(util) || util < 0 || util > 100) continue
+    if (typeof util !== 'number' || !Number.isFinite(util) || util < 0) continue
     out.push({
       mins: CLAUDE_WINDOW_MINS[m[1]!]!,
-      usedPercent: Math.round(util),
+      usedPercent: Math.min(100, Math.round(util)), // over 100 with extra usage: full, not unknown
       resetsAt: parseResetMs(win.resets_at ?? win.resetsAt),
       // production shows the plan's model name capitalised ("Weekly · Opus")
       ...(m[2] ? { label: m[2].split('_').map((w) => w[0]!.toUpperCase() + w.slice(1)).join(' ') } : {}),
@@ -669,7 +669,7 @@ export function createUsageProbe(deps: UsageProbeDeps): UsageProbe {
     if (deps.isAccountEnabled && !deps.isAccountEnabled(provider, accountId)) return null
     const key = accountKey(provider, accountId)
     if (inFlight.has(key)) return null
-    if (deps.isProviderBusy(provider)) return null
+    if (deps.isProviderBusy(provider, accountId)) return null
     const bin = deps.bin(provider)
     if (!bin) {
       deps.onProbed?.(provider, accountId, false)

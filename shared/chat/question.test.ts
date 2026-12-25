@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { isDestructiveOption, optionLetter, orderOptions, recommendedOf } from './question.js'
+import { holdQuestion, isDestructiveOption, optionLetter, orderOptions, recommendedOf } from './question.js'
 
 describe('recommendedOf', () => {
   it('detects and strips (Recommended) and (Recomendado) case-insensitively', () => {
@@ -101,4 +101,10 @@ describe('optionLetter', () => {
     assert.equal(optionLetter(-1), '')
     assert.equal(optionLetter(26), '')
   })
+})
+
+it('holdQuestion: only a new question waits, and only while the person is typing a message', () => {
+  const o = { seen: false, focused: true, hasText: true, sinceTyped: 300 }
+  assert.equal(holdQuestion(o), true)
+  for (const x of [{ seen: true }, { focused: false }, { hasText: false }, { sinceTyped: 1500 }]) assert.equal(holdQuestion({ ...o, ...x }), false, JSON.stringify(x))
 })

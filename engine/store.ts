@@ -10,7 +10,7 @@ import { type Db, tx } from './db.js'
 import type { AuthContext } from './devices.js'
 import { decideAfterEnd, MAYBE_WRITTEN } from './failure.js'
 import { type BuiltInput, buildInput, type Msg } from './handoff.js'
-import { BOT_TOOLS, buildBotPreamble, projectIndex } from './botPreamble.js'
+import { BOT_TOOLS, type BotPreamble, buildBotPreamble, projectIndex } from './botPreamble.js'
 import { helperUsageReport } from './helperUsage.js'
 import {
   ACTIVE_TURN, type Agent, type Attention, type Bin, type CallKind, type Caps, type Command, type CommandOf, type CommandResult,
@@ -30,6 +30,7 @@ import { WORKSPACE_TOOLS_HINT } from '../shared/workspace.js'
 import { BRAND } from '../shared/brand.js'
 import { changeRequestsCreatedBy } from '../shared/pullRequests.js'
 import { isNotifyTarget, isNotifyWhen } from '../shared/routineNotify.js'
+import { windowStart } from '../shared/usageView.js'
 import { covered, grantFor } from '../shared/chat/grants.js'
 import { isLogEntryTool } from '../shared/chat/logNudge.js'
 import { handoffMentions, openingCalls } from '../shared/chat/mentions.js'
@@ -43,7 +44,7 @@ import { resolveFlowStep } from '../shared/routineStep.js'
 import { guestMessage } from '../shared/guestMessage.js'
 import { previewOf, type AttentionView, type GrantView, type TeamConfig, type TeamMember } from '../shared/views.js'
 import { attachDir, copyAttachmentFile } from './attachments.js'
-import { untrusted } from './trust.js'
+import { asksTrust, untrusted } from './trust.js'
 import { memoryFile, openMemory } from './brain/memory.js'
 import { maskSecrets } from './brain/secrets.js'
 import { KnowledgeError, openVault } from './brain/vault.js'
@@ -235,6 +236,7 @@ export type StoreCtx = {
   env: NodeJS.ProcessEnv
   chatsDir: string // default conversation folders live here (outside the data dir)
   dataDir?: string // engine data dir (brain SQLite indexes live under <dataDir>/brain/)
+  replaced?: { from: number | null } | null // what took the place of a damaged database at this start
   settings(): Settings
   caps(p: ProviderId): Caps | undefined // undefined = no adapter for it
   bin(p: ProviderId): Bin | undefined
@@ -242,7 +244,7 @@ export type StoreCtx = {
   detected?(): Partial<Record<ProviderId, Detected>>
   limits?: Map<ProviderId, LimitWindow[]>
   /** Plan usage per extra account (key: account id); memory only. */
-  accountLimits?(): ReadonlyMap<string, LimitWindow[]>
+  accountLimits?(): Map<string, LimitWindow[]>
   /** Providers whose initial usage probe has completed. */
   limitsProbed?(): ReadonlySet<ProviderId>
   /** When each provider's plan windows were last read; memory only. */
@@ -283,7 +285,7 @@ const guestOf = (db: Db, d: Pick<Delivery, 'conversation_id' | 'root_id'>): stri
 /** The same for a turn; a guest's own AI always speaks for them. */
 const guestOfTurn = (db: Db, t: Pick<Turn, 'id' | 'agent_id'>): string | null =>
   one<{ g: string | null }>(db, 'SELECT p.device_id g FROM agents a JOIN share_people p ON p.id = a.peer_person_id WHERE a.id = ?', t.agent_id)?.g
-    ?? many<Delivery>(db, 'SELECT * FROM deliveries WHERE turn_id = ?', t.id).map((d) => guestOf(db, d)).find((g) => g) ?? null
+    ?? many<Delivery>(db, 'SELECT * FROM deliveries WHERE turn_id = ? OR id = ?', t.id, t.id).map((d) => guestOf(db, d)).find((g) => g) ?? null
 /** The guest an agent is answering in a conversation, if any; what it still does once that turn ended counts too. */
 export function guestOfAgent(db: Db, conversationId: string, agentId: string): string | null {
   const t = lastTurn(db, lane(conversationId, agentId))
@@ -310,7 +312,8 @@ function interruptTurn(w: W, t: Turn, steered: boolean): void {
 }
 /** Stops the tasks a chat handed out, and theirs in turn (`self`: the chat's own work too). None of them reports back: whoever
  *  handed them out was stopped, or stopped them itself. Words the person wrote there are held for them, never dropped. */
-function stopTasks(w: W, conversationId: string, self = false): void {
+function stopTasks(w: W, conversationId: string, self = false): boolean {
+  let any = false
   for (const { id } of many<{ id: string }>(w.db, `WITH RECURSIVE x (id) AS (SELECT ? UNION SELECT c.id FROM conversations c JOIN x
     ON CASE WHEN json_valid(c.channel) THEN json_extract(c.channel, '$.worker_of') END = x.id) SELECT id FROM x`, conversationId)) {
     if (id === conversationId && !self) continue
@@ -320,13 +323,18 @@ function stopTasks(w: W, conversationId: string, self = false): void {
     if (!theirs) dropAsked(w, id)
     for (const d of many<Delivery & { own: number }>(w.db, `SELECT d.*, d.sender_kind = 'person' AND substr(m.text, 1, 10) <> '[Do chat "' own
       FROM deliveries d LEFT JOIN messages m ON m.id = d.message_id
-      WHERE d.conversation_id = ? AND (d.state = 'queued' OR d.state = 'starting' AND d.turn_id IS NULL)`, id))
-      if (!theirs || !d.own) setDelivery(w, d.id, d.own ? { state: 'queued', hold_reason: 'stopped', hold_until: null } : { state: 'cancelled', hold_reason: null, hold_until: null })
+      WHERE d.conversation_id = ? AND (d.state = 'queued' OR d.state = 'starting' AND d.turn_id IS NULL)`, id)) {
+      if (theirs && d.own) continue
+      setDelivery(w, d.id, d.own ? { state: 'queued', hold_reason: 'stopped', hold_until: null } : { state: 'cancelled', hold_reason: null, hold_until: null })
+      any = true
+    }
     if (!theirs) for (const t of many<Turn>(w.db, `SELECT * FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE}`, id)) {
       if (!t.stop_requested_at) interruptTurn(w, t, false)
       setTurn(w, t.id, { end_reason: 'quiet' }) // deliverWorkerResult reads it at the turn's end
+      any = true
     }
   }
+  return any
 }
 /** The person said no to something in this turn. */
 const wasRefused = (db: Db, turnId: string): boolean => !!one(db, `SELECT 1 FROM tool_calls WHERE turn_id = ? AND state = 'denied'
@@ -373,8 +381,8 @@ function route(w: W, d: Delivery): DeliveryState {
   }
   const files = !!d.message_id && !!one(w.db, 'SELECT 1 FROM attachments WHERE message_id = ?', d.message_id)
   const asking = !!one(w.db, `SELECT 1 FROM attention WHERE turn_id = ? AND state = 'pending'`, t.id)
-  // A guest's words never join a turn that runs above 'ask': they get one of their own.
-  const native = !files && !d.note && d.plan === t.plan && (t.level === 'ask' || !guestOf(w.db, d))
+  // A guest's words never join a turn of the owner's (its level, its connectors): they get one of their own.
+  const native = !files && !d.note && d.plan === t.plan && (!guestOf(w.db, d) || (t.level === 'ask' && guestOfTurn(w.db, t) !== null))
     && (caps.steer === 'native' || (caps.steer === 'tool' && (JSON.parse(t.open_tools) as unknown[]).length > 0 && !asking))
   if (native) {
     setDelivery(w, d.id, { state: 'starting', turn_id: t.id, first_turn_id: d.first_turn_id ?? t.id, hold_reason: null, hold_until: null })
@@ -406,6 +414,7 @@ function finishRewind(w: Rows.W, r: Rewind): void {
     r.batch_id, r.conversation_id, r.from_n)
   run(w.db, 'UPDATE conversations SET cleared_at = ? WHERE id = ?', w.now, r.conversation_id)
   run(w.db, `UPDATE rewinds SET state = 'done', cleared_at = ?, closed_at = ? WHERE batch_id = ?`, w.now, w.now, r.batch_id)
+  dropCalls(w, r.conversation_id)
   // Deleted first: clients hide every n >= fromN they hold, and the notice (n above fromN) must stay in sight.
   emit(w, conv(r.conversation_id), 'message.deleted', { conversationId: r.conversation_id, batchId: r.batch_id, fromN: r.from_n })
   notice(w, r.conversation_id, { code: 'rewound', params: { files: r.files, batchId: r.batch_id } })
@@ -437,6 +446,34 @@ function checkAnswers(questions: QuestionView[], answers: AnswerView[]): void {
     if (a.choices.some((c) => !q!.options.some((o) => o.label === c)) || (!q!.multi && a.choices.length > 1)) refuse('bad_answer')
     if (a.text !== undefined && Buffer.byteLength(a.text) > MAX.answerBytes) refuse('bad_answer')
     if (!a.choices.length && !a.text?.trim()) refuse('bad_answer')
+  }
+}
+
+/** Who answers a message: the bots bound by a picker chip or addressed at its start; the chat's own agent only when none is. */
+export function answerers(db: Db, c: Conversation, text: string, mentions: readonly string[] = []): { bound: Agent[]; targets: Agent[] } {
+  const bots = projectBots(db, c, c.agent_id)
+  const bound = [...new Set(mentions)].flatMap((id) => bots.filter((b) => b.id === id))
+  const called = [...new Set([...bound, ...openingCalls(guestMessage(text)?.text ?? text, bots)])]
+  return { bound, targets: called.length ? called : [getAgent(db, c.agent_id)!] }
+}
+
+/** Work passed to an AI with more access than the one passing it: hostile text the first one read could act through the second. The
+ *  person is asked once for each AI in each chat, again only when that AI got still more access. */
+export function passAsks(db: Db, conversationId: string, to: Agent, from: Level, level: Level): boolean {
+  if (to.peer_person_id || LEVELS.indexOf(level) <= LEVELS.indexOf(from)) return false
+  return !many<{ access: Level }>(db, `SELECT json_extract(detail, '$.input.access') access FROM attention WHERE conversation_id = ? AND state = 'answered'
+    AND decision = 'allow' AND json_extract(detail, '$.tool') = 'pass_work' AND json_extract(detail, '$.input.agentId') = ?`, conversationId, to.id)
+    .some((x) => LEVELS.indexOf(x.access) >= LEVELS.indexOf(level))
+}
+export const passCard = (to: Agent, access: Level, task: string) =>
+  ({ tool: 'pass_work', summary: `pass_work ${to.name}`, input: { agentId: to.id, agent: to.name, access, task: task.slice(0, 2_000) } })
+/** Closes the cards of @Name calls whose message or chat is gone: their turn has ended, so nothing else would. */
+function dropCalls(w: Rows.W, conversationId: string): void {
+  for (const a of many<Attention>(w.db, `SELECT a.* FROM attention a JOIN conversations c ON c.id = a.conversation_id WHERE c.id = ? AND a.state = 'pending'
+    AND a.provider_request_id LIKE 'pass:%' AND (c.archived_at IS NOT NULL OR c.deleted_at IS NOT NULL
+      OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.turn_id = a.turn_id AND m.author = 'agent' AND m.deleted_batch IS NULL))`, conversationId)) {
+    patch(w.db, 'attention', a.id, { state: 'cancelled', closed_at: w.now })
+    emit(w, conv(conversationId), 'attention.changed', { attention: attentionView({ ...a, state: 'cancelled', closed_at: w.now }) })
   }
 }
 
@@ -522,9 +559,12 @@ const SHAPES: Record<CommandType, Record<string, string>> = {
   'message.restore': { batchId: 'id' },
   'conversation.read': { conversationId: 'id', n: 'n' },
   'project.create': { projectId: 'id', name: 's?', conversationId: 'id?', folder: 's?' },
+  'project.update': { projectId: 'id', folder: 's?', archived: 'b?' },
   'project.team': { projectId: 'id', team: 'teamn', conversationId: 'id?' },
   'team.update': { team: 'teamn' },
   'turn.stop': { turnId: 'id' },
+  'task.stop': { conversationId: 'id' },
+  'task.release': { conversationId: 'id', messageId: 'id' },
   'delivery.cancel': { deliveryId: 'id', batchId: 'id?' },
   'delivery.edit': { deliveryId: 'id', editing: 'b?', text: 's?' },
   'delivery.move': { deliveryId: 'id', beforeId: 'idn' },
@@ -606,7 +646,7 @@ function agentChanged(w: W, id: string): void {
   emit(w, 'engine', 'agent.changed', { agent: agentView(getAgent(w.db, id)!) })
 }
 /** Effective provider, account, model and access level for an agent in a conversation (conversation selection > team override > agent default). */
-function effectiveAgent(db: Db, agent: Agent, c: Pick<Conversation, 'agent_id' | 'project_id' | 'model' | 'provider' | 'account_id' | 'channel'>): { provider: ProviderId | ''; accountId: string | null; model: string | null; level: Level } {
+export function effectiveAgent(db: Db, agent: Agent, c: Pick<Conversation, 'agent_id' | 'project_id' | 'model' | 'provider' | 'account_id' | 'channel'>): { provider: ProviderId | ''; accountId: string | null; model: string | null; level: Level } {
   const projectTeam = c.project_id ? parseTeam(getProject(db, c.project_id)?.team) : null
   const teamRes = resolveAgentInTeam(
     { id: agent.id, provider: agent.provider, accountId: agent.account_id, model: agent.model, level: agent.level },
@@ -783,6 +823,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     const a = found && !found.archived_at ? found : refuse('agent_not_found')
     if (getConv(w.db, p.conversationId)) refuse('exists')
     const channel = channelOf(p.channel)
+    if (channel && workerDepth(w.db, channel) > MAX_WORKER_DEPTH) refuse('too_deep')
     let inheritedProjectId: string | null = null
     if (!p.projectId && channel) {
       try {
@@ -808,6 +849,8 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
         : false
       if (!project || !p.cwd || (!ownDir && !sharedDir) || !fs.statSync(p.cwd, { throwIfNoEntry: false })?.isDirectory()) refuse('bad_worktree')
     }
+    // A project's folder is the person's: made again empty, the AI would work in the wrong place.
+    if (project && folderKey(cwd) === folderKey(project.folder) && !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) refuse('project_folder_missing')
     try {
       fs.mkdirSync(cwd, { recursive: true })
     } catch {
@@ -885,6 +928,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
         retireSession(w, s.id, 'archived')
     } else requeueClosed(w, c.id)
     patch(w.db, 'conversations', c.id, { archived_at: p.archived ? (c.archived_at ?? w.now) : null })
+    dropCalls(w, c.id)
     emit(w, 'engine', 'conversation.changed', { conversation: convView(getConv(w.db, c.id)!) })
     return { conversationId: c.id }
   },
@@ -992,6 +1036,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
       }
       const wasArchived = c.archived_at !== null
       patch(w.db, 'conversations', c.id, { archived_at: c.archived_at ?? w.now, deleted_at: c.deleted_at ?? w.now, pinned_at: null })
+      dropCalls(w, c.id)
       emit(w, 'engine', 'conversation.changed', { conversation: convView(getConv(w.db, c.id)!) })
       return { conversationId: c.id, deleted: true, wasArchived }
     }
@@ -1004,13 +1049,8 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
   'message.send'(w, p) {
     const c = getConv(w.db, p.conversationId) ?? refuse('not_found')
     if (c.archived_at) refuse('archived')
-    const primaryAgent = getAgent(w.db, c.agent_id)!
-    if (primaryAgent.archived_at) refuse('agent_archived')
-    // Bots answer when bound by a picker chip or addressed at the start; the primary agent runs only when none is.
-    const bots = projectBots(w.db, c, c.agent_id)
-    const bound = [...new Set(p.mentions ?? [])].flatMap((id) => bots.filter((b) => b.id === id))
-    const mentioned = [...new Set([...bound, ...openingCalls(guestMessage(p.text)?.text ?? p.text, bots)])]
-    const targets = mentioned.length ? mentioned : [primaryAgent]
+    if (getAgent(w.db, c.agent_id)!.archived_at) refuse('agent_archived')
+    const { bound, targets } = answerers(w.db, c, p.text, p.mentions)
     for (const target of targets) {
       const eff = effectiveAgent(w.db, target, c)
       if (!target.peer_person_id && eff.provider) {
@@ -1107,6 +1147,29 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     // The chat's own AI stopped: so do the tasks it handed out (a bot called in, or a compaction, handed out none).
     if (t.agent_id === getConv(w.db, t.conversation_id)?.agent_id && t.kind !== 'compact' && !memoSession(w.db, t)) stopTasks(w, t.conversation_id)
     return { turnId: t.id, state: 'stopping' }
+  },
+  'task.stop'(w, p) {
+    const c = getConv(w.db, p.conversationId) ?? refuse('not_found')
+    return { conversationId: c.id, stopped: stopTasks(w, c.id, true) }
+  },
+  'task.release'(w, p) {
+    const c = getConv(w.db, p.conversationId) ?? refuse('not_found')
+    const meta = workerOf(c.channel)
+    if (!meta || meta.asked !== p.messageId) return { conversationId: c.id }
+    dropAsked(w, c.id)
+    // Already answered, to a call nobody was listening to: it goes as a message now (its id keeps it to one).
+    const t = one<Turn>(w.db, `SELECT t.* FROM turns t JOIN deliveries d ON d.turn_id = t.id WHERE d.message_id = ?
+      OR d.kind = 'continue' AND d.parent_id IN (SELECT id FROM deliveries WHERE message_id = ?) ORDER BY t.rowid DESC LIMIT 1`, p.messageId, p.messageId)
+    const asApp = { ...w, byAgent: undefined, outside: undefined }
+    const failed = !t && one<Delivery>(w.db, `SELECT * FROM deliveries WHERE message_id = ? AND state = 'failed'`, p.messageId)
+    if (failed && !getTurn(w.db, meta.waited ?? '')?.stop_requested_at) deliverNotRun(asApp, failed)
+    if (!t || ACTIVE_TURN.has(t.state) || getTurn(w.db, meta.waited ?? '')?.stop_requested_at
+      || one(w.db, `SELECT 1 FROM deliveries WHERE conversation_id = ? AND kind = 'continue' AND state IN ('queued','starting')`, c.id)) return { conversationId: c.id }
+    const f = t.failure ? (JSON.parse(t.failure) as Failure) : null
+    if (t.state === 'completed') deliverWorkerResult(asApp, t, 'completed')
+    else if (t.stop_requested_at || t.end_reason === 'killed') deliverWorkerResult(asApp, t, 'stopped')
+    else if (t.state === 'failed') deliverWorkerResult(asApp, t, 'failed', f?.message.trim() || f?.code || f?.class)
+    return { conversationId: c.id }
   },
   'delivery.cancel'(w, p) {
     const d = getDelivery(w.db, p.deliveryId) ?? refuse('not_found')
@@ -1215,6 +1278,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     const a = one<Attention>(w.db, 'SELECT * FROM attention WHERE id = ?', p.attentionId) ?? refuse('not_found')
     if (a.state !== 'pending') refuse(a.state === 'expired' ? 'expired' : 'not_pending')
     if (a.expires_at <= w.now) refuse('expired') // expired never becomes allowed, even before the tick marks it
+    if (a.provider_request_id.startsWith('pass:') && openRewind(w.db, a.conversation_id)) refuse('rewinding') // the message may be about to go
     const note = p.note?.trim() || null
     const questions = a.kind === 'question' ? (JSON.parse(a.detail) as { questions?: QuestionView[] }).questions : undefined
     let answers: AnswerView[] | undefined
@@ -1235,7 +1299,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     } else if (Array.isArray(questions) && p.decision === 'allow') refuse('bad_answer')
     const close = (x: Attention, extra: Partial<Attention>) => {
       patch(w.db, 'attention', x.id, { state: 'answered', decision: p.decision, closed_at: w.now, decided_by: 'person', ...extra })
-      if (!x.provider_request_id.startsWith('browser:') && !x.provider_request_id.startsWith('mcp:')) {
+      if (!/^(?:browser|mcp|pass):/.test(x.provider_request_id)) {
         const t = getTurn(w.db, x.turn_id)!
         addEffect(w, 'answer', t.lane, { attentionId: x.id, turnId: t.id, requestId: x.provider_request_id,
           allow: p.decision === 'allow', ...(extra.note && { note: extra.note }), ...(answers && { answers }) }, `answer:${x.id}`)
@@ -1250,6 +1314,15 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     if (grant) for (const x of many<Attention>(w.db, `SELECT x.* FROM attention x JOIN turns t ON t.id = x.turn_id JOIN turns me ON me.id = ?
       WHERE x.conversation_id = ? AND x.state = 'pending' AND x.kind = 'approval' AND x.expires_at > ? AND t.agent_id = me.agent_id`, a.turn_id, a.conversation_id, w.now))
       if (covered([grant], askedOf(x), cwd)) close(x, {})
+    const work = JSON.parse(a.detail) as { tool?: unknown; input?: { agentId?: unknown } }
+    if (work.tool === 'pass_work') {
+      // One yes for each AI: two tasks for it asked at once are one question.
+      const same = p.decision === 'allow' ? many<Attention>(w.db, `SELECT * FROM attention WHERE conversation_id = ? AND state = 'pending' AND expires_at > ?
+        AND json_extract(detail, '$.tool') = 'pass_work' AND json_extract(detail, '$.input.agentId') = ? AND json_extract(detail, '$.input.access') = json_extract(?, '$.input.access')`,
+        a.conversation_id, w.now, String(work.input?.agentId), a.detail) : []
+      for (const x of same) close(x, {})
+      for (const x of [a, ...same]) if (x.provider_request_id.startsWith('pass:')) resumeCalls(w, x.turn_id)
+    }
     return { attentionId: a.id, state: 'answered' }
   },
   'attention.revoke'(w, p) {
@@ -1263,6 +1336,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     if (m.status === 'streaming' || one(w.db, `SELECT 1 FROM deliveries WHERE message_id = ? AND state IN ('queued','starting','running')`, m.id))
       refuse('busy')
     patch(w.db, 'messages', m.id, { deleted_batch: p.batchId }) // messages.id is unique; patch keys on it
+    dropCalls(w, m.conversation_id)
     emit(w, conv(m.conversation_id), 'message.deleted', { conversationId: m.conversation_id, batchId: p.batchId, ids: [m.id] })
     return { conversationId: m.conversation_id, batchId: p.batchId }
   },
@@ -1271,6 +1345,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     if (busyLane(w.db, c.id)) refuse('busy')
     run(w.db, 'UPDATE messages SET deleted_batch = ? WHERE conversation_id = ? AND deleted_batch IS NULL', p.batchId, c.id)
     patch(w.db, 'conversations', c.id, { cleared_at: w.now })
+    dropCalls(w, c.id)
     emit(w, conv(c.id), 'message.deleted', { conversationId: c.id, batchId: p.batchId, all: true })
     return { conversationId: c.id, batchId: p.batchId }
   },
@@ -1315,6 +1390,32 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     patch(w.db, 'conversations', c.id, { project_id: pr.id })
     emit(w, 'engine', 'conversation.changed', { conversation: convView(getConv(w.db, c.id)!) })
     return { projectId: pr.id, folder }
+  },
+  'project.update'(w, p) {
+    const pr = getProject(w.db, p.projectId) ?? refuse('not_found')
+    if (one(w.db, `SELECT 1 FROM turns t JOIN conversations c ON c.id = t.conversation_id WHERE c.project_id = ? AND t.state IN ${ACTIVE}`, pr.id)
+      || one(w.db, `SELECT 1 FROM deliveries d JOIN conversations c ON c.id = d.conversation_id WHERE c.project_id = ? AND d.state IN ('starting','running')`, pr.id)) refuse('busy')
+    if (p.folder !== undefined && folderKey(p.folder) !== folderKey(pr.folder)) { // checked by projectFolder (projectFolder.ts)
+      const folder = path.resolve(p.folder)
+      const had = many<Project>(w.db, 'SELECT * FROM projects').find((x) => folderKey(x.folder) === folderKey(folder))
+      if (had && !had.archived_at) refuse('folder_taken')
+      if (had) { // off the list, it trades folders with this one; by way of its id, as two projects never share a folder
+        patch(w.db, 'projects', had.id, { folder: had.id })
+        patch(w.db, 'projects', pr.id, { folder })
+        patch(w.db, 'projects', had.id, { folder: pr.folder })
+        emit(w, 'engine', 'project.changed', { project: projectView(getProject(w.db, had.id)!) })
+      } else patch(w.db, 'projects', pr.id, { folder })
+      for (const c of many<Conversation>(w.db, 'SELECT * FROM conversations WHERE project_id = ? AND worktree IS NULL', pr.id)) {
+        if (folderKey(c.cwd) !== folderKey(pr.folder)) continue
+        for (const s of many<{ id: string }>(w.db, `SELECT id FROM sessions WHERE conversation_id = ? AND state = 'open'`, c.id)) retireSession(w, s.id, 'compact_handoff')
+        patch(w.db, 'conversations', c.id, { cwd: folder })
+        emit(w, 'engine', 'conversation.changed', { conversation: convView(getConv(w.db, c.id)!) })
+      }
+    }
+    if (p.archived !== undefined) patch(w.db, 'projects', pr.id, { archived_at: p.archived ? (pr.archived_at ?? w.now) : null })
+    const updated = getProject(w.db, pr.id)!
+    emit(w, 'engine', 'project.changed', { project: projectView(updated) })
+    return { projectId: pr.id, folder: updated.folder }
   },
   'project.team'(w, p) {
     const pr = getProject(w.db, p.projectId) ?? refuse('not_found')
@@ -1440,9 +1541,7 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     const model = p.model ?? ''
     if (p.accountId === undefined) run(w.db, 'DELETE FROM rests WHERE provider = ? AND model = ?', p.provider, model)
     else run(w.db, 'DELETE FROM rests WHERE provider = ? AND account_id = ? AND model = ?', p.provider, p.accountId ?? '', model)
-    // Wake every rest hold; pump() holds again whatever another rest still blocks.
-    for (const d of many<Delivery>(w.db, `SELECT * FROM deliveries WHERE state = 'queued' AND hold_reason = 'rest'`))
-      setDelivery(w, d.id, { hold_reason: null, hold_until: null })
+    wakeRested(w)
     emit(w, 'engine', 'rest.changed', { rest: null, provider: p.provider, model })
     return { provider: p.provider, model, ...(p.accountId !== undefined && { accountId: p.accountId }) }
   },
@@ -1544,6 +1643,10 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
       : p.webhook === 'off' ? { webhook_token: null }
       : p.webhook === 'rotate' ? { webhook_token: randomBytes(32).toString('base64url') }
       : r.webhook_token ? {} : { webhook_token: randomBytes(32).toString('base64url') }
+    // A run keeps its place by number: when what it already reached changes, its states no longer fit the steps.
+    const upTo = (l: FlowStep[], n: number) => l.slice(0, n + 1).map((s) => `${s.kind}:${s.id}`).join('\n')
+    for (const x of many<RoutineRun>(w.db, `SELECT * FROM routine_runs WHERE routine_id = ? AND state IN ('running','waiting')`, r.id))
+      if (upTo(old, x.step) !== upTo(steps, x.step)) patch(w.db, 'routine_runs', x.id, { state: 'stopped', ended_at: w.now })
     const enabled = p.enabled ?? !!r.enabled
     patch(w.db, 'routines', r.id, { ...(p.name !== undefined && { name: p.name.trim() }), ...(p.quiet !== undefined && { quiet: p.quiet ? 1 : 0 }),
       ...(p.layout !== undefined && { layout: JSON.stringify(p.layout) }), ...notifyPatch, ...webhookPatch, steps: JSON.stringify(steps), prompt: firstPrompt(steps), schedule,
@@ -1620,6 +1723,20 @@ const getModelPrefs = (db: Db, provider: ProviderId): ModelPrefs => {
   const raw = one<{ data: string }>(db, 'SELECT data FROM provider_models WHERE provider = ?', provider)
   return raw ? { ...EMPTY_MODEL_PREFS, ...JSON.parse(raw.data) } : EMPTY_MODEL_PREFS
 }
+/** Wakes every rest hold; pump() holds again whatever another rest still blocks. */
+function wakeRested(w: W): void {
+  for (const d of many<Delivery>(w.db, `SELECT * FROM deliveries WHERE state = 'queued' AND hold_reason = 'rest'`))
+    setDelivery(w, d.id, { hold_reason: null, hold_until: null })
+}
+/** A login has room again (its plan was renewed early, or it was signed in anew: then what waited for payment too): what it held goes now. */
+export function limitGone(ctx: StoreCtx, provider: ProviderId, accountId: string | null, signedIn = false): void {
+  tx(ctx.db, () => {
+    const w = begin(ctx)
+    const cleared = many<Rest>(w.db, `DELETE FROM rests WHERE provider = ? AND account_id = ? AND reason IN ('limit'${signedIn ? `,'billing'` : ''}) RETURNING *`, provider, accountId ?? '')
+    if (cleared.length) wakeRested(w)
+    for (const r of cleared) emit(w, 'engine', 'rest.changed', { rest: null, provider: r.provider, model: r.model })
+  })
+}
 /** "Balanceamento de carga": the first turn of a fresh conversation, on an agent that follows the default login, starts on the login
  *  (default or an account of the provider) with the most free plan usage, weighted by preference. The pick stays with the
  *  conversation, so its CLI session keeps its folder. null = the agent's own account. */
@@ -1630,10 +1747,12 @@ function balancedAccount(w: W, c: Conversation, baseAccountId: string | null, pr
   }
   if (!w.ctx.settings().prefs?.loadBalancingEnabled || baseAccountId || !ACCOUNT_ENV[provider]
     || one(w.db, 'SELECT 1 FROM sessions WHERE conversation_id = ?', c.id)) return baseAccountId
-  const mine = many<Account>(w.db, 'SELECT * FROM accounts WHERE provider = ? ORDER BY created_at, id', provider).filter((a) => getLoginPrefs(w.db, a.id).enabled)
+  // A login known to be signed out only fails there; one nobody checked yet may be fine.
+  const out = (l: { login?: string } | undefined) => l?.login === 'no'
+  const mine = many<Account>(w.db, 'SELECT * FROM accounts WHERE provider = ? ORDER BY created_at, id', provider).filter((a) => getLoginPrefs(w.db, a.id).enabled && !out(w.ctx.logins?.().get(a.id)))
   const dfltPrefs = getLoginPrefs(w.db, `default:${provider}`)
   const pick = chooseLogin([
-    ...(dfltPrefs.enabled ? [{ id: '', weight: dfltPrefs.weight, usedPercent: usedOf(w.ctx.limits?.get(provider)) }] : []),
+    ...(dfltPrefs.enabled && !out(w.ctx.detected?.()[provider]) ? [{ id: '', weight: dfltPrefs.weight, usedPercent: usedOf(w.ctx.limits?.get(provider)) }] : []),
     ...mine.map((a) => ({ id: a.id, weight: getLoginPrefs(w.db, a.id).weight, usedPercent: usedOf(w.ctx.accountLimits?.().get(a.id)) })),
   ])
   if (pick === null) return baseAccountId
@@ -2066,7 +2185,7 @@ function workspaceToolsPrompt(w: W, conversationId: string): string {
 }
 
 /** A persona agent's preamble in conversation c (sha1 included); null for a plain agent. */
-function botPreambleFor(w: W, agent: Agent, c: Conversation): { text: string; hash: string } | null {
+function botPreambleFor(w: W, agent: Agent, c: Conversation): BotPreamble | null {
   if (!agent.persona) return null
   const pr = c.project_id ? one<Project>(w.db, 'SELECT * FROM projects WHERE id = ?', c.project_id) : undefined
   let role = ''
@@ -2087,7 +2206,7 @@ const introduced = (db: Db, sessionId: string, conversationId: string): boolean 
     JOIN messages m ON m.id = d.message_id WHERE d.turn_id = t.id AND ltrim(m.text, char(9, 10, 13, 32)) LIKE '/%') LIMIT 1`, conversationId, sessionId)
 
 function sessionFor(w: W, d: Delivery, agent: Agent, provider: ProviderId, model: string | null,
-  bot?: { text: string; hash: string } | null): Session {
+  bot?: BotPreamble | null): Session {
   const pinned = d.pin_session ? one<Session>(w.db, `SELECT * FROM sessions WHERE id = ? AND state = 'open'`, d.pin_session) : undefined
   const open = pinned ?? one<Session>(w.db, `SELECT * FROM sessions WHERE conversation_id = ? AND agent_id = ? AND provider = ? AND state = 'open'`,
     d.conversation_id, agent.id, provider)
@@ -2100,7 +2219,7 @@ function sessionFor(w: W, d: Delivery, agent: Agent, provider: ProviderId, model
   // ponytail: claude is the one CLI that takes our id (--session-id); the others report theirs via Facts.sessionId.
   insert(w.db, 'sessions', { id, conversation_id: d.conversation_id, agent_id: agent.id, provider, model,
     provider_session_id: provider === 'claude' ? randomUUID() : null, system_prompt: systemPrompt,
-    instructions_seen: agent.instructions, bot_hash: bot?.hash ?? null, created_at: w.now })
+    instructions_seen: agent.instructions, bot_hash: bot ? `${bot.hash}:${bot.memoryHash}` : null, created_at: w.now })
   sessionChanged(w, id)
   return one<Session>(w.db, 'SELECT * FROM sessions WHERE id = ?', id)!
 }
@@ -2197,7 +2316,7 @@ function finishTurn(w: W, t: Turn): void {
 }
 
 /** A worker sub-chat's parent reference from conversations.channel, or null for regular/channel chats. */
-function workerOf(channel: string | null): { worker_of: string; task: string; waited?: string; asked?: string; copy?: { sub?: string; deps?: boolean } } | null {
+function workerOf(channel: string | null): { worker_of: string; task: string; waited?: string; asked?: string; delegated?: true; copy?: { sub?: string; deps?: boolean } } | null {
   if (!channel) return null
   let raw: unknown
   try {
@@ -2207,23 +2326,35 @@ function workerOf(channel: string | null): { worker_of: string; task: string; wa
   }
   if (!isObj(raw) || typeof raw.worker_of !== 'string' || !raw.worker_of) return null
   return { worker_of: raw.worker_of, task: typeof raw.task === 'string' ? raw.task : '',
-    ...(typeof raw.waited === 'string' && { waited: raw.waited }), ...(typeof raw.asked === 'string' && { asked: raw.asked }),
+    ...(typeof raw.waited === 'string' && { waited: raw.waited }), ...(typeof raw.asked === 'string' && { asked: raw.asked }), ...(raw.delegated_to !== undefined && raw.node !== undefined && { delegated: true as const }),
     ...(isObj(raw.copy) && { copy: raw.copy as { sub?: string; deps?: boolean } }) }
+}
+/** How many tasks split from tasks end in this new one; work handed down the team's chart (it has a place there: node) is not counted, nor is it limited. */
+const MAX_WORKER_DEPTH = 4
+function workerDepth(db: Db, channel: string): number {
+  const seen = new Set<string>()
+  let n = 0
+  for (let at = workerOf(channel); at && !seen.has(at.worker_of); at = workerOf(getConv(db, at.worker_of)?.channel ?? null)) {
+    if (at.delegated && !seen.size) return 0
+    if (!at.delegated) n++
+    seen.add(at.worker_of)
+  }
+  return n
 }
 /** Nobody waits for the sub-chat's answer as a tool result any more: it arrives as a message. */
 function dropAsked(w: W, id: string): void {
   const c = getConv(w.db, id)
   if (workerOf(c?.channel ?? null)?.asked) patch(w.db, 'conversations', id, { channel: JSON.stringify({ ...JSON.parse(c!.channel!), asked: undefined }) })
 }
-/** delegate_task is still waiting, in the turn that called it, for how this very turn of the sub-chat ends: it hands that over
+/** delegate_task (or ask_chat to a sub-chat of its own) is still waiting, in the turn that called it, for how this very turn of the sub-chat ends: it hands that over
  *  itself (it polls, so the last seconds are not trusted). Every other turn of the sub-chat is delivered. */
-function handedOver(w: { db: Db; now: number }, t: Pick<Turn, 'id'>, child: Conversation, meta: { waited?: string; asked?: string }, past = false): boolean {
+function handedOver(w: { db: Db; now: number }, t: Pick<Turn, 'id'>, meta: { waited?: string; asked?: string }, past = false): boolean {
   const up = meta.waited ? getTurn(w.db, meta.waited) : undefined
   // past (waitingFor): one that has ended since was still waiting then. Now: one being stopped takes no answer any more.
   const waits = !!up && (past ? ACTIVE_TURN.has(up.state) || (up.ended_at ?? 0) >= w.now : up.state !== 'stopping' && ACTIVE_TURN.has(up.state))
-  return waits && !!meta.asked && w.now - child.created_at < DELEGATE_WAIT_MS - 10_000
-    && !!one(w.db, `SELECT 1 FROM deliveries d WHERE d.turn_id = ? AND (d.message_id = ?
-      OR d.kind = 'continue' AND d.parent_id IN (SELECT id FROM deliveries WHERE message_id = ?))`, t.id, meta.asked, meta.asked)
+  return waits && !!meta.asked
+    && !!one(w.db, `SELECT 1 FROM deliveries d JOIN messages m ON m.id = ? WHERE m.created_at > ? AND (d.turn_id = ? OR d.id = ?) AND (d.message_id = m.id
+      OR d.kind = 'continue' AND d.parent_id IN (SELECT id FROM deliveries WHERE message_id = m.id))`, meta.asked, w.now - (DELEGATE_WAIT_MS - 10_000), t.id, t.id)
 }
 
 // --- "Guardar e resumir": the notes first, then the shrink; the chat and its messages stay ---
@@ -2333,7 +2464,7 @@ function waitingFor(db: Db, turn: { id: string; conversation_id: string; ended_a
   const ids = new Set<string>()
   for (let t: typeof turn | undefined = turn; t;) {
     const child = getConv(db, t.conversation_id), m = workerOf(child?.channel ?? null)
-    if (!child || !m?.waited || ids.has(m.waited) || !handedOver({ db, now: t.ended_at ?? now }, t, child, m, true)) break
+    if (!child || !m?.waited || ids.has(m.waited) || !handedOver({ db, now: t.ended_at ?? now }, t, m, true)) break
     ids.add(m.waited)
     t = getTurn(db, m.waited)
   }
@@ -2401,10 +2532,11 @@ function copyNotes(w: W, c: Conversation, first: boolean, messageIds: string[]):
     ...[...new Set(back)].map((b) => format(lang, 'worker.copyDone', { branch: b }))].filter(Boolean).join('\n')
 }
 
-const clashes = (db: Db, t: Turn): string[] => many<{ file: string }>(db, `SELECT DISTINCT json_extract(meta, '$.params.file') file FROM messages
+const clashes = (db: Db, t: Pick<Turn, 'conversation_id' | 'created_at'>): string[] => many<{ file: string }>(db, `SELECT DISTINCT json_extract(meta, '$.params.file') file FROM messages
   WHERE conversation_id = ? AND kind = 'notice' AND created_at >= ? AND json_extract(meta, '$.code') = 'same_file'`, t.conversation_id, t.created_at).map((r) => r.file)
 
-function deliverWorkerResult(w: W, t: Turn, outcome: 'completed' | 'failed' | 'stopped', reason?: string): void {
+type Ended = Pick<Turn, 'id' | 'delivery_id' | 'agent_id' | 'conversation_id' | 'kind' | 'end_reason' | 'created_at'>
+function deliverWorkerResult(w: W, t: Ended, outcome: 'completed' | 'failed' | 'stopped', reason?: string): void {
   if (t.end_reason === 'quiet' || t.kind === 'compact' || memoSession(w.db, t)) return
   const child = getConv(w.db, t.conversation_id)
   if (!child) return
@@ -2415,11 +2547,12 @@ function deliverWorkerResult(w: W, t: Turn, outcome: 'completed' | 'failed' | 's
   const parentAgent = getAgent(w.db, parent.agent_id)
   if (!parentAgent || parentAgent.archived_at) return
   if (openRewind(w.db, parent.id)) return
-  const messageId = `worker:${t.id}`
-  if (one(w.db, 'SELECT 1 FROM messages WHERE id = ?', messageId)) return
+  let messageId = `worker:${t.id}`
+  const told = one<{ text: string }>(w.db, 'SELECT text FROM messages WHERE id = ?', messageId)
+  if (told && outcome !== 'completed') return
   const title = (meta.task || child.title || child.id).replace(/\s+/g, ' ').trim()
   const lang = w.ctx.settings().lang
-  const handed = handedOver(w, t, child, meta)
+  const handed = handedOver(w, t, meta)
   if (handed && outcome !== 'completed') return
   const clash = clashes(w.db, t)
   let body: string
@@ -2429,6 +2562,10 @@ function deliverWorkerResult(w: W, t: Turn, outcome: 'completed' | 'failed' | 's
     const answer = reply?.text.trim() ?? ''
     const given = handed && !!answer && answer.length <= ANSWER_MAX_CHARS // the tool call already brought it back
     if (given && !clash.length) return
+    if (told) { // task.release after the note of a file two of them changed went alone: the answer is still owed
+      if (!answer || told.text.includes(`:\n\n${answer.slice(0, 200)}`)) return
+      messageId += ':answer'
+    }
     body = answer && !given ? `${format(lang, 'worker.done', { title })}:\n\n${answer}`
       : `${format(lang, !answer && wasRefused(w.db, t.id) ? 'worker.refused' : 'worker.done', { title })}.`
   } else if (outcome === 'failed') {
@@ -2449,6 +2586,11 @@ function deliverWorkerResult(w: W, t: Turn, outcome: 'completed' | 'failed' | 's
     if (!(e instanceof Refuse)) throw e
   }
 }
+
+/** A task's message failed with no turn of its own (no AI left to run it): the delivery stands in for the turn. */
+const deliverNotRun = (w: W, d: Delivery): void => deliverWorkerResult(w, { id: d.id, delivery_id: d.id, agent_id: d.agent_id, conversation_id: d.conversation_id,
+  kind: d.kind === 'compact' ? 'compact' : 'normal', end_reason: null, created_at: d.created_at }, 'failed', format(w.ctx.settings().lang, 'notice.exhausted'))
+export const taskNotRun = (ctx: StoreCtx, d: Delivery): void => deliverNotRun(begin(ctx), d)
 
 function endTurn(w: W, t: Turn, e: Parameters<Facts['ended']>[1]): void {
   const ds = many<Delivery>(w.db, `SELECT * FROM deliveries WHERE turn_id = ? AND state IN ('starting','running')`, t.id)
@@ -2584,7 +2726,26 @@ function handoff(w: W, t: Turn, reply: Message, from: Delivery): void {
   const bots = projectBots(w.db, c, t.agent_id)
   const pass = (messageId: string, agentId: string) => addDelivery(w, { message_id: messageId, conversation_id: c.id, agent_id: agentId,
     sender_kind: 'agent', origin: from.origin, root_id: from.root_id, parent_id: work.id, target: sendTimeTeamTarget(w.db, getAgent(w.db, agentId)!, c) })
-  for (const b of handoffMentions(reply.text, mayCall(w.db, t.agent_id, bots))) if (b.id !== asker && b.id !== boss) pass(reply.id, b.id)
+  let waiting = false
+  const mine = guestOfTurn(w.db, t) !== null // whatever a guest started runs at 'ask' anywhere
+  for (const b of handoffMentions(reply.text, mayCall(w.db, t.agent_id, bots))) {
+    if (b.id === asker || b.id === boss || one(w.db, 'SELECT 1 FROM deliveries WHERE message_id = ? AND agent_id = ?', reply.id, b.id)) continue
+    const { level } = effectiveAgent(w.db, b, c)
+    if (!mine && passAsks(w.db, c.id, b, t.level, level)) {
+      const said = one<Attention>(w.db, 'SELECT * FROM attention WHERE turn_id = ? AND provider_request_id = ?', t.id, `pass:${b.id}`)
+      if (!said) {
+        const { summary, tool, input } = passCard(b, level, reply.text), id = randomUUID()
+        insert(w.db, 'attention', { id, turn_id: t.id, conversation_id: c.id, kind: 'approval', provider_request_id: `pass:${b.id}`, summary: redact(summary),
+          options: '[]', detail: JSON.stringify(redact({ tool, input })), level: t.level, state: 'pending', expires_at: w.now + w.ctx.settings().attentionTtlMs,
+          created_at: w.now, tool_id: null })
+        emit(w, conv(c.id), 'attention.changed', { attention: attentionView(one<Attention>(w.db, 'SELECT * FROM attention WHERE id = ?', id)!) })
+      }
+      waiting ||= !said || said.state === 'pending'
+      continue
+    }
+    pass(reply.id, b.id)
+  }
+  if (waiting) return // the answer to the card goes on from here (resumeCalls)
   if (!asker || (asker !== c.agent_id && !bots.some((b) => b.id === asker))) return
   // It goes on once everyone it asked in that message is done, with the last thing any of them said (nothing said: it ends here).
   const asked = many<Delivery>(w.db, `WITH RECURSIVE x (id) AS (SELECT id FROM deliveries WHERE message_id = ?
@@ -2594,6 +2755,14 @@ function handoff(w: W, t: Turn, reply: Message, from: Delivery): void {
   const last = one<{ id: string }>(w.db, `SELECT id FROM messages WHERE turn_id IN (${turns.map(() => '?').join(',')}) AND author = 'agent'
     AND agent_id <> ? AND text <> '' AND deleted_batch IS NULL ORDER BY n DESC LIMIT 1`, ...turns, asker)
   if (last && !one(w.db, 'SELECT 1 FROM deliveries WHERE message_id = ? AND agent_id = ?', last.id, asker)) pass(last.id, asker)
+}
+
+/** The person answered whether this reply may call a bot with more access. */
+function resumeCalls(w: W, turnId: string): void {
+  const t = getTurn(w.db, turnId)!
+  const reply = one<Message>(w.db, `SELECT * FROM messages WHERE turn_id = ? AND author = 'agent' AND deleted_batch IS NULL`, t.id)
+  const from = t.delivery_id ? getDelivery(w.db, t.delivery_id) : undefined
+  if (reply && from && !getConv(w.db, t.conversation_id)!.archived_at && !stoppedRoot(w.db, t)) handoff(w, t, reply, from)
 }
 
 /** A steer the turn never took: back to the front of the queue, held with the lane when the person stopped. A first turn
@@ -2620,6 +2789,16 @@ function turnAccountId(db: Db, t: Pick<Turn, 'agent_id' | 'conversation_id' | 'p
   })
   if (t.provider !== resolved.provider) return null
   return resolved.accountId
+}
+
+type Told = Pick<Session, 'instructions_seen' | 'bot_hash'>
+/** By session: what it knew before its last turn's message.
+ *  ponytail: in memory only, so a turn the engine's own crash cut before its ack is not covered; a column on turns if that matters. */
+const toldBefore = new Map<string, { turnId: string; was: Told }>()
+/** The turn may never have been read: the session's next message (a retry or the person's) says again what this one brought. */
+function untell(db: Db, t: Turn): void {
+  const before = toldBefore.get(t.session_id)
+  if (before?.turnId === t.id) patch(db, 'sessions', t.session_id, before.was)
 }
 
 function applyDecision(w: W, t: Turn, f: Failure, ds: Delivery[]): void {
@@ -2667,6 +2846,7 @@ function applyDecision(w: W, t: Turn, f: Failure, ds: Delivery[]): void {
         tried: dec.tried ? JSON.stringify(dec.tried) : d.tried, hold_reason: dec.holdReason ?? null, hold_until: dec.holdUntil ?? null })
   // The provider's own failed end says it did not answer, so a retry in the same session is a new send, not a repeat.
   if (!failed && !dec.retireSession) for (const d of ds) run(w.db, 'DELETE FROM sends WHERE delivery_id = ? AND turn_id = ?', d.id, t.id)
+  if (!t.acted) untell(w.db, t)
   if (dec.rest) upsertRest(w, dec.rest)
   if (dec.retireSession)
     retireSession(w, t.session_id, f.class === 'context_overflow' || f.class === 'session_lost' ? f.class : 'stateless_repeat')
@@ -2677,6 +2857,7 @@ function applyDecision(w: W, t: Turn, f: Failure, ds: Delivery[]): void {
 function lostTurn(w: W, t: Turn, e: Parameters<Facts['lost']>[1]): void {
   const counts = onLost(w.db, t.id, e.reason, { clock: w.ctx.clock, settings: w.ctx.settings(), caps: w.ctx.caps }, e.stderrTail)
   finishTurn(w, t)
+  if (!t.acked_at) untell(w.db, t)
   if (counts.continued || counts.repeated) return
   const done = getTurn(w.db, t.id)
   if (!done || ACTIVE_TURN.has(done.state)) return
@@ -2725,7 +2906,8 @@ export function facts(ctx: StoreCtx): Facts {
       const primary = pay.provider === resolved.provider
       const model = explicitStep ? resolved.model : (pay.model ?? (primary ? resolved.model : null))
       const shared = sharedSince(db, c.project_id)
-      const level = ds.some((d) => guestOf(db, d)) ? 'ask' : eff.level // a guest never gets more than 'ask' out of the owner's AIs
+      const forGuest = ds.some((d) => guestOf(db, d))
+      const level = forGuest ? 'ask' : eff.level // a guest never gets more than 'ask' out of the owner's AIs
       const effort = primary && caps?.effort ? agent.effort : null
       const account = explicitStep ? resolved.accountId : (primary ? (agent.id === c.agent_id ? balancedAccount(w, c, resolved.accountId, pay.provider) : resolved.accountId) : null)
       const bot = botPreambleFor(w, agent, c)
@@ -2773,15 +2955,24 @@ export function facts(ctx: StoreCtx): Facts {
       const waiting = new Set(many<{ id: string }>(db, `SELECT message_id id FROM deliveries WHERE conversation_id = ?
         AND state IN ('queued','starting') AND message_id IS NOT NULL`, c.id).map((r) => r.id))
       const shrunk = request.length && !request.some((m) => m.text.trimStart().startsWith('/')) ? shrunkNote(w, d0.lane, c) : null
-      const pool = many<MsgRow>(db, `${MSG_SQL} WHERE m.conversation_id = ? AND m.kind IN ('text','continue')
-        AND m.status IN ('done','interrupted') AND m.text <> '' AND m.deleted_batch IS NULL ORDER BY m.n`, c.id)
+      const stateless = caps?.process === 'none' && !caps?.resume
+      const seen = s.started === 1 && !stateless ? s.seen_n : 0 // what an open session already read stays in the database
+      const pool = many<MsgRow>(db, `${MSG_SQL} WHERE m.conversation_id = ? AND m.n > ? AND m.kind IN ('text','continue')
+        AND m.status IN ('done','interrupted') AND m.text <> '' AND m.deleted_batch IS NULL ORDER BY m.n`, c.id, seen)
         .filter((m) => !waiting.has(m.id) && !shrunk?.skip.has(m.id) && !(guest && m.agent_id === agent.id)).map(msg)
       // Token economy: project and personal memory go once, with a session's first turn, never in front of a /command.
       const firstTurn = s.started !== 1 && !request.some((m) => m.text.trimStart().startsWith('/'))
       const memo = firstTurn // a bot's memory rides in its preamble
         ? [projectMemory(ctx.chatsDir, c.project_id), bot || agent.peer_person_id || shared !== null ? '' : personalMemory(ctx.dataDir, c.project_id)].filter(Boolean).join('\n\n')
         : ''
-      const rulesUpdate = bot && s.bot_hash !== bot.hash ? `${format(lang, 'bot.rulesUpdate')}\n${bot.text}` : ''
+      // sessions.bot_hash: '<rules>:<memory>' this session last got.
+      const [rulesSeen, memorySeen] = s.bot_hash?.split(':') ?? []
+      const rulesUpdate = bot && rulesSeen !== bot.hash ? `${format(lang, 'bot.rulesUpdate')}\n${bot.text}` : ''
+      const memoryChanged = !!bot && !rulesUpdate && !agent.peer_person_id && shared === null
+        && ((!!memorySeen && memorySeen !== bot.memoryHash)
+          // Only the first prompt is left of what it was told: a session of an older version, one just compacted, or an AI that keeps nothing itself.
+          || ((!memorySeen || !!shrunk || stateless) && !s.system_prompt.includes(bot.memory)))
+      const memoryUpdate = memoryChanged && !request.some((m) => m.text.trimStart().startsWith('/')) ? `${format(lang, 'bot.memoryUpdate')}\n${bot.memory}` : ''
       const asks = ids.filter((id) => fromBot.get(id) !== 'bot.answered')
       const others = guest ? [...new Set(many<{ name: string }>(db, `SELECT a.name FROM deliveries d JOIN agents a ON a.id = d.agent_id
         WHERE d.message_id IN (${asks.map(() => '?').join(',')}) AND d.agent_id <> ? ORDER BY d.rowid`, ...asks, agent.id).map((r) => r.name))] : []
@@ -2790,11 +2981,10 @@ export function facts(ctx: StoreCtx): Facts {
         FROM conversations c JOIN agents a ON a.id = c.agent_id WHERE c.project_id = ? AND c.id <> ? AND c.archived_at IS NULL
         ORDER BY at DESC LIMIT 20`, c.project_id, c.id), lang, { id: c.id, title: c.title }) : ''
       const note = [rulesUpdate || (!bot && agent.instructions !== s.instructions_seen ? format(lang, 'handoff.instructions', { text: agent.instructions }) : ''),
-        memo, shrunk?.text ?? '', others.length ? format(lang, 'bot.othersAsked', { names: others.join(', ') }) : '', index,
+        memoryUpdate, memo, shrunk?.text ?? '', others.length ? format(lang, 'bot.othersAsked', { names: others.join(', ') }) : '', index,
         agent.peer_person_id || request.some((m) => m.text.trimStart().startsWith('/')) ? '' : alongside(w, getTurn(db, turnId)!, c), agent.peer_person_id ? '' : copyNotes(w, c, firstTurn, ids), ...ds.map((d) => d.note ?? '')]
         .filter(Boolean).join('\n')
-      const untrustedDir = pay.provider === 'claude' && !agent.peer_person_id && untrusted(db, { projectId: c.project_id, cwd: c.cwd }) && { untrusted: true as const }
-      const stateless = caps?.process === 'none' && !caps?.resume
+      const untrustedDir = asksTrust(pay.provider, level) && !agent.peer_person_id && untrusted(db, { projectId: c.project_id, cwd: c.cwd, provider: pay.provider }) && { untrusted: true as const }
       // ponytail: buildInput cuts history at request[0].n; the request is in queue order, so it gets the batch's newest n
       // (the real ones still set seenN below).
       const top = Math.max(...request.map((m) => m.n))
@@ -2821,8 +3011,10 @@ export function facts(ctx: StoreCtx): Facts {
           openBin = { ...baseBin, env: { ...baseBin.env, [keyVar]: providerKey } }
         }
       }
+      const servers = caps?.chatOnly ? [] : (ctx.mcp?.(c.id, agent.id) ?? [])
+      const mcp = forGuest ? servers.filter((m) => m.name === BRAND.id) : servers // the connectors are the owner's
       return {
-        turnId,
+        turnId, account,
         open: { sessionRowId: s.id, nativeId: s.provider_session_id ?? undefined, started: s.started === 1, cwd: c.cwd,
           model: model ?? undefined, effort: effort ?? undefined, level, systemPrompt: s.system_prompt,
           ...(s.started === 1 && !introduced(db, s.id, c.id) && { introPending: true as const }),
@@ -2830,12 +3022,13 @@ export function facts(ctx: StoreCtx): Facts {
           env: openEnv,
           bin: openBin, secrets: knownSecrets,
           api: agent.endpoint ? { base: agent.endpoint, keyEnv: agent.api_key_env ?? undefined, key: ctx.key?.(agent.id) } : undefined,
-          attachDir: attachDir(db, c.id), ...(ctx.dataDir && { promptDir: path.join(ctx.dataDir, PROMPTS) }), ...untrustedDir, ...(d0.plan && { plan: true as const }), mcp: caps?.chatOnly ? [] : (ctx.mcp?.(c.id, agent.id) ?? []) },
+          attachDir: attachDir(db, c.id), ...(ctx.dataDir && { promptDir: path.join(ctx.dataDir, PROMPTS) }), ...untrustedDir, ...(d0.plan && { plan: true as const }), mcp, ...(forGuest && { guest: true as const }) },
         input: { turnId, deliveryIds: ds.map((d) => d.id), text: built.text, model: model ?? undefined, effort: effort ?? undefined,
           level, ...(built.history && { history: built.history }), ...(d0.kind === 'compact' && { compact: true }),
           ...untrustedDir, ...(d0.plan && { plan: true as const }) },
         sent: { deliveryIds: ds.map((d) => d.id), seenN: Math.max(s.seen_n, ...request.map((m) => m.n)), ...(handoff && { handoff }),
-          ...(bot && { botHash: bot.hash }) },
+          // A compaction sends no text, so nothing of this went out.
+          ...(bot && request.length && { botHash: memoryChanged && !memoryUpdate ? [bot.hash, memorySeen].filter(Boolean).join(':') : `${bot.hash}:${bot.memoryHash}` }) },
       }
     }),
 
@@ -2888,6 +3081,8 @@ export function facts(ctx: StoreCtx): Facts {
           if (s.handoff)
             addMessage(w, { conversation_id: t.conversation_id, author: 'system', kind: 'handoff', turn_id: t.id, text: s.handoff.text,
               meta: JSON.stringify(s.handoff.meta) })
+          if (toldBefore.get(t.session_id)?.turnId !== t.id) // a steer of the same turn comes after what the turn began with
+            toldBefore.set(t.session_id, { turnId: t.id, was: { ...one<Told>(db, 'SELECT instructions_seen, bot_hash FROM sessions WHERE id = ?', t.session_id)! } })
           run(db, 'UPDATE sessions SET seen_n = max(seen_n, ?), instructions_seen = ?, bot_hash = coalesce(?, bot_hash) WHERE id = ?', s.seenN,
             getAgent(db, t.agent_id)!.instructions, s.botHash ?? null, t.session_id)
           return true
@@ -3018,16 +3213,42 @@ export function facts(ctx: StoreCtx): Facts {
       return id
     }),
 
-    limits: (provider, windows) => {
-      if (!ctx.limits || !windows.length) return
+    requestGone: (turnId, id) => inTx((w) => {
+      const a = one<Attention>(db, `SELECT * FROM attention WHERE turn_id = ? AND provider_request_id = ? AND state = 'pending'`, turnId, id)
+      if (!a) return
+      // No longer the tool's: it may run all the same (a hook allowed it), and its own end says how it went.
+      const closed = { state: 'cancelled', closed_at: w.now, ...(a.kind === 'approval' && { tool_id: null }) } as const
+      patch(db, 'attention', a.id, closed)
+      emit(w, conv(a.conversation_id), 'attention.changed', { attention: attentionView({ ...a, ...closed }) })
+    }),
+
+    limits: (provider, windows, accountId = null) => {
+      if (!windows.length) return
       const now = ctx.clock.now()
       const key = (w: LimitWindow) => `${w.mins}:${w.label ?? ''}`
-      const byKey = new Map<string, LimitWindow>()
-      for (const w of ctx.limits.get(provider) ?? []) {
-        if (w.resetsAt === null || w.resetsAt > now) byKey.set(key(w), w)
+      /** The last reading with this one over it. Full before and clearly free now: a new plan, or an early reset. Once per change, and
+       *  not at 99%: two sources that round differently must not resend a message over and over. */
+      const read = (prev: LimitWindow[]) => {
+        const byKey = new Map(prev.filter((w) => w.resetsAt === null || w.resetsAt > now).map((w) => [key(w), w]))
+        for (const w of windows) byKey.set(key(w), w)
+        const merged = [...byKey.values()].sort((a, b) => a.mins - b.mins || (a.label ?? '').localeCompare(b.label ?? ''))
+        return { merged, freed: prev.some((w) => w.usedPercent >= 100) && merged.every((w) => w.usedPercent < 95) }
       }
-      for (const w of windows) byKey.set(key(w), w)
-      const merged = [...byKey.values()].sort((a, b) => a.mins - b.mins || (a.label ?? '').localeCompare(b.label ?? ''))
+      if (accountId !== null) {
+        const mine = ctx.accountLimits?.()
+        if (!mine) return
+        const prev = mine.get(accountId) ?? []
+        const { merged, freed } = read(prev)
+        if (JSON.stringify(prev) !== JSON.stringify(merged)) {
+          mine.set(accountId, merged)
+          inTx((w) => emit(w, 'engine', 'account.changed', { accountId, provider }))
+          if (freed) limitGone(ctx, provider, accountId)
+        }
+        // Whoever uses only extra accounts still sees the plan where the main one shows: it has none of its own.
+        if (ctx.detected?.()[provider]?.login !== 'no') return
+      }
+      if (!ctx.limits) return
+      const { merged, freed } = read(ctx.limits.get(provider) ?? [])
       const before = JSON.stringify(ctx.limits.get(provider) ?? [])
       // Unchanged: no event (codex repeats it often), except once a minute so "updated N min ago" stays true.
       const same = before === JSON.stringify(merged)
@@ -3035,6 +3256,7 @@ export function facts(ctx: StoreCtx): Facts {
       ctx.limitsAt?.set(provider, now)
       if (!same) ctx.limits.set(provider, merged)
       announceProviders(ctx, provider)
+      if (freed && accountId === null) limitGone(ctx, provider, null)
     },
 
     usage: (turnId, u, cumulative) => inTx((w) => {
@@ -3347,7 +3569,7 @@ export function state(ctx: StoreCtx): StateView {
       prs: prsByConv.get(c.id) ?? [], ...((p) => (p.length ? { prior: p } : {}))((ranOn.get(c.id) ?? []).filter((x) => x !== providerOfAgent.get(c.agent_id))) }
   })
   return {
-    engine: { runId: kvGet<Lease>(db, KV.lease)?.runId ?? '', version: pkg.version, recovered: rec ? JSON.parse(rec.data) : null },
+    engine: { runId: kvGet<Lease>(db, KV.lease)?.runId ?? '', version: pkg.version, recovered: rec ? JSON.parse(rec.data) : null, ...(ctx.replaced && { replaced: ctx.replaced }) },
     settings: settingsView(ctx.settings(), worktreesDir(ctx)),
     agents: many<Agent & { peer_name: string | null }>(db, `SELECT a.*, p.name peer_name FROM agents a
       LEFT JOIN share_people p ON p.id = a.peer_person_id ORDER BY a.created_at, a.id`).map(agentView),
@@ -3554,7 +3776,7 @@ export function summaries(db: Db, turnIds: string[]): TurnSummaryView[] {
 
 /** Usage over the last `days`, grouped by day in the viewer's zone (tzOffsetMin = local minus UTC, e.g. -180). */
 export function usageReport(ctx: StoreCtx, q: { days: number; tzOffsetMin: number; hourly?: boolean }): UsageReport {
-  const since = ctx.clock.now() - q.days * 86_400_000
+  const since = windowStart(ctx.clock.now(), q.days, q.tzOffsetMin)
   const shift = `(at + ${Math.trunc(q.tzOffsetMin) * 60_000}) / 1000, 'unixepoch'`
   const day = `strftime('%Y-%m-%d', ${shift})`
   const tok = 'coalesce(sum(input), 0) input, coalesce(sum(output), 0) output, coalesce(sum(cache_read), 0) cacheRead, coalesce(sum(cache_write), 0) cacheWrite, coalesce(sum(cost_usd), 0) costUsd'

@@ -12,11 +12,12 @@ const real = (p: string): string | null => { try { return fs.realpathSync.native
 const isLink = (p: string): boolean | null => { try { return fs.lstatSync(p).isSymbolicLink() } catch { return null } }
 const list = (dir: string): fs.Dirent[] => { try { return fs.readdirSync(dir, { withFileTypes: true }) } catch { return [] } }
 
-/** Settings that make a reading Git command run a program. LAZY ones run only when a missing object is fetched. */
-const RUNS = /^(?:core\.(?:pager|alternaterefscommand)|pager\..+|diff\.(?:external|.+\.(?:textconv|command))|filter\..+\.(?:clean|smudge|process)|gpg\.(?:.+\.)?program)$/
-const LAZY = /^(?:core\.(?:sshcommand|askpass|gitproxy)|credential\..+|protocol\..+|remote\..+\.(?:uploadpack|vcs))$/
+/** Settings that make a reading Git command run a program. NET_RUNS ones only on the network, which a reading command uses when a missing object is fetched. */
+const RUNS = /^(?:core\.(?:pager|alternaterefscommand)|pager\..+|diff\.(?:external|.+\.(?:textconv|command))|filter\..+\.(?:clean|smudge|process)|hook\..+\.command|lfs\.extension\..+|gpg\.(?:.+\.)?program)$/
+// http: a proxy that reads the login, a cookie file written anywhere. alias: Git looks a helper it does not have up among them.
+export const NET_RUNS = /^(?:core\.(?:sshcommand|askpass|gitproxy|alternaterefscommand)|credential\..+|protocol\..+|remote\..+\.(?:uploadpack|vcs)|alias\.(?:remote|credential)-.+|lfs\.(?:customtransfer\..+|standalonetransferagent|.+\.standalonetransferagent)|http\.(?:.+\.)?(?:ssl\w+|schannel\w+|allowntlmauth|emptyauth|delegation|proxyauthmethod|cookiefile|savecookies))$/s
 const PARTIAL = /^(?:extensions\.partialclone|remote\..+\.(?:promisor|partialclonefilter))$/
-const LFS = /^git-lfs (?:clean|smudge|filter-process)(?: --skip)?(?: -- %f)?$/
+export const LFS = /^git-lfs (?:clean|smudge|filter-process)(?: --skip)?(?: -- %f)?$/
 
 /** Asked to Git itself, so the repository and the settings are the ones the command will use. Neither question runs a program. */
 function gitOnlyReads(at: string, root: string, sub: string): boolean {
@@ -41,15 +42,35 @@ function gitOnlyReads(at: string, root: string, sub: string): boolean {
     if (f[i] !== 'system' && f[i] !== 'global') own.push([key!.toLowerCase(), value.join('\n')])
   }
   const partial = own.some(([k]) => PARTIAL.test(k))
-  return !own.some(([k, v]) => (RUNS.test(k) && !LFS.test(v)) || (partial && LAZY.test(k)) || (k === 'core.fsmonitor' && !/^(?:true|false|)$/i.test(v)))
+  return !own.some(([k, v]) => (RUNS.test(k) && !LFS.test(v)) || (partial && NET_RUNS.test(k)) || (k === 'core.fsmonitor' && !/^(?:true|false|)$/i.test(v)))
 }
 
 const globbed = (s: string) => /[*?[]/.test(s)
 /** A shell pattern for one name; what it cannot say exactly matches everything. */
 function matcher(part: string): (name: string) => boolean {
   if (part.includes('[')) return () => true
-  const re = new RegExp(`^${part.replace(/[.+^${}()|\]\\]/g, '\\$&').replace(/\*+/g, '.*').replace(/\?/g, '.')}$`, 'i')
-  return (name) => re.test(name)
+  // Back only to the last star: a RegExp goes back over all of them, and a hostile name then holds the engine for hours.
+  const fit = (want: string[], has: string[]) => {
+    let w = 0, star = -1, from = 0
+    for (let h = 0; h < has.length;) {
+      if (want[w] === '*') {
+        star = w++
+        from = h
+      } else if (w < want.length && (want[w] === '?' || want[w] === has[h])) {
+        w++
+        h++
+      } else if (star >= 0) {
+        w = star + 1
+        h = ++from
+      } else return false
+    }
+    while (want[w] === '*') w++
+    return w === want.length
+  }
+  const wantUnits = part.split('').map((c) => c.toUpperCase())
+  const wantCodes = [...part].map((c) => c.toUpperCase())
+  // Match by UTF-16 code units (PowerShell) and Unicode code points (bash/zsh), so ? covers surrogate-pair names in either shell.
+  return (name) => fit(wantUnits, name.split('').map((c) => c.toUpperCase())) || fit(wantCodes, [...name].map((c) => c.toUpperCase()))
 }
 /** Every file a word may name is inside root once links are followed. What does not exist cannot be read. */
 function inside(root: string, cwd: string, at: string, word: string, left: { n: number }): boolean {

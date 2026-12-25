@@ -287,6 +287,8 @@ const cleanOptStr = (v: unknown, max: number): string | undefined => {
   return s || undefined
 }
 
+const SENSITIVE_PRESS = /^sensitive:(password|payment|delete|send):(.*)$/ // desktop/browserCdp.cjs
+
 export const browserRoutes: Route[] = [
   {
     method: 'POST',
@@ -441,7 +443,20 @@ export const browserRoutes: Route[] = [
       const approval = await requestBrowserApproval(c, conversationId, opens, approvalInput, { site, sensitive })
       if (!approval.ok) return { status: 200, body: { ok: false, error: approval.error } }
 
-      const result = await c.browser.invoke(req, timeoutMs)
+      let result = await c.browser.invoke(req, timeoutMs)
+      // Nothing was sent yet: the page says that what would really be pressed or written in must always ask. Several fields may each have a reason.
+      const approved = sensitive ? [sensitive] : []
+      for (let asked = false, found; (found = SENSITIVE_PRESS.exec(result.ok ? '' : result.error)); asked = true) {
+        const reason = found[1] as BrowserSensitiveReason
+        if (approved.includes(reason) || (asked && op !== 'type' && op !== 'fill')) {
+          result = { ok: false, error: PAGE_CHANGED } // it is something else by now
+          break
+        }
+        const again = await requestBrowserApproval(c, conversationId, req.op, { ...approvalInput, ...(found[2] ? { target: found[2] } : {}) }, { site, sensitive: reason })
+        if (!again.ok) return { status: 200, body: { ok: false, error: again.error } }
+        approved.push(reason)
+        result = await c.browser.invoke({ ...req, id: randomUUID(), sensitive: reason, approved } as BrowserActionRequest, timeoutMs)
+      }
       if (result.ok) {
         const resTabId = typeof result.data.tabId === 'string' ? result.data.tabId : tabId
         const resUrl = typeof result.data.url === 'string' ? result.data.url : undefined

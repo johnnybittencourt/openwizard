@@ -4,10 +4,11 @@
 import { BotAvatar, parseChannel, parsePersona, type BotExpr } from './BotAvatar.js'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FocusEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { lineLabel, withComments } from '../../shared/chat/diff.js'
-import { drafts, pasteAsFile, refill, splitBig, type Draft, type DraftComment } from '../../shared/chat/drafts.js'
+import { drafts, lastTyped, pasteAsFile, refill, splitBig, type Draft, type DraftComment } from '../../shared/chat/drafts.js'
 import { norm } from '../../shared/chat/find.js'
 import { queuedEditBlocked, queuedEditExit } from '../../shared/chat/queueEdit.js'
 import { defaultSendIntent, optionKey, parseSendShortcut, sendIntent, type SendIntent } from '../../shared/chat/keys.js'
+import { holdQuestion, TYPING_MS } from '../../shared/chat/question.js'
 import { matchChord, resolveChords } from '../../shared/keybindings.js'
 import { getClientSetting, useExtra, useSetting } from './settingsStore.js'
 import { applyMention, botsForPicker, mentionAt, pruneMentions } from '../../shared/chat/mentions.js'
@@ -739,7 +740,19 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
   const agentName = inUse && Object.values(PROVIDER_NAMES).includes(ownName) ? PROVIDER_NAMES[inUse] : ownName
   const queued = useQueueRows(convId ?? '')
   const question = pendingQuestion(c)
-  const ask = useAsk(useWaitsOwner(c?.turns[question?.turnId ?? '']?.agentId, 'question', question?.level) ? null : question, focus)
+  const mine = useWaitsOwner(c?.turns[question?.turnId ?? '']?.agentId, 'question', question?.level) ? null : question
+  // A question that arrives in the middle of a sentence waits for a pause, a send or for the person to leave the box.
+  const typedAt = useRef(0)
+  const shownAsk = useRef<string | null>(null)
+  const [, recheck] = useState(0)
+  const held = !!mine && holdQuestion({ seen: shownAsk.current === mine.id, focused: !!input.current?.form?.contains(document.activeElement),
+    hasText: !!draft.text.trim(), sinceTyped: Date.now() - typedAt.current })
+  useEffect(() => {
+    if (!held) return void (shownAsk.current = mine?.id ?? null)
+    const id = setTimeout(() => recheck((n) => n + 1), Math.max(0, typedAt.current + TYPING_MS - Date.now()))
+    return () => clearTimeout(id)
+  })
+  const ask = useAsk(held ? null : mine, focus)
   const asking = ask.active
   const editing = draft.editing ?? null
   const busy = !!turn && !asking && !editing
@@ -953,7 +966,8 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
     setNotice(null)
     if (e.k === k && latest().text === e.text) void submit(e.intent)
   }, [checking, noProvider, agentId, k])
-  async function submit(intent: SendIntent | 'restart') {
+  async function submit(asked: SendIntent | 'restart') {
+    const intent = held ? 'queue' : asked // a steer would end the turn, and the question with it
     const d = latest()
     const cs = d.comments ?? []
     const text = withComments(d.text.trim(), cs, lang)
@@ -1186,7 +1200,7 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
     if (e.key === 'ArrowUp' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !el.value && el.selectionStart === 0 && !asking && !editing) {
       const row = queued.at(-1) // the last queued message first, then the E2 recall
       if (row) return e.preventDefault(), void editQueued(row)
-      const last = c?.pending.at(-1)?.text ?? (convId ? appNow().convs[convId]?.messages : undefined)?.filter((m) => m.author === 'person' && m.kind === 'text').at(-1)?.text
+      const last = c?.pending.at(-1)?.text ?? lastTyped((convId && appNow().convs[convId]?.messages) || [], guest?.name ?? null)
       if (last) e.preventDefault(), put(refill(latest(), last)) // its line comments come back as chips
     }
   }
@@ -1312,7 +1326,7 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
       )}
       {convId && <ActivityBand convId={convId} />}
       {convId && <NoAiPrompt convId={convId} />}
-      {providerId === 'claude' && !offline && <FolderTrustCard convId={convId} projectId={convId ? null : projectId} busy={busy} />}
+      {(providerId === 'claude' || providerId === 'opencode' || (providerId === 'gemini' && convId)) && !offline && <FolderTrustCard key={providerId} convId={convId} projectId={convId ? null : projectId} provider={providerId} busy={busy} />}
       {convId && (
         <QueueTray convId={convId} agent={agentName} provider={inUse ? PROVIDER_NAMES[inUse] : ''}
           editingId={editing?.deliveryId ?? null} onEdit={(r) => void editQueued(r)} onDone={focus} />
@@ -1504,7 +1518,7 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
             onChange={(e) => {
               const val = e.target.value
               if (asking) ask.setText(val)
-              else put({ text: val }), openAhead(val)
+              else (typedAt.current = Date.now()), put({ text: val }), openAhead(val)
               syncMention(val, e.target.selectionStart, e.target.selectionEnd)
             }}
             onKeyDown={onKey}
@@ -1514,6 +1528,7 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
             }}
             onClick={(e) => syncMention(e.currentTarget.value, e.currentTarget.selectionStart, e.currentTarget.selectionEnd)}
             onBlur={(e: FocusEvent<HTMLTextAreaElement>) => {
+              if (held && !e.currentTarget.form?.contains(e.relatedTarget as Node | null)) recheck((n) => n + 1) // not on the way to Enviar
               if (mentionPop.current?.contains(e.relatedTarget as Node | null)) return
               setMention(null)
             }}

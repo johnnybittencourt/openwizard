@@ -90,7 +90,7 @@ export function openNotesTab(convId: string): void {
   dispatchEvent(new Event(PANEL_OPEN))
 }
 /** A file of the conversation's project (or outside, read-only) opens beside the chat in its own tab, optionally scrolled to `line` or bound to a turn checkpoint. */
-export function openFileTab(convId: string, path: string, opts: { line?: number; outside?: boolean; turnId?: string } = {}): void {
+export function openFileTab(convId: string, path: string, opts: { line?: number; outside?: boolean; root?: boolean; turnId?: string } = {}): void {
   panelDo(convId, (s) => P.openFile(s, path, opts))
   if (location.hash !== `#/c/${convId}`) location.hash = `#/c/${convId}`
   dispatchEvent(new Event(PANEL_OPEN))

@@ -4,7 +4,7 @@ export type PanelKind = 'task' | 'files' | 'notes' | 'changes' | 'browser' | 'te
 export const PANEL_KINDS: ReadonlySet<PanelKind> = new Set<PanelKind>(['task', 'files', 'notes', 'changes', 'browser', 'terminal', 'pr', 'file', 'graph', 'kanban'])
 export const isPanelKind = (v: unknown): v is PanelKind => typeof v === 'string' && PANEL_KINDS.has(v as PanelKind)
 /** `title` is the name the person gave the tab; `page` the title the page itself reports (browser tabs); a file tab's `url` is its project path. */
-export type PanelTabItem = { id: string; kind: PanelKind; title?: string; url?: string; action?: string; icon?: string; page?: string; line?: number; lineSeq?: number; openSeq?: number; outside?: boolean; turnId?: string }
+export type PanelTabItem = { id: string; kind: PanelKind; title?: string; url?: string; action?: string; icon?: string; page?: string; line?: number; lineSeq?: number; openSeq?: number; outside?: boolean; root?: boolean; turnId?: string }
 export type PanelState = {
   tabs: PanelTabItem[]
   active: string | null
@@ -37,6 +37,7 @@ function sanitizeItem(raw: unknown): PanelTabItem | null {
     ...(typeof o.page === 'string' ? { page: o.page } : {}),
     ...(typeof o.line === 'number' && Number.isInteger(o.line) && o.line > 0 ? { line: o.line } : {}),
     ...(o.outside === true ? { outside: true } : {}),
+    ...(o.root === true ? { root: true } : {}),
     ...(typeof o.turnId === 'string' && o.turnId ? { turnId: o.turnId } : {}),
   }
 }
@@ -95,7 +96,7 @@ export function pruneLiveBrowsers(live: readonly string[], openKeys: ReadonlySet
   return next.length === live.length ? (live as string[]) : next
 }
 export const activeKind = (s: PanelState): PanelKind | null => s.tabs.find((x) => x.id === s.active)?.kind ?? null
-type Opts = { fresh?: boolean; url?: string; action?: string; line?: number; outside?: boolean; turnId?: string }
+type Opts = { fresh?: boolean; url?: string; action?: string; line?: number; outside?: boolean; root?: boolean; turnId?: string }
 
 const add = (s: PanelState, kind: PanelKind, o: Opts): PanelState => {
   const n = s.n + 1
@@ -106,6 +107,7 @@ const add = (s: PanelState, kind: PanelKind, o: Opts): PanelState => {
     ...(o.action ? { action: o.action } : {}),
     ...(o.line ? { line: o.line, lineSeq: 1 } : {}),
     ...(o.outside ? { outside: true } : {}),
+    ...(o.root ? { root: true } : {}),
     ...(o.turnId ? { turnId: o.turnId } : {}),
   }
   return { ...s, tabs: [...s.tabs, item], active: item.id, n }
@@ -125,8 +127,8 @@ export function openPull(s: PanelState, url: string): PanelState {
 }
 
 /** A file from the chat (a chip, a link) opens in its own tab beside it: the one already open for this path is shown. */
-export function openFile(s: PanelState, path: string, o: { line?: number; outside?: boolean; turnId?: string } = {}): PanelState {
-  const have = s.tabs.find((x) => x.kind === 'file' && x.url === path)
+export function openFile(s: PanelState, path: string, o: { line?: number; outside?: boolean; root?: boolean; turnId?: string } = {}): PanelState {
+  const have = s.tabs.find((x) => x.kind === 'file' && x.url === path && Boolean(x.root) === Boolean(o.root))
   if (have) {
     const nextTabs = s.tabs.map((x) => (x.id === have.id
       ? {
@@ -139,7 +141,7 @@ export function openFile(s: PanelState, path: string, o: { line?: number; outsid
       : x))
     return { ...s, tabs: nextTabs, active: have.id, rev: s.rev + 1 }
   }
-  return { ...add(s, 'file', { url: path, ...(o.line ? { line: o.line } : {}), ...(o.outside ? { outside: true } : {}), ...(o.turnId ? { turnId: o.turnId } : {}) }), rev: s.rev + 1 }
+  return { ...add(s, 'file', { url: path, ...(o.line ? { line: o.line } : {}), ...(o.outside ? { outside: true } : {}), ...(o.root ? { root: true } : {}), ...(o.turnId ? { turnId: o.turnId } : {}) }), rev: s.rev + 1 }
 }
 
 /**

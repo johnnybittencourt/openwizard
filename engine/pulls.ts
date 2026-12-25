@@ -32,6 +32,7 @@ const nodes = (v: unknown): Json[] => arr(obj(v).nodes).filter(isObj)
 
 const GH_ENV = { GH_PROMPT_DISABLED: '1' }
 const SHA = /^[0-9a-f]{7,40}$/i
+const FULL_SHA = /^[0-9a-f]{40}$/i
 
 // --- gh ---------------------------------------------------------------------------------------------
 
@@ -47,6 +48,7 @@ export function ghError(code: number, err: string): Fail {
   if (/Could not resolve to a (PullRequest|Repository)|HTTP 404|no pull requests? found/i.test(err)) return { ok: false, error: 'not_found', text }
   if (/HTTP 403|must have (admin|write)|Resource not accessible|not permitted|FORBIDDEN/i.test(err)) return { ok: false, error: 'forbidden', text }
   if (/HTTP 406|too_large|diff exceeded|maximum number of/i.test(err)) return { ok: false, error: 'too_large', text }
+  if (/Head branch was modified/i.test(err)) return { ok: false, error: 'changed', text }
   return { ok: false, error: 'other', text }
 }
 
@@ -71,7 +73,7 @@ export async function gql(g: Gh, query: string, variables: Json = {}): Promise<{
 }
 
 const ghOf = (c: Pick<RouteCtx, 'bins' | 'dirs'>): Gh => ({ bin: c.bins.gh, cwd: c.dirs.data })
-const fail = (e: Fail): RouteOut => say(e.error === 'gh_missing' || e.error === 'gh_login' || e.error === 'glab_missing' || e.error === 'glab_login' ? 409 : e.error === 'not_found' ? 404 : 502, { error: e.error, text: e.text })
+const fail = (e: Fail): RouteOut => say(e.error === 'gh_missing' || e.error === 'gh_login' || e.error === 'glab_missing' || e.error === 'glab_login' || e.error === 'changed' ? 409 : e.error === 'not_found' ? 404 : 502, { error: e.error, text: e.text })
 
 // --- shapes -------------------------------------------------------------------------------------------
 
@@ -421,8 +423,13 @@ const isMethod = (v: unknown): v is MergeMethod => v === 'merge' || v === 'squas
 const sent = (r: { ok: true } | Fail | GhOut): RouteOut => (r.ok ? say(200, { ok: true }) : fail(r))
 
 async function act(c: RouteCtx, repo: string, number: number, action: PullAction, b: Json): Promise<RouteOut> {
+  let headSha: string | null = null
+  if (b.headSha !== undefined && b.headSha !== null) {
+    if (typeof b.headSha !== 'string' || !FULL_SHA.test(b.headSha)) return bad()
+    headSha = b.headSha
+  }
   if (serviceOf(repo) === 'gitlab') {
-    const r = await gl.glAct(c, repo, number, action, { mergeMethod: isMethod(b.mergeMethod) ? b.mergeMethod : null, updateMethod: b.updateMethod }, async () => { const d = await detail(c, repo, number); return d.ok ? { ok: true, v: d.d } : d })
+    const r = await gl.glAct(c, repo, number, action, { mergeMethod: isMethod(b.mergeMethod) ? b.mergeMethod : null, updateMethod: b.updateMethod, headSha }, async () => { const d = await detail(c, repo, number); return d.ok ? { ok: true, v: d.d } : d })
     forget()
     return sent(r)
   }
@@ -430,10 +437,11 @@ async function act(c: RouteCtx, repo: string, number: number, action: PullAction
   const n = String(number)
   const base = ['-R', repo]
   const method = isMethod(b.mergeMethod) ? b.mergeMethod : null
+  const match = headSha ? ['--match-head-commit', headSha] : []
   let r: GhOut
   switch (action) {
-    case 'merge': r = await gh(g, ['pr', 'merge', n, ...base, METHOD_FLAG[method ?? 'merge']], { timeoutMs: 60_000 }); break
-    case 'enable-auto-merge': r = await gh(g, ['pr', 'merge', n, ...base, '--auto', METHOD_FLAG[method ?? 'merge']], { timeoutMs: 60_000 }); break
+    case 'merge': r = await gh(g, ['pr', 'merge', n, ...base, METHOD_FLAG[method ?? 'merge'], ...match], { timeoutMs: 60_000 }); break
+    case 'enable-auto-merge': r = await gh(g, ['pr', 'merge', n, ...base, '--auto', METHOD_FLAG[method ?? 'merge'], ...match], { timeoutMs: 60_000 }); break
     case 'disable-auto-merge': r = await gh(g, ['pr', 'merge', n, ...base, '--disable-auto']); break
     case 'ready': r = await gh(g, ['pr', 'ready', n, ...base]); break
     case 'draft': r = await gh(g, ['pr', 'ready', n, ...base, '--undo']); break
@@ -647,7 +655,7 @@ async function writeGuide(c: RouteCtx, folder: string, claude: Bin, d: PullDetai
   const baseRef = `refs/openwizard/guide/${id}/base`
   const dir = path.join(c.dirs.worktrees, `guide-${id}`)
   const git = async (cwd: string, args: string[], timeoutMs = 60_000): Promise<string> => {
-    const r = await gitOut(c, cwd, args, { timeoutMs })
+    const r = await gitOut(c, cwd, args, { timeoutMs, noFilters: repo })
     if (r.code !== 0) throw new Error(`git ${args[0]}: ${r.err}`)
     return r.out
   }
@@ -655,7 +663,7 @@ async function writeGuide(c: RouteCtx, folder: string, claude: Bin, d: PullDetai
     if (d.baseBranch.startsWith('+') || d.baseBranch.includes(':') || d.baseBranch.startsWith('-')) throw new Error("The pull request's base branch name is not one git can fetch.")
     await git(root, ['check-ref-format', '--branch', d.baseBranch])
     const remoteHead = serviceOf(d.repo) === 'gitlab' ? `refs/merge-requests/${d.number}/head` : `refs/pull/${d.number}/head`
-    await git(root, ['fetch', '--quiet', '--no-tags', '--', 'origin', `+${remoteHead}:${headRef}`, `+refs/heads/${d.baseBranch}:${baseRef}`], 5 * 60_000)
+    await git(root, ['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--', 'origin', `+${remoteHead}:${headRef}`, `+refs/heads/${d.baseBranch}:${baseRef}`], 5 * 60_000)
     const sha = (await git(root, ['rev-parse', '--verify', `${headRef}^{commit}`])).trim()
     if (!sha.startsWith(head.slice(0, 7))) throw new Error('The pull request changed while the guide was starting. Try again.')
     await git(root, ['worktree', 'add', '--detach', '--quiet', dir, sha], 5 * 60_000)

@@ -44,6 +44,7 @@ import {
   XIcon,
 } from './icons.js'
 import { openJoinDialog } from './JoinShared.js'
+import { enc, getJson } from './engine.js'
 import { tidyMemory } from './Memory.js'
 import { openFolder } from './OpenFolder.js'
 import { openPullTab } from './panelStore.js'
@@ -78,6 +79,9 @@ const modKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'
 const RECENT = 8
 const PALETTE_USED_KEY = 'openwizard.home.paletteUsed'
 
+/** find: what the Find bar gets, the query when the message holds it as written, else its longest word. */
+type MessageHit = { chatId: string; chatTitle: string; n: number; snippet: string; find: string }
+
 type Hit = {
   key: string
   group: string
@@ -85,6 +89,7 @@ type Hit = {
   icon?: ReactNode
   terms?: string[]
   sub?: string
+  stack?: true
   place?: true
   shortcut?: readonly string[]
   disabled?: boolean
@@ -101,12 +106,14 @@ export function GoTo({
   s,
   current,
   convActions,
+  onOpenThen,
   onClose,
   onPick,
 }: {
   s: StateView | null
   current: string | null
   convActions: ConvActions | null
+  onOpenThen?: (id: string, act: (a: ConvActions) => void) => void
   onClose(refocus: boolean): void
   onPick(): void
 }) {
@@ -120,6 +127,7 @@ export function GoTo({
   const [q, setQ] = useState('')
   const [i, setI] = useState(0)
   const [stack, setStack] = useState<{ title: string; items: Hit[] }[]>([])
+  const [msgHits, setMsgHits] = useState<{ q: string; hits: MessageHit[] }>({ q: '', hits: [] })
 
   useEffect(() => {
     try {
@@ -272,6 +280,14 @@ export function GoTo({
   const view = stack.at(-1)
   const actionsOnly = !view && q.startsWith('>')
   const text = actionsOnly ? q.slice(1) : q
+  const msgQuery = !view && !actionsOnly && isOwner ? text.trim() : ''
+  useEffect(() => {
+    if (msgQuery.length < 3) return
+    const left = new AbortController() // the engine stops a search nobody waits for
+    const timer = setTimeout(() => void getJson<{ hits: MessageHit[] }>(`/api/search/messages?q=${enc(msgQuery)}`, left.signal)
+      .then((r) => left.signal.aborted || setMsgHits({ q: msgQuery, hits: r.body?.hits ?? [] })), 250)
+    return () => (clearTimeout(timer), left.abort())
+  }, [msgQuery])
   const tokens = norm(text.trim(), lang).split(' ').filter(Boolean)
   const matches = (hit: { label: string; terms?: string[] }, group = '') => {
     if (!tokens.length) return true
@@ -285,6 +301,7 @@ export function GoTo({
     const gRecent = t('cmd.group.recent')
     const gSuggest = t('cmd.group.suggestions')
     const gChats = t('cmd.group.chats')
+    const gMessages = t('cmd.group.messages')
     const gProjects = t('cmd.group.projects')
     const gSettings = t('cmd.group.settings')
     const matched = commands.filter((c) => matches(c, c.group))
@@ -313,7 +330,22 @@ export function GoTo({
             }]
           : []
       }).slice(0, 8)
-      hits = [...matched, ...chatHits, ...projectHits, ...nested, ...settingHits]
+      const messageHits: Hit[] = (msgHits.q === msgQuery ? msgHits.hits : []).map((h) => ({
+        key: `msg:${h.chatId}`,
+        group: gMessages,
+        label: h.chatTitle || t('chat.newTitle'),
+        icon: <ChatIcon size={14} />,
+        sub: h.snippet,
+        stack: true,
+        run: () => {
+          const target = s?.conversations.find((c) => c.id === h.chatId)
+          if (target) setScope(target.projectId ?? null)
+          if (h.chatId === current && convActions) convActions.openFind(h.find, h.n)
+          else if (onOpenThen) onOpenThen(h.chatId, (a) => a.openFind(h.find, h.n))
+          else location.hash = `#/c/${encodeURIComponent(h.chatId)}`
+        },
+      }))
+      hits = [...matched, ...chatHits, ...projectHits, ...nested, ...settingHits, ...messageHits]
     }
   }
   const activeIdx = hits.length ? Math.min(i, hits.length - 1) : 0
@@ -497,7 +529,7 @@ export function GoTo({
                   <span className="goto-item-icon" aria-hidden="true">
                     {c.icon ?? <ChevronRightIcon size={13} />}
                   </span>
-                  <span className="goto-item-main">
+                  <span className={c.stack ? 'goto-item-main is-stack' : 'goto-item-main'}>
                     <span className="goto-item-label">{c.label}</span>
                     {c.sub && <span className="goto-sub">{c.sub}</span>}
                   </span>
@@ -515,7 +547,7 @@ export function GoTo({
               </Fragment>
             )
           })}
-          {!hits.length && <li className="goto-none">{t('side.goToNone')}</li>}
+          {!hits.length && <li className="goto-none">{t(msgQuery.length >= 3 && msgHits.q !== msgQuery ? 'tl.find.busy' : 'side.goToNone')}</li>}
         </ul>
 
         <footer className="pal-foot" aria-hidden="true">

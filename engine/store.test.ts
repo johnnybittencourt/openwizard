@@ -18,9 +18,11 @@ import { openDb, readEvents } from './db.js'
 import { accepted, run } from './testkit.js'
 import { readSecretFile } from './secretFile.js'
 import { checkInvariants } from './invariants.js'
-import { armFailpoint, type Caps, type CommandOf, type CommandType, DEFAULT_SETTINGS, type Delivery, type Effect, type Message,
+import { armFailpoint, type Attention, type Caps, type CommandOf, type CommandType, DEFAULT_SETTINGS, type Delivery, type Effect, type LimitWindow, type Message,
   type ProviderId, type Session, type Turn } from './model.js'
-import { accountHome, announceProviders, command, conversationSnapshot, facts, guestOfAgent, helperLogin, state, type StoreCtx, usageReport, worktreesDir } from './store.js'
+import { enumeratePeriods } from '../shared/usageView.js'
+import { recordHelperUsage } from './helperUsage.js'
+import { accountHome, announceProviders, command, conversationSnapshot, facts, guestOfAgent, helperLogin, limitGone, state, type StoreCtx, taskNotRun, usageReport, worktreesDir } from './store.js'
 import { pump as schedulePump } from './scheduler.js'
 
 const CAPS: Caps = { verified: true, resume: true, steer: 'restart', interruptAck: true, approvals: true, compact: 'native',
@@ -175,6 +177,15 @@ test('a full turn: claim, send once, ack, stream, tool, question, usage, end', (
   assert.equal(s.no('attention.answer', { attentionId: att, decision: 'deny' }), 'not_pending')
   const ans = s.row<Effect>(`SELECT * FROM effects WHERE kind = 'answer'`)
   assert.deepEqual(JSON.parse(ans.payload), { attentionId: att, turnId: c.turnId, requestId: 'q1', allow: true })
+  // The AI withdraws a request: its card closes with nothing sent back; one already answered stays as it was.
+  const gone = s.f.request(c.turnId, { t: 'request', id: 'q2', kind: 'approval', summary: 'Bash: pwd', toolId: 'k2' })
+  for (const id of ['q1', 'q2', 'q9']) s.f.requestGone(c.turnId, id)
+  assert.deepEqual(s.rows('SELECT id, state, closed_at IS NOT NULL closed FROM attention ORDER BY rowid').map((r) => ({ ...r as object })), [{ id: att, state: 'answered', closed: 1 }, { id: gone, state: 'cancelled', closed: 1 }])
+  assert.equal(s.rows(`SELECT 1 FROM effects WHERE kind = 'answer'`).length, 1)
+  assert.equal((readEvents(s.db).at(-1)!.data as { attention: { state: string } }).attention.state, 'cancelled')
+  // A hook of the person's allowed it instead: it ran, so how it ended is its own.
+  s.f.tool(c.turnId, { t: 'tool', phase: 'end', id: 'k2', name: 'Bash', kind: 'command', ok: false })
+  assert.equal(s.row<{ state: string }>(`SELECT state FROM tool_calls WHERE id = 'k2'`).state, 'failed')
   s.f.usage(c.turnId, { input: 10, output: 5, costUsd: 0.01, contextTokens: 25_000, cacheTtlMs: 300_000 }, false)
   s.f.ended(c.turnId, { outcome: 'completed' })
   s.check()
@@ -185,7 +196,7 @@ test('a full turn: claim, send once, ack, stream, tool, question, usage, end', (
 
   const snap = conversationSnapshot(s.ctx, 'c1')!
   assert.deepEqual(snap.messages.map((x) => [x.author, x.text]), [['person', 'oi'], ['agent', 'olá']])
-  assert.deepEqual([snap.queue, snap.turn, snap.attention.map((a) => [a.state, a.decidedBy])], [[], null, [['answered', 'person']]]) // E2: closed questions of the page's turns stay (history)
+  assert.deepEqual([snap.queue, snap.turn, snap.attention.map((a) => [a.state, a.decidedBy])], [[], null, [['answered', 'person'], ['cancelled', null]]]) // E2: closed questions of the page's turns stay (history)
   assert.equal(snap.session!.compactChip, null)
   s.clock.advance(300_001)
   assert.deepEqual(conversationSnapshot(s.ctx, 'c1')!.session!.compactChip, { tokens: 25_000 })
@@ -702,6 +713,62 @@ test('a completed turn clears its target transient rests (rate, network, provide
   assert.deepEqual(s.rows<{ model: string; reason: string }>('SELECT model, reason FROM rests').map((r) => ({ ...r })), [{ model: '', reason: 'limit' }])
   const ev = readEvents(s.db, { afterSeq: seq }).find((e) => e.type === 'rest.changed')
   assert.deepEqual(ev?.data, { rest: null, provider: 'claude', model })
+})
+
+test('load balancing never picks a login known to be signed out; one not checked yet may be picked', (t) => {
+  const s = setup(t)
+  s.base()
+  s.ok('account.create', { accountId: 'work', provider: 'claude', label: 'Trabalho' })
+  s.ctx.settings = () => ({ ...DEFAULT_SETTINGS, prefs: { loadBalancingEnabled: true } })
+  const limits = new Map<ProviderId, LimitWindow[]>([['claude', [{ mins: 300, usedPercent: 80, resetsAt: null }]]])
+  s.ctx.limits = limits
+  let work: 'no' | 'unknown' = 'no', main: 'ok' | 'no' = 'ok'
+  s.ctx.logins = () => new Map([['work', { login: work, plan: null }]])
+  s.ctx.detected = () => ({ claude: { found: true, path: '/c', version: '1', login: main, account: null } })
+  const pick = (id: string) => {
+    s.ok('conversation.create', { conversationId: id, agentId: 'a1' })
+    s.ok('message.send', { conversationId: id, messageId: `m-${id}`, text: 'oi' })
+    s.start(id)
+    return s.row<{ account_id: string | null }>('SELECT account_id FROM conversations WHERE id = ?', id).account_id
+  }
+  assert.equal(pick('b1'), '')
+  work = 'unknown'
+  assert.equal(pick('b2'), 'work')
+  limits.clear()
+  main = 'no'
+  assert.equal(pick('b3'), 'work')
+})
+
+test('a sign-in lets go what that login held for its limit or its payment; a plan reading releases held messages only after dropping from 100%', (t) => {
+  const s = setup(t)
+  s.base()
+  s.ctx.limits = new Map()
+  const rest = (account: string, reason: string) => s.db.prepare(`INSERT INTO rests (provider, account_id, model, reason, until, at) VALUES ('claude', ?, '', ?, ?, 0)`)
+    .run(account, reason, s.clock.now() + 60_000)
+  rest('', 'billing')
+  rest('work', 'limit')
+  const { deliveryId } = s.ok('message.send', { conversationId: 'c1', messageId: 'm1', text: 'oi' })
+  assert.equal(schedulePump(s.db, s.clock), 0)
+  limitGone(s.ctx, 'claude', null, true)
+  assert.equal(s.row<Delivery>('SELECT * FROM deliveries WHERE id = ?', deliveryId).hold_reason, null)
+  assert.equal(schedulePump(s.db, s.clock), 1)
+  assert.deepEqual(s.rows<{ account_id: string }>('SELECT account_id FROM rests').map((r) => r.account_id), ['work'])
+
+  // Held by a limit rest: 60% -> 5% keeps the hold; 100% -> 5% releases it.
+  const until = s.clock.now() + 3_600_000
+  s.ok('conversation.create', { conversationId: 'c2', agentId: 'a1' })
+  rest('', 'limit')
+  const { deliveryId: heldId } = s.ok('message.send', { conversationId: 'c2', messageId: 'm2', text: 'oi' })
+  assert.equal(schedulePump(s.db, s.clock), 0)
+  assert.equal(s.row<Delivery>('SELECT * FROM deliveries WHERE id = ?', heldId).hold_reason, 'rest')
+  const read = (usedPercent: number) => s.f.limits('claude', [{ mins: 300, usedPercent, resetsAt: until }], null)
+  read(60)
+  read(5)
+  assert.equal(s.row<Delivery>('SELECT * FROM deliveries WHERE id = ?', heldId).hold_reason, 'rest')
+  read(100)
+  read(5)
+  assert.equal(s.row<Delivery>('SELECT * FROM deliveries WHERE id = ?', heldId).hold_reason, null)
+  assert.equal(schedulePump(s.db, s.clock), 1)
 })
 
 test('settings.update stores the person choice; state shows it', (t) => {
@@ -1545,6 +1612,26 @@ test('agent.archive deletes a bot for good, undo brings it back, its chats stay'
   assert.equal(s.no('agent.archive', { agentId: 'nope', archived: true }), 'not_found')
 })
 
+test('usage totals and the chart cover the same days and hours', (t) => {
+  const s = setup(t)
+  s.base()
+  const noon = new Date(2026, 4, 20, 12, 30).getTime(), H = 3_600_000
+  s.clock.advance(noon - s.clock.now())
+  const add = (ago: number, input: number) => {
+    s.db.prepare(`INSERT INTO usage (turn_id, agent_id, conversation_id, provider, call_kind, input, at) VALUES (?, 'a1', 'c1', 'claude', 'agent', ?, ?)`).run(`u${input}`, input, noon - ago)
+    recordHelperUsage(s.db, { kind: 'title', provider: 'claude', model: null, input, output: 0, at: noon - ago })
+  }
+  add(0, 1), add(23 * H + 20 * 60_000, 10), add(23 * H + 40 * 60_000, 20), add(6 * 24 * H + 12 * H, 100), add(6 * 24 * H + 20 * H, 1000)
+  const tzOffsetMin = -new Date(noon).getTimezoneOffset()
+  for (const [days, want] of [[7, 131], [1, 11]] as const) {
+    const u = usageReport(s.ctx, { days, tzOffsetMin, hourly: days === 1 })
+    const drawn = new Set(enumeratePeriods(days, noon))
+    assert.equal(u.byProvider![0]!.input, want)
+    assert.equal(u.byPeriod!.filter((p) => drawn.has(p.period)).reduce((a, p) => a + p.input, 0), want)
+    assert.equal(u.helper!.totals.input, want)
+  }
+})
+
 test('bot turn input: preamble in the system prompt, [rules update] once on change, request first, own replies out, project index, others asked', (t) => {
   const s = setup(t)
   s.ctx.settings = () => ({ ...DEFAULT_SETTINGS, lang: 'en' })
@@ -1588,7 +1675,8 @@ test('bot turn input: preamble in the system prompt, [rules update] once on chan
   assert.ok(t3.includes('plain note for Apple'))
   assert.ok(!t3.includes('LUNA ONE'))
   assert.ok(t3.indexOf('@Luna second look') < t3.indexOf('plain note for Apple'))
-  assert.ok(!turn('m4', '@Luna third look', 'LUNA THREE').input.text.includes('[rules update]'))
+  openMemory(s.dir).add({ text: 'Prefers short answers', author: { kind: 'user' } })
+  assert.ok(!turn('m4', '@Luna third look', 'LUNA THREE').input.text.includes('[rules update]'), 'a new fact alone does not send them again')
 
   // (e) two bots asked at once: each knows the other was asked.
   const t5 = turn('m5', '@Luna @Sol both of you', 'LUNA FOUR').input.text
@@ -1600,6 +1688,68 @@ test('bot turn input: preamble in the system prompt, [rules update] once on chan
   const own = s.f.claimStart(s.row<Effect>(`SELECT * FROM effects WHERE kind = 'startTurn' AND state = 'pending' ORDER BY id DESC LIMIT 1`).id)!
   assert.match(own.open.systemPrompt, /This chat is yours/)
   assert.match(own.input.text, /^\[From chat "Alpha chat"\]\nReview cart\.js/m)
+})
+
+test('@Name in a reply to a bot with more access waits for the person: yes runs it, no goes on without it, and one yes counts for the chat', (t) => {
+  const s = setup(t)
+  const persona = JSON.stringify({ role: 'helper' })
+  for (const [n, level] of [['Apple', 'ask'], ['Luna', 'full'], ['Sol', 'ask']] as const)
+    s.ok('agent.create', { agentId: `a-${n.toLowerCase()}`, name: n, provider: 'claude', model: 'haiku', level, persona })
+  s.ok('conversation.create', { conversationId: 'c1', agentId: 'a-apple' })
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c1' })
+  s.ok('project.team', { projectId: 'p1', team: { leaderId: null, members: ['apple', 'luna', 'sol'].map((n) => ({ agentId: `a-${n}` })) } })
+  const waiting = () => { schedulePump(s.db, s.clock); return s.rows<Effect>(`SELECT * FROM effects WHERE kind = 'startTurn' AND state = 'pending' ORDER BY id`) }
+  const reply = (text: string) => {
+    const e = waiting()[0]!, c = s.f.claimStart(e.id)!
+    s.live.add(c.open.sessionRowId)
+    s.f.markSent(c.turnId, c.sent)
+    s.f.effectDone(e.id)
+    s.f.acked(c.turnId)
+    s.f.text(c.turnId, text)
+    s.f.ended(c.turnId, { outcome: 'completed' })
+    return s.row<Turn>('SELECT * FROM turns WHERE id = ?', c.turnId)
+  }
+  const cards = () => s.rows<Attention>(`SELECT * FROM attention WHERE state = 'pending'`)
+  const answer = (decision: 'allow' | 'deny') => s.ok('attention.answer', { attentionId: cards()[0]!.id, decision })
+  const say = (id: string, text: string) => s.ok('message.send', { conversationId: 'c1', messageId: id, text })
+
+  say('m1', 'hi')
+  reply('@Sol look\n@Luna run it')
+  assert.deepEqual([cards().length, cards()[0]!.provider_request_id], [1, 'pass:a-luna'])
+  assert.equal(reply('Looks fine.').agent_id, 'a-sol', 'the equal one was not asked about')
+  assert.equal(reply('Thanks, Sol.').agent_id, 'a-apple')
+  assert.equal(waiting().length, 0)
+  answer('allow')
+  const luna = reply('Done.')
+  assert.deepEqual([luna.agent_id, luna.level], ['a-luna', 'full'])
+  assert.equal(reply('Good.').agent_id, 'a-apple')
+
+  say('m2', 'again')
+  reply('@Luna once more')
+  assert.equal(cards().length, 0, 'one yes counts for this AI in this chat')
+  reply('Ok.')
+  reply('Good.')
+
+  // Another chat asks again; a no runs nothing, and so does a chat that is archived meanwhile.
+  s.ok('conversation.create', { conversationId: 'c2', agentId: 'a-apple', projectId: 'p1' })
+  s.ok('message.send', { conversationId: 'c2', messageId: 'm3', text: 'hi' })
+  reply('@Luna run it')
+  answer('deny')
+  assert.equal(waiting().length, 0)
+  s.ok('message.send', { conversationId: 'c2', messageId: 'm4', text: 'hi' })
+  reply('@Luna run it')
+  assert.equal(cards().length, 1)
+  s.db.prepare(`INSERT INTO rewinds (batch_id, conversation_id, message_id, turn_id, from_n, files, state, created_at)
+    SELECT 'rw', conversation_id, 'm4', turn_id, 1, 0, 'checking', 1 FROM attention WHERE id = ?`).run(cards()[0]!.id)
+  assert.equal(s.no('attention.answer', { attentionId: cards()[0]!.id, decision: 'allow' }), 'rewinding', 'the reply that calls it may be about to go')
+  s.db.exec('DELETE FROM rewinds')
+  s.ok('conversation.archive', { conversationId: 'c2', archived: true })
+  assert.equal(cards().length, 0)
+
+  // Called by the person, Luna runs at once.
+  say('m5', '@Luna hi')
+  assert.equal(reply('Hello.').agent_id, 'a-luna')
+  assert.equal(cards().length, 0)
 })
 
 test('bot replies: NO_REPLY leaves no row, empty answer retries once, @handoffs chain with caps, Stop ends the chain', (t) => {
@@ -1947,6 +2097,13 @@ test('a delegated answer the leader is waiting for comes back once; left running
   s.ok('message.send', { conversationId: 'fast', messageId: 'more', text: 'e agora?' })
   end(s.start('fast').turnId)
   assert.equal(back(), 1)
+  // Asked with ask_chat, that follow-up is the tool's to bring back, however old the sub-chat is.
+  s.clock.advance(6 * 60_000)
+  s.db.prepare(`UPDATE conversations SET channel = json_set(channel, '$.asked', 'again') WHERE id = 'fast'`).run()
+  s.ok('message.send', { conversationId: 'fast', messageId: 'again', text: 'e então?' })
+  end(s.start('fast').turnId)
+  assert.equal(back(), 1)
+  s.db.prepare(`UPDATE messages SET created_at = ? WHERE id = 'm-long'`).run(s.clock.now())
   s.f.text(long!, 'x'.repeat(ANSWER_MAX_CHARS + 1))
   s.f.ended(long!, { outcome: 'completed' })
   assert.equal(back(), 2, 'cut in the tool result, so it arrives whole')
@@ -1962,6 +2119,37 @@ test('a delegated answer the leader is waiting for comes back once; left running
   s.f.ended(leader.turnId, { outcome: 'completed' })
   end(late!)
   assert.equal(back(), 5)
+})
+
+test('a task that failed before any turn: said by the tool while the leader waits for it, else as one message', (t) => {
+  const s = setup(t)
+  s.base()
+  s.ok('agent.create', { agentId: 'b1', name: 'Bia', provider: 'codex' })
+  s.ok('message.send', { conversationId: 'c1', messageId: 'm1', text: 'peça' })
+  const leader = s.start('c1')
+  s.ok('conversation.create', { conversationId: 'sub', agentId: 'b1', channel: JSON.stringify({ worker_of: 'c1', task: 'sub', waited: leader.turnId, asked: 'm-sub' }) })
+  s.ok('message.send', { conversationId: 'sub', messageId: 'm-sub', text: 'faça' })
+  s.ok('login.update', { login: 'default:codex', enabled: false })
+  const back = () => s.rows(`SELECT 1 FROM messages WHERE conversation_id = 'c1' AND id LIKE 'worker:%'`).length
+  schedulePump(s.db, s.clock, { failed: (d) => taskNotRun(s.ctx, d) })
+  assert.equal(s.row<Delivery>(`SELECT * FROM deliveries WHERE message_id = 'm-sub'`).reason, 'exhausted')
+  assert.equal(back(), 0, 'delegate_task hands it over')
+  for (let i = 0; i < 2; i++) s.ok('task.release', { conversationId: 'sub', messageId: 'm-sub' })
+  assert.equal(back(), 1, 'it had given up waiting')
+
+  // The same for one that was cut, and whose continuation no AI is left to run.
+  s.ok('login.update', { login: 'default:codex', enabled: true })
+  s.ok('conversation.create', { conversationId: 'cut', agentId: 'b1', channel: JSON.stringify({ worker_of: 'c1', task: 'cut', waited: leader.turnId, asked: 'm-cut' }) })
+  s.ok('message.send', { conversationId: 'cut', messageId: 'm-cut', text: 'faça' })
+  const cut = s.start('cut', 'codex')
+  s.f.sessionId(cut.open.sessionRowId, 'n1')
+  s.f.lost(cut.turnId, { stderrTail: '', reason: 'exit' })
+  s.ok('login.update', { login: 'default:codex', enabled: false })
+  schedulePump(s.db, s.clock, { failed: (d) => taskNotRun(s.ctx, d) })
+  assert.deepEqual(s.obj(`SELECT state, reason FROM deliveries WHERE conversation_id = 'cut' AND kind = 'continue'`), { state: 'failed', reason: 'exhausted' })
+  assert.equal(back(), 1, 'delegate_task still waits for it')
+  for (let i = 0; i < 2; i++) s.ok('task.release', { conversationId: 'cut', messageId: 'm-cut' })
+  assert.equal(back(), 2)
 })
 
 test('Stop on a chat stops the tasks it handed out, theirs too, and none of them wakes it; a stopped task alone still reports', (t) => {
@@ -2045,6 +2233,68 @@ test('messages held by Stop wait for the person: a task\'s result and another AI
   assert.deepEqual(hold(), { state: 'queued', hold_reason: null })
 })
 
+test('the call that waited for a task is gone: its answer arrives once as a message, unless the person stopped the one who asked', (t) => {
+  const s = setup(t)
+  s.base()
+  const back = () => s.rows<{ text: string }>(`SELECT text FROM messages WHERE conversation_id = 'c1' AND id LIKE 'worker:%'`).map((m) => m.text.split('\n').at(-1))
+  let n = 0
+  const lead = () => (s.ok('message.send', { conversationId: 'c1', messageId: `lead${++n}`, text: 'divida' }), s.start('c1').turnId)
+  const child = (id: string, leader: string) => {
+    s.ok('conversation.create', { conversationId: id, agentId: 'a1', channel: JSON.stringify({ worker_of: 'c1', task: id, waited: leader, asked: `m-${id}` }) })
+    s.ok('message.send', { conversationId: id, messageId: `m-${id}`, text: 'e aí?' })
+    return s.start(id).turnId
+  }
+  const end = (turnId: string, text: string) => (s.f.text(turnId, text), s.f.ended(turnId, { outcome: 'completed' }))
+  const release = (id: string) => s.ok('task.release', { conversationId: id, messageId: `m-${id}` })
+  const leader = lead()
+  const before = child('before', leader), after = child('after', leader), broken = child('broken', leader)
+  release('before')
+  end(before, 'um')
+  assert.deepEqual(back(), ['um'], 'released, then answered')
+  end(after, 'dois')
+  s.f.ended(broken, { outcome: 'failed', failure: { class: 'refused', message: 'não deu', source: 'status' } })
+  assert.equal(back().length, 1, 'the call has it, as far as anyone knows')
+  release('after')
+  release('after')
+  release('broken')
+  assert.deepEqual(back().slice(0, 2), ['um', 'dois'])
+  assert.match(back()[2]!, /não deu/)
+  const late = child('late', leader)
+  end(late, 'tarde')
+  s.ok('turn.stop', { turnId: leader })
+  release('late')
+  assert.equal(back().length, 3)
+
+  // Two of them changed the same file: only that note went ahead of the answer, which still has to come.
+  s.f.ended(leader, { outcome: 'interrupted' })
+  const again = lead(), dir = path.join(s.dir, 'both')
+  fs.mkdirSync(dir)
+  const pair = ['x', 'y'].map((id) => {
+    const turnId = child(id, again)
+    s.db.prepare('UPDATE conversations SET cwd = ? WHERE id = ?').run(dir, id)
+    for (const phase of ['start', 'end'] as const) s.f.tool(turnId, { t: 'tool', phase, id: 'e', name: 'Edit', kind: 'file_change', ok: true, input: { file_path: path.join(dir, 'a.ts'), old_string: 'a', new_string: 'b' } })
+    return turnId
+  })
+  end(pair[1]!, 'quatro')
+  const all = () => s.rows<{ text: string }>(`SELECT text FROM messages WHERE conversation_id = 'c1' AND id LIKE 'worker:%'`).map((m) => m.text).slice(3)
+  assert.deepEqual([all().length, all()[0]!.includes('a.ts'), all()[0]!.includes('quatro')], [1, true, false])
+  release('y')
+  release('y')
+  assert.deepEqual(all().map((m) => m.includes('quatro')), [false, true])
+})
+
+test('a task split from a task, and so on, ends at four levels; the team\'s own chart may be deeper', (t) => {
+  const s = setup(t)
+  s.base()
+  const make = (id: string, of: string, more: object = {}) => ({ conversationId: id, agentId: 'a1', channel: JSON.stringify({ worker_of: of, task: id, ...more }) })
+  for (let i = 1; i <= 4; i++) s.ok('conversation.create', make(`w${i}`, i === 1 ? 'c1' : `w${i - 1}`))
+  assert.equal(s.no('conversation.create', make('w5', 'w4')), 'too_deep')
+  for (let i = 1; i <= 6; i++) s.ok('conversation.create', make(`d${i}`, i === 1 ? 'c1' : `d${i - 1}`, { delegated_to: 'a1', node: 'a1' }))
+  s.ok('conversation.create', make('d7', 'd6'))
+  // With no chart, handing work on by an AI's name is no different from splitting it.
+  assert.equal(s.no('conversation.create', make('n5', 'w4', { delegated_to: 'a1' })), 'too_deep')
+})
+
 test('a plain AI in a team: the person\'s own chats with it stay as they were, and a member\'s side chat or copy stays the member\'s', (t) => {
   const s = setup(t)
   s.ok('agent.create', { agentId: 'claude', name: 'Claude', provider: 'claude', model: 'haiku' })
@@ -2071,7 +2321,7 @@ test('a session whose messages so far were all /commands is reopened with its in
   const pending = ['/help', 'oi', 'de novo'].map((text, i) => {
     s.ok('message.send', { conversationId: 'c1', messageId: `i${i}`, text })
     const c = s.start('c1')
-    s.f.sessionId(c.open.sessionRowId, 'native')
+    s.f.sessionId(c.open.sessionRowId, c.open.nativeId!)
     s.f.text(c.turnId, 'ok')
     s.f.ended(c.turnId, { outcome: 'completed' })
     return [c.open.started, c.open.introPending]
@@ -2398,6 +2648,8 @@ test('a share guest: turns their words start run at ask, their AI only reaches t
     INSERT INTO shares (id, kind, target_id, scopes, created_at) VALUES ('s1', 'project', 'p1', '["chat"]', 0);
     INSERT INTO share_people (id, share_id, name, device_id, joined_at, revoked_at) VALUES ('maria', 's1', 'Maria', 'gd', 0, 0)`)
   openMemory(s.dir).add({ text: 'O dono prefere respostas curtas', author: { kind: 'user' } })
+  s.ctx.mcp = () => [{ name: BRAND.id, command: 'x' }, { name: 'notion', command: 'x' }]
+  const servers = (c: { open: { mcp?: { name: string }[] } }) => c.open.mcp?.map((m) => m.name)
   let n = 0
   const send = (text: string, o: { auth?: AuthContext; conversationId?: string } = {}) => {
     const messageId = `g${++n}`
@@ -2423,6 +2675,7 @@ test('a share guest: turns their words start run at ask, their AI only reaches t
   const own = next()
   assert.equal(own.turn.level, 'full', 'the owner keeps the level they chose')
   assert.match(own.open.systemPrompt + own.input.text, /respostas curtas/)
+  assert.deepEqual([servers(own), own.open.guest], [[BRAND.id, 'notion'], undefined])
   end(own.turnId, 'ok')
   // Maria comes in: from here on nothing of that memory is in what her words reach, not even in the session that already had it.
   s.clock.advance(1)
@@ -2434,8 +2687,18 @@ test('a share guest: turns their words start run at ask, their AI only reaches t
   send('oi da Maria', { auth: guest })
   const g1 = next()
   assert.deepEqual([g1.turn.agent_id, g1.turn.level, g1.open.level], ['a1', 'ask', 'ask'])
+  assert.deepEqual([servers(g1), g1.open.guest], [[BRAND.id], true], "none of the owner's connectors")
   assert.notEqual(g1.open.sessionRowId, own.open.sessionRowId)
   assert.ok(!(g1.open.systemPrompt + g1.input.text).includes('respostas curtas'))
+  // Even when the owner has no OpenWizard connectors on the project, open.guest stays true so CLI-configured MCP servers are still disabled.
+  const prevMcp = s.ctx.mcp
+  s.ctx.mcp = () => [{ name: BRAND.id, command: 'x' }]
+  s.ok('conversation.create', { conversationId: 'c1-nomcp', agentId: 'a1', projectId: 'p1' })
+  send('sem conector', { conversationId: 'c1-nomcp', auth: guest })
+  const gNoMcp = next()
+  assert.deepEqual([servers(gNoMcp), gNoMcp.open.guest], [[BRAND.id], true], 'guest flag stays true even without OpenWizard connectors')
+  end(gNoMcp.turnId, 'ok')
+  s.ctx.mcp = prevMcp
   // What the AI sends elsewhere meanwhile (here a sub-chat) is still hers, and so is what comes back from it.
   s.ok('conversation.create', { conversationId: 'sub', agentId: 'luna', channel: JSON.stringify({ worker_of: 'c1', task: 'x' }) } as CommandOf<'conversation.create'>['payload'])
   const sub = send('faça', { conversationId: 'sub', auth: { kind: 'token', role: 'owner', deviceId: null, agent: { conversationId: 'c1', agentId: 'a1' } } })
@@ -2450,6 +2713,7 @@ test('a share guest: turns their words start run at ask, their AI only reaches t
     assert.ok(i < 9)
     const c = next()
     assert.equal(c.turn.level, 'ask', `${c.turn.conversation_id} ${c.turn.agent_id}`)
+    assert.deepEqual([servers(c), c.open.guest], [[BRAND.id], true], "none of the owner's connectors")
     assert.ok(!(c.open.systemPrompt + c.input.text).includes('respostas curtas'))
     end(c.turnId, 'feito')
   }
@@ -2470,19 +2734,134 @@ test('a share guest: turns their words start run at ask, their AI only reaches t
   assert.equal(calls(), 1)
   assert.equal(next().turn.level, 'ask')
 
-  // Her words never join a turn that runs above 'ask'; the owner's do.
+  // Her words never join a turn of the owner's, whatever its level: that one has the owner's connectors. The owner's do.
   s.ok('agent.create', { agentId: 'x1', name: 'Xis', provider: 'codex', level: 'full' })
   s.ok('conversation.create', { conversationId: 'cx', agentId: 'x1' })
   s.ok('message.send', { conversationId: 'cx', messageId: 'x0', text: 'faz' })
   s.start('cx', 'codex')
-  const steer = (id: string, auth?: AuthContext) => {
-    command(s.ctx, { id: `k-${id}`, type: 'message.send', payload: { conversationId: 'cx', messageId: id, text: 'e isto', mode: 'steer' } }, auth)
+  const steer = (id: string, auth?: AuthContext, conversationId = 'cx') => {
+    command(s.ctx, { id: `k-${id}`, type: 'message.send', payload: { conversationId, messageId: id, text: 'e isto', mode: 'steer' } }, auth)
     return s.row<Delivery>('SELECT * FROM deliveries WHERE message_id = ?', id).state
   }
   assert.equal(steer('x1'), 'starting')
   assert.equal(steer('x2', guest), 'queued')
+  s.ok('agent.create', { agentId: 'y1', name: 'Ipsilon', provider: 'codex', level: 'ask' })
+  for (const [id, auth, joins] of [['cy', undefined, 'queued'], ['cz', guest, 'starting']] as const) {
+    s.ok('conversation.create', { conversationId: id, agentId: 'y1' })
+    send('faz', { conversationId: id, ...(auth && { auth }) })
+    s.start(id, 'codex')
+    assert.equal(steer(`${id}-1`, guest, id), joins, id)
+  }
 
   // A chat moved into the shared project leaves behind the session that had the memory.
   s.ok('conversation.project', { conversationId: 'cx', projectId: 'p1' })
   assert.equal(s.rows(`SELECT 1 FROM sessions WHERE conversation_id = 'cx' AND state = 'open'`).length, 0)
+})
+
+test('a bot chat already open gets its memory again, alone and once, when it changed', (t) => {
+  const s = setup(t)
+  s.ok('agent.create', { agentId: 'a1', name: 'Ana', provider: 'claude', instructions: 'Escreve bem.', persona: JSON.stringify({ role: 'helper' }) })
+  s.ok('conversation.create', { conversationId: 'c1', agentId: 'a1' })
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c1' })
+  const memory = openMemory(s.dir)
+  const old = memory.add({ text: 'Prefere respostas curtas', author: { kind: 'user' } })
+  let n = 0
+  const ask = (text = 'oi') => {
+    s.ok('message.send', { conversationId: 'c1', messageId: `m${++n}`, text })
+    const c = s.start()
+    s.f.sessionId(c.open.sessionRowId, c.open.nativeId!)
+    s.f.text(c.turnId, 'ok')
+    s.f.ended(c.turnId, { outcome: 'completed' })
+    return c
+  }
+  const first = ask()
+  assert.match(first.open.systemPrompt, /respostas curtas/)
+  assert.equal(first.input.text, 'oi')
+  assert.equal(ask().input.text, 'oi', 'nothing changed')
+  memory.add({ text: 'Mora em Recife', author: { kind: 'user' } })
+  assert.equal(ask('/status').input.text, '/status', 'never with a /command')
+  const next = ask()
+  assert.equal(next.open.sessionRowId, first.open.sessionRowId)
+  assert.match(next.input.text, /Mora em Recife/)
+  assert.ok(!/Escreve bem|rules update/.test(next.input.text), 'the instructions stay out')
+  assert.equal(ask().input.text, 'oi', 'once')
+  // A turn that failed before the AI did anything may never have been read: what it carried goes again with the retry.
+  memory.add({ text: 'Usa Linux', author: { kind: 'user' } })
+  s.ok('message.send', { conversationId: 'c1', messageId: 'retried', text: 'oi' })
+  for (let i = 0; i < 2; i++) {
+    const c = s.start()
+    assert.equal(c.open.sessionRowId, first.open.sessionRowId)
+    assert.match(c.input.text, /Usa Linux/, `attempt ${i + 1}`)
+    if (i) s.f.text(c.turnId, 'ok')
+    s.f.ended(c.turnId, i ? { outcome: 'completed' } : { outcome: 'failed', failure: { class: 'network', message: 'sem rede', source: 'status' } })
+    s.db.exec(`UPDATE deliveries SET hold_reason = NULL, hold_until = NULL WHERE state = 'queued'`)
+  }
+  assert.equal(ask().input.text, 'oi', 'read by now')
+  // The same when nothing retries it by itself: a refusal no retry helps, or a process gone before it confirmed the message.
+  for (const [i, fact] of ['Usa Vim', 'Usa Zsh'].entries()) {
+    memory.add({ text: fact, author: { kind: 'user' } })
+    s.ok('message.send', { conversationId: 'c1', messageId: `unread${i}`, text: 'oi' })
+    const c = s.start()
+    assert.ok(c.input.text.includes(fact))
+    if (i) s.db.prepare('UPDATE turns SET acked_at = NULL WHERE id = ?').run(c.turnId), s.f.lost(c.turnId, { stderrTail: '', reason: 'exit' })
+    else s.f.ended(c.turnId, { outcome: 'failed', failure: { class: 'auth', message: 'login', source: 'status' } })
+    const after = ask()
+    assert.equal(after.open.sessionRowId, first.open.sessionRowId)
+    assert.ok(after.input.text.includes(fact), `after ${i ? 'a lost process' : 'a refusal'}`)
+    assert.equal(ask().input.text, 'oi')
+  }
+  memory.delete(old.id)
+  assert.ok(!ask().input.text.includes('respostas curtas'), 'forgotten')
+  assert.equal(ask().input.text, 'oi')
+  // A chat opened by an older version kept no mark of its memory: what its session began with says what it knows.
+  s.db.exec(`UPDATE sessions SET bot_hash = substr(bot_hash, 1, 40), system_prompt = '${s.row<Session>('SELECT * FROM sessions').system_prompt.replaceAll("'", "''")}'`)
+  assert.match(ask().input.text, /Mora em Recife/)
+  assert.equal(ask().input.text, 'oi')
+  // Compacted: the first prompt, with the old memory, is all that is sure to be left.
+  s.ok('session.compact', { conversationId: 'c1' })
+  s.f.ended(s.start().turnId, { outcome: 'completed' })
+  assert.match(ask().input.text, /Mora em Recife/)
+  assert.ok(!ask().input.text.includes('Recife'))
+  // Somebody else in the project: what is new stays with the owner.
+  s.clock.advance(1)
+  s.db.exec(`INSERT INTO shares (id, kind, target_id, scopes, created_at) VALUES ('s1', 'project', 'p1', '["chat"]', 0);
+    INSERT INTO share_people (id, share_id, name, joined_at) VALUES ('maria', 's1', 'Maria', ${s.clock.now()})`)
+  s.clock.advance(1)
+  memory.add({ text: 'Tem um segredo', author: { kind: 'user' } })
+  for (let i = 0; i < 2; i++) { const c = ask(); assert.ok(!/segredo|Recife/.test(c.open.systemPrompt + c.input.text)) }
+})
+
+test('a turn reads from the database only what its session has not seen; a new or a stateless one reads the chat whole', (t) => {
+  const s = setup(t, { caps: { openai: { process: 'none', resume: false } } })
+  s.base()
+  const { turnId } = (s.ok('message.send', { conversationId: 'c1', messageId: 'm0', text: 'oi' }), s.start())
+  s.f.text(turnId, 'olá')
+  s.f.ended(turnId, { outcome: 'completed' })
+  s.live.clear()
+  for (let i = 1; i <= 50; i++) s.db.exec(`INSERT INTO messages (id, conversation_id, author, text, created_at) VALUES ('h${i}', 'c1', 'person', 'velha ${i}', 0)`)
+  s.db.exec(`UPDATE sessions SET started = 1, seen_n = (SELECT max(n) - 2 FROM messages WHERE conversation_id = 'c1')`) // two it has not seen
+  const prepare = s.db.prepare.bind(s.db)
+  let read = 0
+  t.mock.method(s.db, 'prepare', (sql: string) => {
+    const st = prepare(sql)
+    if (!sql.includes(`m.kind IN ('text','continue')`) || !sql.includes(`m.status IN ('done','interrupted')`)) return st
+    return { all: (...a: string[]) => { const r = st.all(...a); read = r.length; return r } }
+  })
+  const claim = (id: string, provider: ProviderId) => {
+    s.ok('message.send', { conversationId: 'c1', messageId: id, text: id })
+    read = 0
+    const c = s.f.claimStart(s.pump('c1', provider))!
+    s.db.exec(`UPDATE effects SET state = 'done' WHERE state = 'running'; UPDATE turns SET state = 'failed', failure = '{}', ended_at = 1 WHERE id = '${c.turnId}'; UPDATE deliveries SET state = 'failed' WHERE turn_id = '${c.turnId}'`)
+    return c
+  }
+  const c = claim('m1', 'claude')
+  assert.equal(read, 3, 'two unseen and the request itself')
+  assert.match(c.input.text, /velha 49[^]*velha 50/)
+  assert.ok(!c.input.text.includes('velha 48'))
+  claim('m2', 'codex')
+  assert.ok(read > 50, 'a new session needs them all')
+  claim('m3', 'openai')
+  s.db.exec(`UPDATE sessions SET started = 1, seen_n = 999 WHERE provider = 'openai'`)
+  claim('m4', 'openai')
+  assert.ok(read > 50, 'so does one that keeps nothing, every time')
 })

@@ -49,13 +49,13 @@ function paint(q: string, lang: string, cur: Cur | null): Range | null {
 }
 const frame = () => new Promise((r) => requestAnimationFrame(r))
 
-export function Find({ convId, onClose }: { convId: string; onClose(): void }) {
+export function Find({ convId, initial = '', n, onClose }: { convId: string; initial?: string; n?: number /* the message `initial` was found in: it starts there */; onClose(): void }) {
   const t = useT()
   const { lang } = usePrefs()
   const conv = useConv(convId)
   const convRef = useRef(conv)
   convRef.current = conv
-  const [q, setQ] = useState('')
+  const [q, setQ] = useState(initial)
   const [res, setRes] = useState<{ hits: SearchHit[]; total: number } | 'busy' | 'failed' | null>(null)
   const [i, setI] = useState(0)
   const gen = useRef(0) // answers to an older query, or after close, are ignored
@@ -72,7 +72,12 @@ export function Find({ convId, onClose }: { convId: string; onClose(): void }) {
     cur.current = null
     if (!query.trim()) return setRes(null), paint('', lang, null)
     setRes('busy')
-    search(convId, query).then((r) => g === gen.current && (setRes(r ?? 'failed'), setI(0)), () => g === gen.current && setRes('failed'))
+    search(convId, query).then((r) => {
+      if (g !== gen.current) return
+      const at = query === initial ? r?.hits.findIndex((h) => h.n === n) ?? -1 : -1
+      setRes(r ?? 'failed')
+      setI(at < 0 ? 0 : r!.hits.slice(0, at).reduce((sum, h) => sum + h.count, 0))
+    }, () => g === gen.current && setRes('failed'))
   }
   useEffect(() => {
     const tm = setTimeout(() => run(q), 200)
@@ -83,7 +88,7 @@ export function Find({ convId, onClose }: { convId: string; onClose(): void }) {
   const total = hits.reduce((s, h) => s + h.count, 0)
   // Go to hit i: load older pages until its message is there, open its fold, then highlight and scroll.
   useEffect(() => {
-    if (!total) return void paint('', lang, null)
+    if (!total || !conv?.loaded) return void paint('', lang, null)
     const g = gen.current
     void (async () => {
       let k = i
@@ -106,7 +111,7 @@ export function Find({ convId, onClose }: { convId: string; onClose(): void }) {
       scrollTo(el, 'center')
       el.closest('[data-find-root]')?.dispatchEvent(new Event('scroll')) // now, or a resize before the real event takes the page back to its end
     })()
-  }, [res, i])
+  }, [res, i, conv?.loaded])
 
   // Streaming and folds change the DOM: redraw, without scrolling, while the bar is open.
   useEffect(() => {

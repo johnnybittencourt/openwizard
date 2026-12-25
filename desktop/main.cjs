@@ -1,7 +1,7 @@
 // Desktop shell: opens the window at once, starts the engine as a child and loads its page when it is listening.
 // A closed stdout/stderr (parent gone) must not pop an EPIPE error dialog.
 for (const s of [process.stdout, process.stderr]) s?.on?.('error', () => {})
-const { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeTheme, powerSaveBlocker, screen, session, shell, systemPreferences, webContents } = require('electron')
+const { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeTheme, powerMonitor, powerSaveBlocker, screen, session, shell, systemPreferences, webContents } = require('electron')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
@@ -14,7 +14,7 @@ const { format, resolveLang } = require('../dist/shared/i18n/index.js')
 const { resolvePackagingIdentity, resolvePackagingVariant } = require('../dist/shared/packaging.js')
 const { channelsFor, closeSession, envsFor, guardIpc, guestPartition, levelOf, may, PARTITION_OK, refusedAction } = require('./access.cjs')
 const { attachBrowserGuest, interruptBrowserGuest, mayOpenTab, runBrowserCdp } = require('./browserCdp.cjs')
-const { startOnSavedPort, stopEngine } = require('./engine.cjs')
+const { askBeforeClose, restartDelay, startOnSavedPort, stopEngine } = require('./engine.cjs')
 const { shellEnv } = require('./shell-env.cjs')
 const { lookAt } = require('./look.cjs')
 const { createAwake, isAwakeMode, wantsAwake } = require('../dist/shared/awake.js')
@@ -138,6 +138,8 @@ let currentEnvId = 'local'
 let currentEnvUrl = null
 let starting = false
 let quitting = false
+let shuttingDown = false // the computer, not the app
+let exits = [] // when the engine died by itself, until a person clicks Retry
 const sameOrigin = (url, want) => {
   if (!want || typeof url !== 'string') return false
   try {
@@ -236,7 +238,7 @@ function backToPage() {
 }
 
 async function open() {
-  if (starting || engine) return
+  if (starting || engine || quitting) return
   starting = true
   try {
     // Same port every launch: the page's origin, and with it the saved theme, language and motion, stays the same.
@@ -267,7 +269,11 @@ async function open() {
       engine = null
       busy = false
       applyAwake()
-      if (!quitting && currentEnvId === 'local') fail(format(lang(), 'error.engineExited', { code: code ?? signal }))
+      if (quitting) return
+      const delay = restartDelay(exits, Date.now())
+      exits.push(Date.now())
+      if (delay !== null) setTimeout(() => void open(), delay) // the next start continues the turns this one cut
+      else if (currentEnvId === 'local') fail(format(lang(), 'error.engineExited', { code: code ?? signal }))
     })
     if (currentEnvId === 'local') await win.loadURL(`${origin}/`)
   } catch (err) {
@@ -335,6 +341,21 @@ function createWindow() {
     ...titleBarOptions(),
     webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, preload: path.join(__dirname, 'preload.cjs'), webviewTag: true },
   })
+  win.on('query-session-end', () => { shuttingDown = true }) // Windows; the others: powerMonitor
+  let asking = false
+  win.on('close', (e) => { // also Cmd+Q and every update button: a quit closes the window first
+    if (!askBeforeClose({ busy, quitting, shuttingDown, automatic: process.env.OW_ONLY_FAKE_CLIS === '1' })) return
+    e.preventDefault()
+    if (asking) return
+    asking = true
+    void dialog.showMessageBox(win, { type: 'question', message: format(lang(), 'close.busy'), detail: format(lang(), 'close.busyText'),
+      buttons: [format(lang(), 'common.cancel'), format(lang(), 'close.anyway')], defaultId: 0, cancelId: 0 }).then(({ response }) => {
+      asking = false
+      if (response !== 1) return void (installing = false)
+      quitting = true
+      app.quit()
+    })
+  })
   const wc = win.webContents
   // The panel's browser (<webview>): web pages only, no preload, no Node, sandboxed, in their own session; only the app's
   // page may embed one. Pop-ups and new-window links become a new panel tab; Ctrl+T / Ctrl+W pressed in a page go to its tab.
@@ -364,7 +385,10 @@ function createWindow() {
   wc.on('will-navigate', (e, url) => {
     if (fromApp(url)) return
     e.preventDefault()
-    if (url === RETRY) backToPage()
+    if (url === RETRY) {
+      exits = []
+      backToPage()
+    }
     else if (url === BACK_LOCAL) {
       currentEnvId = 'local'
       currentEnvUrl = null
@@ -1074,6 +1098,7 @@ app.on('second-instance', (_e, argv) => {
 // The app's own session is stricter than closeSession: copy buttons and system notices only, and only on the page the window is on.
 const ALLOWED = new Set(['clipboard-sanitized-write', 'notifications']) // copy buttons (navigator.clipboard.writeText), system notices
 app.whenReady().then(() => {
+  powerMonitor.on('shutdown', () => { shuttingDown = true })
   Menu.setApplicationMenu(appMenu())
   applyAwake()
   applySnapShotShortcut()

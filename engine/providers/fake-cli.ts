@@ -26,7 +26,7 @@ const die = (code: number, msg: string) => new Promise<never>(() => {
   inlog(knobs, { kind: 'exit' })
   process.stderr.write(`fake-cli: ${msg}\n`, () => process.exit(code))
 })
-inlog(knobs, { kind: 'spawn', argv: process.argv.slice(2), cwd: process.cwd() })
+inlog(knobs, { kind: 'spawn', argv: process.argv.slice(2), cwd: process.cwd(), ...(process.env.OPENCODE_DISABLE_PROJECT_CONFIG && { noProjectConfig: true }), ...(process.env.OPENCODE_DISABLE_EXTERNAL_SKILLS && { ownSkills: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT!).skills?.paths }) })
 const file = env('RECORDING')
 if (!file) await die(2, `${BRAND.envPrefix}_FAKE_RECORDING não definido`)
 const rec = parseRecording(readFileSync(file!, 'utf8'))

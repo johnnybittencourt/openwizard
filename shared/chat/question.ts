@@ -17,6 +17,11 @@ export type OrderedOption<T extends { label: string }> = {
   destructive: boolean
 }
 
+export const TYPING_MS = 1500
+/** A question that arrives while a message is being typed waits for the box; one already on screen never leaves it. */
+export const holdQuestion = (o: { seen: boolean; focused: boolean; hasText: boolean; sinceTyped: number }): boolean =>
+  !o.seen && o.focused && o.hasText && o.sinceTyped < TYPING_MS
+
 /** Letter badge for a 0-based displayed option index: 0 -> 'A', 1 -> 'B', ... */
 export function optionLetter(index: number): string {
   return index >= 0 && index < 26 ? String.fromCharCode(65 + index) : ''
