@@ -83,7 +83,7 @@ export const en = {
     privacyLink: "What leaves your computer, and where it goes",
     startTitle: "Start in three steps",
     steps: [
-      ["Install", "Download the app for Windows or macOS and open it."],
+      ["Install", "Download the app for Windows or macOS (13 or newer) and open it."],
       ["Connect an AI", "If you already use one of them on this computer, the app finds it. If not, the first screen can install and sign in to Claude or ChatGPT."],
       ["Open a folder and ask", "You choose what each AI may do without asking you first."],
     ],

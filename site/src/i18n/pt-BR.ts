@@ -84,7 +84,7 @@ export const ptBR: Messages = {
     privacyLink: "O que sai do seu computador, e para onde vai",
     startTitle: "Comece em três passos",
     steps: [
-      ["Instale", "Baixe o app para Windows ou macOS e abra."],
+      ["Instale", "Baixe o app para Windows ou macOS (13 ou mais novo) e abra."],
       ["Conecte uma IA", "Se você já usa uma delas neste computador, o app encontra. Se não, a primeira tela pode instalar o Claude ou o ChatGPT e entrar na sua conta."],
       ["Abra uma pasta e peça algo", "Você escolhe o que cada IA pode fazer sem perguntar antes."],
     ],
