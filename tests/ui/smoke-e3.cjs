@@ -115,7 +115,9 @@ const hold = Number(knobs.HOLD) || Infinity
 delete knobs.FS, delete knobs.HOLD
 const file = path.isAbsolute(rec) ? rec : path.join(${JSON.stringify(RECS)}, rec + '.jsonl')
 const once = JSON.stringify(process.cwd()).slice(1, -1)
-const text = fs.readFileSync(file, 'utf8').split('<cwd>').join(JSON.stringify(once).slice(1, -1))
+// Recorded on Windows: elsewhere a file's path takes that system's separator.
+const raw = fs.readFileSync(file, 'utf8'), own = process.platform === 'win32' ? raw : raw.replace(/<cwd>(\\\\\\\\)+(?=[\\w.])/g, '<cwd>/')
+const text = own.split('<cwd>').join(JSON.stringify(once).slice(1, -1))
 const flag = text.split('\\n')[0].includes('"--resume"') ? '--resume' : '--session-id'
 const out = path.join(__dirname, 'run-' + process.pid + '.jsonl')
 fs.writeFileSync(out, text)
