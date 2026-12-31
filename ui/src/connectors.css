@@ -939,6 +939,8 @@
   color: var(--text-2);
   font-size: var(--fs-13);
   line-height: 1.45;
+  margin: 0;
+  white-space: pre-line;
 }
 
 .conn-dialog-scroll {
@@ -1087,7 +1089,7 @@
   margin-right: auto;
 }
 
-@media (max-width: 899px) {
+@media (max-width: 1023px) {
   .conn-list-grid {
     grid-template-columns: minmax(0, 1fr);
   }

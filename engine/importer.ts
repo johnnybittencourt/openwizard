@@ -798,6 +798,8 @@ interface SourceRoutine {
   createdAt: unknown
   lastRunAt: unknown
   webhookToken: string | null
+  /** A command decided whether it ran. Never brought: it would run by itself. */
+  checked: boolean
 }
 
 interface SourceMemoryFact {
@@ -1521,6 +1523,7 @@ export function readStateDb(src: string | DatabaseSync, only?: string): {
           createdAt: cols.has('created_at') ? r.created_at : null,
           lastRunAt: cols.has('last_run_at') ? r.last_run_at : null,
           webhookToken: cols.has('webhook_token') ? asString(r.webhook_token).trim() || null : null,
+          checked: cols.has('gate_script') && !!asString(r.gate_script).trim(),
         })
       }
     }
@@ -1756,13 +1759,8 @@ function sealImportedKeys(dataDir: string, updates: Readonly<Record<string, stri
   const entries = Object.entries(updates).filter(([, v]) => v.trim().length > 0)
   if (entries.length === 0) return
   const keysFile = path.join(dataDir, 'keys.json')
-  let existing: Record<string, string> = {}
-  try {
-    const parsed: unknown = JSON.parse(readSecretFile(keysFile) ?? '{}')
-    if (isObj(parsed)) existing = { ...(parsed as Record<string, string>) }
-  } catch {
-    // unreadable or missing keys file handled below by writeSecretFile
-  }
+  const parsed: unknown = JSON.parse(readSecretFile(keysFile) ?? '{}')
+  const existing: Record<string, string> = isObj(parsed) ? { ...(parsed as Record<string, string>) } : {}
   let changed = false
   for (const [k, v] of entries) {
     if (v.length >= 6) knownSecrets.add(v)
@@ -3896,6 +3894,7 @@ export async function run(snap: ImportSnapshot, target: ImportTarget): Promise<I
     if (sched.warning) report.warnings.push(say('say.imp.routine', { name: label, why: sched.warning }))
     else if (sched.approximated) report.warnings.push(say('say.imp.routineNear', { name: label }))
     if (unknownAi) report.warnings.push(say('say.imp.routinePaused', { name: label, ai: rt.provider || rt.fallbackProvider || '' }))
+    if (rt.checked) report.warnings.push(say('say.imp.routineCheck', { name: label }))
     const parsed = parseCron(sched.cron)
     if (!parsed) {
       fail(report.kinds.routines, label, say('say.imp.badCron', { cron: sched.cron }))
@@ -3928,7 +3927,7 @@ export async function run(snap: ImportSnapshot, target: ImportTarget): Promise<I
         emit(w, 'engine', 'conversation.changed', { conversation: convView(getConv(db, conversationId)!) })
 
         const steps: FlowStep[] = [{ id: 's1', kind: 'agent', prompt }]
-        const enabled = rt.enabled && !unknownAi ? 1 : 0
+        const enabled = rt.enabled && !unknownAi && !rt.checked ? 1 : 0
         const nextAt = enabled && !sched.webhookOnly ? nextRun(parsed, w.now) : null
         insert(db, 'routines', {
           id: routineId,

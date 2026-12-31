@@ -36,6 +36,8 @@ type Filter = keyof typeof FILTERS
 
 export type PanelTab = P.PanelKind
 const SURFACES: readonly PanelTab[] = ['task', 'files', 'notes', 'changes', 'browser', 'terminal', 'graph', 'kanban']
+/** The others read the owner's folder, notepad and terminal, which the engine keeps from a guest. */
+const GUEST_SURFACES: readonly PanelTab[] = ['task', 'browser', 'graph', 'kanban']
 const TABS: Record<PanelTab, { label: Key; desc: Key; testid: string; icon: ReactNode }> = {
   task: { label: 'panel.task', desc: 'panel.desc.task', testid: 'panel-tab-task', icon: <ListChecksIcon size={15} /> },
   files: { label: 'panel.files', desc: 'panel.desc.files', testid: 'panel-tab-files', icon: <CopyIcon size={15} /> },
@@ -72,6 +74,7 @@ export function Panel({ open, entry, focus, onClose, onOpenFile, activePath = nu
   onOpenFile(path: string, line?: number): void; activePath?: string | null }) {
   const t = useT()
   const appState = useEngineState()
+  const surfaces = appState?.caller?.guest ? GUEST_SURFACES : SURFACES
   const convId = entry?.id ?? ''
   const shown = open && !!entry
   const draft = useSyncExternalStore(drafts.subscribe, () => (convId ? drafts.get(convId) : undefined))
@@ -323,7 +326,7 @@ export function Panel({ open, entry, focus, onClose, onOpenFile, activePath = nu
               <Pop className="icon-btn" testid="panel-add" label={t('panel.add')} width={200} button={<PlusIcon size={16} />}>
                 {(close) => (
                   <div className="menu" role="menu" aria-label={t('panel.add')}>
-                    {SURFACES.map((k) => (
+                    {surfaces.map((k) => (
                       <button key={k} type="button" role="menuitem" className="menu-item" data-testid={`panel-add-${k}`} onClick={() => (pick(k, true), close())}>
                         <span className="menu-icon">{TABS[k].icon}</span>
                         <span className="menu-label">{t(TABS[k].label)}</span>
@@ -356,7 +359,7 @@ export function Panel({ open, entry, focus, onClose, onOpenFile, activePath = nu
         ) : null}
         <div className="body panel-body" role={shown ? 'tabpanel' : undefined}>
           {shown && entry && tab !== 'browser' ? (
-            !item ? <PanelChooser onPick={(k) => pick(k, true)} />
+            !item ? <PanelChooser surfaces={surfaces} onPick={(k) => pick(k, true)} />
               : tab === 'task' ? <TaskSheet entry={entry} />
               : tab === 'files' ? <Files convId={entry.id} onOpenFile={onOpenFile} activePath={activePath} />
               : tab === 'notes' ? <Notepad convId={entry.id} />
@@ -443,13 +446,13 @@ function AllPanelTabs({ tabs, active, label, icon, close, onActivate, onClose }:
   )
 }
 
-function PanelChooser({ onPick }: { onPick(k: PanelTab): void }) {
+function PanelChooser({ surfaces, onPick }: { surfaces: readonly PanelTab[]; onPick(k: PanelTab): void }) {
   const t = useT()
   return (
     <div className="panel-chooser" data-testid="panel-chooser">
       <p className="panel-chooser-head">{t('panel.chooseTitle')}</p>
       <div className="panel-chooser-grid">
-        {SURFACES.map((k) => (
+        {surfaces.map((k) => (
           <button key={k} type="button" className="panel-choice" data-testid={`panel-choose-${k}`} onClick={() => onPick(k)}>
             <span className="panel-choice-icon" aria-hidden="true">{TABS[k].icon}</span>
             <span className="panel-choice-body">
@@ -487,13 +490,10 @@ function Files({ convId, onOpenFile, activePath }: { convId: string; onOpenFile(
   const [filter, setFilter] = useState<Filter>('all')
   const [q, setQ] = useState('')
   const [tries, setTries] = useState(0)
-  const [preview, setPreview] = useState<string | null>(null) // sent files only: project files open in the main area
   const [view, setView] = useState<'project' | 'conv'>('project')
-  const [wrap, setWrap] = useState(false)
   useEffect(() => {
     const sync = () => {
       if (!hasPendingProjectSearch() && !hasPendingFolderFocus(convId)) return
-      setPreview(null)
       setView('project')
     }
     sync()
@@ -509,10 +509,6 @@ function Files({ convId, onOpenFile, activePath }: { convId: string; onOpenFile(
   useEffect(() => void listFiles(convId).then((l) => setFiles(l ?? 'failed')), [convId, sent, tries])
   const query = q.trim().toLowerCase()
   const paths = changed.filter((p) => p.toLowerCase().includes(query))
-  if (preview) return (
-    <FilePreview convId={convId} path={preview} wrap={wrap} onWrap={() => setWrap(!wrap)} onBack={() => setPreview(null)} canComment={false} cards={NO_CARDS}
-      onComment={() => {}} />
-  )
   const views = (
     <div className="seg files-views" role="group">
       <button type="button" className="seg-opt" aria-pressed={view === 'project'} data-testid="files-project" onClick={() => setView('project')}>{t('panel.project')}</button>

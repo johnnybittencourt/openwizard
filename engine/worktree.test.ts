@@ -1,6 +1,7 @@
 // "Novo worktree": POST /api/worktrees in temp repos (isolated Git config). The project's HEAD, index, branch and
 // files never change; a repeat is the same folder; the branch slug drops accents.
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -11,8 +12,8 @@ import { bareOrigin, commit, cpHarness, git, gitEnv, rmTemp, snapshotGitState, t
 import { discard, listWorktrees, worktreeRoutes } from './worktree.js'
 import { worktreeDir } from './rows.js'
 
-async function kit() {
-  const h = await cpHarness()
+async function kit(o: Parameters<typeof cpHarness>[0] = {}) {
+  const h = await cpHarness(o)
   const ctx = { db: h.db, engine: null as never, now: () => Date.now(), git: h.git, cp: h.cp, rewinder: h.rewinder,
     actions: createActions({ db: h.db, facts: { action: () => {} } }), bins: { gh: null },
     dirs: { data: h.dirs.data, chats: h.dirs.chats, worktrees: h.dirs.worktrees } } satisfies RouteCtx
@@ -318,6 +319,39 @@ test('submodules of a new worktree follow the setting: recursive by default, non
   } finally {
     fs.writeFileSync(globalConfig, '')
     await k.h.close()
+    rmTemp(repo)
+    rmTemp(sub)
+  }
+})
+
+test('submodules from a folder: an old Git gets the default of the new ones, and what the person allowed for the whole computer goes on', async () => {
+  const sub = tempRepo({ files: { 's.txt': 's\n' }, commit: true })
+  const repo = tempRepo({ files: { 'a.txt': 'a\n' }, commit: true })
+  // Before 2.38.1 a folder was allowed unless a setting said otherwise: the first -c is the weakest, as a default is.
+  const old = path.join(path.dirname(repo), 'old-git.cjs')
+  fs.writeFileSync(old, `const r = require('node:child_process').spawnSync('git', ['-c', 'protocol.file.allow=always', ...process.argv.slice(2)], { stdio: 'inherit' }); process.exit(r.status ?? 1)`)
+  const globalConfig = gitEnv.GIT_CONFIG_GLOBAL!
+  const allow = '[protocol "file"]\n\tallow = always\n'
+  const filled = async (gitBin: { command: string; args: string[] } | undefined, config: string) => {
+    fs.writeFileSync(globalConfig, config)
+    const k = await kit({ gitBin })
+    try {
+      const r = await k.post({ projectId: k.project(repo, 'proj-submod02', 'Sub').id, conversationId: `conv-${randomUUID()}`, text: 'um' })
+      assert.equal(r.status, 200, JSON.stringify(r.body))
+      return fs.existsSync(path.join(r.body.cwd, 'lib', 's.txt'))
+    } finally {
+      await k.h.close()
+    }
+  }
+  try {
+    fs.writeFileSync(globalConfig, allow)
+    git(repo, 'submodule', 'add', '-q', sub, 'lib')
+    commit(repo, 'with submodule')
+    const before = { command: process.execPath, args: [old] }
+    assert.deepEqual([await filled(undefined, ''), await filled(before, '')], [false, false])
+    assert.deepEqual([await filled(undefined, allow), await filled(before, allow), await filled(undefined, '[protocol]\n\tallow = always\n')], [true, true, true])
+  } finally {
+    fs.writeFileSync(globalConfig, '')
     rmTemp(repo)
     rmTemp(sub)
   }

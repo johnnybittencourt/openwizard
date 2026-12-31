@@ -67,14 +67,14 @@ CLI ──evento──▶ runtime ──Facts──▶ store ─┘            �
 ## Motor do E2
 
 - **Apagar e limpar** (ADR-040): `message.delete`, `conversation.clear` e `message.restore` mexem só em `messages.deleted_batch`; toda leitura esconde o lote. Limpar grava `cleared_at`; o próximo envio aposenta as sessões abertas (`cleared`), e desfazer antes disso mantém a sessão.
-- **Anexos** (ADR-041): `<dados>/attachments/<conversa>/<id>/<nome>`. `message.send {attachments}` liga quantos forem (até 250 MiB no total) da mesma conversa; o agente recebe os caminhos no fim do texto (`handoff.ts`, chave `agent.attachments`) e a pasta em `OpenOpts.attachDir`.
+- **Anexos** (ADR-041): `<dados>/attachments/<conversa>/<id>/<nome>`. `message.send {attachments}` liga quantos forem da mesma conversa, sem limite de total; o agente recebe os caminhos no fim do texto (`handoff.ts`, chave `agent.attachments`) e a pasta em `OpenOpts.attachDir`.
 - **Ferramentas** (ADR-042): `Facts.tool` grava `tool_calls` (verbo, alvo e estatísticas por `shared/chat/tools.ts`; entrada e saída redigidas, 8 KiB); fim do turno marca as abertas como `cut`. `tool.changed` leva só a visão.
 - **Projetos** (ADR-043): `project.create` liga a conversa à pasta dela ou abre uma pasta que já existe; `conversation.create {projectId}` trabalha na pasta do projeto.
 - **Lidas:** `conversation.read {n}` só avança `read_n`. Não lidas = respostas de agente em texto, visíveis, com `n > read_n` (`countsAsUnread` em `shared/views.ts`, o mesmo critério em SQL).
 - **Snapshot:** mensagens visíveis com anexos (a da pessoa diz o primeiro turno que a levou, `deliveredIn` de `deliveries.first_turn_id`: ela aparece logo antes dele, e uma repetição ou outro provedor fica depois), `turns` (um resumo por turno da página: âncora, contagens por verbo, falhas, recusas, `lastTextAt`, arquivos mudados), `tools` só de turnos ativos ou com falha, perguntas pendentes e as fechadas da página, `project`; a fila inclui entregas que falharam sem agir e não foram reenviadas.
 - **Eventos novos:** `message.deleted`, `message.restored`, `project.changed`; visões antigas ganham os campos novos por upcaster em `db.ts`.
 
-**API (E2).** `POST /api/attachments?conversation=&name=[&draft=1]` (binário; 411 sem tamanho, 413 acima de 100 MiB antes de ler), `GET /api/attachments/:id`, `GET /api/conversations/:id/attachments`, `GET /api/conversations/:id/search?q=&lang=` (texto como aparece, sem acento nem caixa, `shared/chat/find.ts`; até 1.000 ocorrências), `GET /api/turns/:id` (ferramentas e perguntas), `GET /api/turns/:id/tools/:toolId` (entrada e saída).
+**API (E2).** `POST /api/attachments?conversation=&name=[&draft=1]` (binário; 411 sem tamanho, 413 acima de 500 MiB por arquivo ou 30 MiB por imagem, antes de ler), `GET /api/attachments/:id`, `GET /api/conversations/:id/attachments`, `GET /api/conversations/:id/search?q=&lang=` (texto como aparece, sem acento nem caixa, `shared/chat/find.ts`; até 1.000 ocorrências), `GET /api/turns/:id` (ferramentas e perguntas), `GET /api/turns/:id/tools/:toolId` (entrada e saída).
 
 
 ## Motor do E3
@@ -153,8 +153,8 @@ Comandos novos em `POST /api/commands`: `delivery.edit`, `delivery.move`, `deliv
 - A janela abre na hora, no último tema escolhido; o motor sobe como filho (o próprio Electron em modo Node) e a página carrega quando ele responde. Se o motor não sobe, a janela mostra o motivo e "Tentar de novo".
 - O motor usa sempre a mesma porta, guardada em `<dados>/electron/port`: a origem da página não muda e as escolhas no `localStorage` continuam. Se a porta estiver ocupada, pega outra e guarda.
 - O desktop segura o stdin do motor: fechar o app fecha o stdin e o motor desliga limpo; depois de 5 s, a árvore é morta.
-- `window.desktop = { setTheme, platform, token }` é a única ponte. A barra de título segue o tema da página.
-- Toda sessão nasce sem permissões do navegador (câmera, microfone, abrir outro programa…): só copiar e tela cheia (`session-created` em `main.cjs`); a do próprio app, só copiar.
+- `window.desktop` (`preload.cjs`) é a única ponte; `access.cjs` diz quem pode chamar cada canal. A barra de título segue o tema da página.
+- Toda sessão nasce sem permissões do navegador (câmera, microfone, abrir outro programa…): só copiar e tela cheia (`session-created` em `main.cjs`); a do próprio app, só copiar e mostrar avisos (notificações).
 - Quem pode chamar cada canal da ponte está em `desktop/access.cjs` (página local, servidor pareado, máquina de outra pessoa). Canal fora da lista não registra.
 
 ## Provedor falso

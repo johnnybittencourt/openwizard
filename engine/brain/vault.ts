@@ -5,7 +5,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { deflateSync, inflateSync } from 'node:zlib'
-import { findSecrets, type Finding, isInside } from './secrets.js'
+import { writeDurable } from '../durable.js'
+import { findSecrets, type Finding, isInside, pastedSecret } from './secrets.js'
 import { noteKeys, parseNote, renameLinks } from './markdown.js'
 import { forLog } from '../redact.js'
 
@@ -32,6 +33,8 @@ export interface KnowledgeProposal {
 export type AuthorKind = 'user' | 'agent' | 'external' | 'unknown'
 export interface Author {
   kind: AuthorKind
+  /** Display name of a shared-project member who wrote this revision (absent for the owner's own writes). */
+  name?: string
   agentId?: string
   taskId?: string
   commitSha?: string
@@ -260,6 +263,9 @@ export class Vault {
     // journal_size_limit: a checkpoint shrinks the WAL back to 4 MB (it otherwise stays as big as the largest transaction).
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA journal_size_limit = 4194304')
     migrate(this.db)
+    // Who of a shared project wrote a revision. Added outside MIGRATIONS: a newer version number would make the app before
+    // this one refuse the whole vault, and an extra column is something it never notices.
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('revisions') WHERE name = 'author_name'").get()) this.db.exec('ALTER TABLE revisions ADD COLUMN author_name TEXT')
   }
 
   close(): void {
@@ -311,17 +317,9 @@ export class Vault {
     return out
   }
 
-  /** temp file + rename in the same folder: readers (Obsidian, the watcher) never see half a note. */
+  /** Whole and on the disk (durable.ts): readers (Obsidian, the watcher) never see half a note. */
   private writeFile(abs: string, text: string): fs.Stats {
-    fs.mkdirSync(path.dirname(abs), { recursive: true })
-    const tmp = `${abs}.${randomBytes(4).toString('hex')}.tmp`
-    fs.writeFileSync(tmp, text, { flag: 'wx' })
-    try {
-      fs.renameSync(tmp, abs)
-    } catch (err) {
-      fs.rmSync(tmp, { force: true })
-      throw err
-    }
+    writeDurable(abs, text)
     return fs.statSync(abs)
   }
 
@@ -383,8 +381,8 @@ export class Vault {
   private revision(id: number, rel: string, hash: string | null, action: Action, a: Author, content: Uint8Array | null): void {
     const { n } = this.db.prepare('SELECT COALESCE(MAX(rev), 0) AS n FROM revisions WHERE note_id = ?').get(id) as { n: number }
     this.db
-      .prepare('INSERT INTO revisions (note_id, rev, path, hash, action, author_kind, agent_id, task_id, commit_sha, proposal_id, created_at, content) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(id, n + 1, rel, hash, action, a.kind, a.agentId ?? null, a.taskId ?? null, a.commitSha ?? null, a.proposalId ?? null, Date.now(), content)
+      .prepare('INSERT INTO revisions (note_id, rev, path, hash, action, author_kind, author_name, agent_id, task_id, commit_sha, proposal_id, created_at, content) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, n + 1, rel, hash, action, a.kind, a.name ?? null, a.agentId ?? null, a.taskId ?? null, a.commitSha ?? null, a.proposalId ?? null, Date.now(), content)
   }
 
   private markDeleted(row: Row, author: Author): void {
@@ -633,6 +631,13 @@ export class Vault {
     return { total, notes: rows.map((r) => ({ path: r.path, title: r.title, mtime: r.mtime, tags: this.tagsOf(r.id) })) }
   }
 
+  /** The notes under `folder` as the last sync() left them in the index. Opening each file takes most of a second with hundreds of them. */
+  indexed(folder: string): { path: string; title: string; mtime: number; hash: string; frontmatter: Record<string, unknown>; body: string }[] {
+    const rows = this.db.prepare("SELECT n.path, n.title, n.mtime, n.hash, n.frontmatter, f.body FROM notes n JOIN notes_fts f ON f.rowid = n.id WHERE n.deleted = 0 AND n.path LIKE ? || '/%' ORDER BY n.path LIMIT 1000")
+      .all(folder) as { path: string; title: string; mtime: number; hash: string; frontmatter: string; body: string }[]
+    return rows.map((r) => ({ ...r, frontmatter: JSON.parse(r.frontmatter) as Record<string, unknown> }))
+  }
+
   /** Notes with a [[link]] that resolves to `t` (same rule as read()). */
   private backlinkRows(t: { id: number; name: string; key: string }, except?: number): { id: number; path: string; title: string }[] {
     return this.db
@@ -681,15 +686,37 @@ export class Vault {
     const rel = checkRel(relIn)
     const row = this.anyRow(rel)
     if (!row) throw new KnowledgeError(`no note at ${rel}`, 404)
-    const rows = this.db.prepare('SELECT rev, path, hash, action, author_kind, agent_id, task_id, commit_sha, proposal_id, created_at FROM revisions WHERE note_id = ? ORDER BY rev DESC').all(row.id) as Record<string, string | number | null>[]
+    const rows = this.db.prepare('SELECT rev, path, hash, action, author_kind, author_name, agent_id, task_id, commit_sha, proposal_id, created_at FROM revisions WHERE note_id = ? ORDER BY rev DESC').all(row.id) as Record<string, string | number | null>[]
     return rows.map((r) => ({
       rev: Number(r.rev),
       path: String(r.path),
       hash: r.hash === null ? null : String(r.hash),
       action: r.action as Action,
-      author: { kind: r.author_kind as AuthorKind, ...(r.agent_id ? { agentId: String(r.agent_id) } : {}), ...(r.task_id ? { taskId: String(r.task_id) } : {}), ...(r.commit_sha ? { commitSha: String(r.commit_sha) } : {}), ...(r.proposal_id ? { proposalId: Number(r.proposal_id) } : {}) },
+      author: { kind: r.author_kind as AuthorKind, ...(r.author_name ? { name: String(r.author_name) } : {}), ...(r.agent_id ? { agentId: String(r.agent_id) } : {}), ...(r.task_id ? { taskId: String(r.task_id) } : {}), ...(r.commit_sha ? { commitSha: String(r.commit_sha) } : {}), ...(r.proposal_id ? { proposalId: Number(r.proposal_id) } : {}) },
       createdAt: Number(r.created_at),
     }))
+  }
+
+  /** The history a member of a shared project reads: of a note that is there, and nothing from before it was deleted, unless the
+   *  owner brought that very note back. */
+  memberRevisions(relIn: unknown): Revision[] {
+    const rel = checkRel(relIn)
+    this.abs(rel)
+    this.refresh(rel)
+    this.mustLive(rel)
+    const all = this.revisions(rel)
+    const cut = all.findIndex((r, i) => r.action === 'delete' && all[i - 1]?.action !== 'rollback')
+    return cut < 0 ? all : all.slice(0, cut)
+  }
+
+  /** One version of it: not one that holds what looks like a password or key, which the owner may have taken out since. */
+  memberRevisionContent(relIn: unknown, rev: number): string {
+    if (!this.memberRevisions(relIn).some((r) => r.rev === rev)) throw new KnowledgeError(`no revision ${rev} of this note`, 404)
+    const text = this.revisionContent(relIn, rev)
+    // Looser than what refuses a save (DB_PASSWORD=…, "a senha é …"), line by line; the version that is live now they read anyway.
+    const live = sha(text) === this.mustLive(checkRel(relIn)).hash
+    if (!live && (findSecrets(text, checkRel(relIn)).length || text.split('\n').some((l) => pastedSecret(l) !== null))) throw new KnowledgeError('that version holds secret-looking text: only the owner sees it', 403, { code: 'brain_old_secret' })
+    return text
   }
 
   revisionContent(relIn: unknown, rev: number): string {
@@ -764,6 +791,7 @@ export class Vault {
       .prepare('INSERT INTO proposals (path, content, base_hash, agent_id, task_id, conversation_id, message_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(rel, input.content, (input.seen ? input.seen.get(rel) : live?.hash) ?? null, input.agentId, input.taskId ?? null, input.conversationId ?? null, input.messageId ?? null,
         input.summary?.trim().slice(0, 500) || null, Date.now()).lastInsertRowid
+    announceChange(path.basename(this.dir))
     return this.proposal(Number(id))
   }
 
@@ -817,11 +845,6 @@ export class Vault {
     return { proposal: this.proposal(id), note }
   }
 
-  /** Pending proposals waiting for the person (the count on the Propostas tab). */
-  pendingCount(): number {
-    return Number((this.db.prepare("SELECT count(*) AS n FROM proposals WHERE status = 'pending'").get() as { n: number }).n)
-  }
-
   // ---- attachments: images for notes and cards, under attachments/ (not notes: never indexed) ----
 
   /** Saves an image with a unique name; the type comes from its bytes and must match the name's extension. */
@@ -844,7 +867,7 @@ export class Vault {
     const dir = path.dirname(abs)
     if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new KnowledgeError('attachments folder is a link')
     fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(abs, bytes, { flag: 'wx' })
+    fs.writeFileSync(abs, bytes, { flag: 'wx', flush: true })
     return { path: rel }
   }
 
@@ -860,7 +883,11 @@ export class Vault {
     return { abs, ext: m[2] as ImageExt, size: st.size }
   }
 
-  readAttachment(relIn: unknown): { base64: string; mime: string } {
+  /** `member`: someone the project is shared with. A folder the owner linked elsewhere is theirs to look into, not a member's. */
+  readAttachment(relIn: unknown, member = false): { base64: string; mime: string } {
+    const dir = path.join(this.dir, 'attachments')
+    // Before the file is looked for: the answer never tells a member which names are in there.
+    if (member && fs.existsSync(dir) && !isInside(fs.realpathSync.native(dir), fs.realpathSync.native(this.dir))) throw new KnowledgeError('attachments folder is a link')
     const { abs, ext, size } = this.attachmentAbs(relIn)
     // A file put there outside the app can be any size: never load it whole (it stays deletable).
     if (size > MAX_ATTACHMENT) throw new KnowledgeError('image is larger than 5 MB', 413)
@@ -881,6 +908,7 @@ export class Vault {
   reject(id: number, reason?: unknown): KnowledgeProposal {
     this.pending(id)
     this.db.prepare("UPDATE proposals SET status = 'rejected', decided_at = ?, reason = ? WHERE id = ?").run(Date.now(), typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : null, id)
+    announceChange(path.basename(this.dir))
     return this.proposal(id)
   }
 

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import os from 'node:os'
 import test from 'node:test'
-import { forLog, hidePaths, redact } from './redact.js'
+import { forLog, hidePaths, redact, redactEvent } from './redact.js'
 
 test('redact: token formats and known exact values, deep, types kept', () => {
   const known = new Set(['meu-segredo-exato'])
@@ -32,9 +32,9 @@ test('redact: token formats and known exact values, deep, types kept', () => {
 
 test('forLog: stack lines without secrets, e-mails or the home folder', () => {
   const home = os.homedir()
-  const e = new Error(`falhou para ana.silva@empresa.com.br com sk-${'x'.repeat(20)} em ${home}${home.includes('\\') ? '\\' : '/'}proj`)
+  const e = new Error(`falhou para ana.silva@mail.example.com com sk-${'x'.repeat(20)} em ${home}${home.includes('\\') ? '\\' : '/'}proj`)
   const line = forLog(e)
-  assert.ok(!line.includes('ana.silva') && !line.includes('empresa.com.br'), line)
+  assert.ok(!line.includes('ana.silva') && !line.includes('mail.example.com'), line)
   assert.ok(!line.includes('sk-x'), line)
   assert.ok(!line.includes(home), line)
   assert.match(line, /<email>/)
@@ -51,4 +51,13 @@ test('hidePaths: folders by label, longest first, any separator form, never a lo
   const json = JSON.stringify({ file_path: 'C:\\Users\\ana\\proj\\a.ts' })
   assert.equal(hidePaths(`${win}\\a C:/Users/ana/proj/b ${json}`, { [win]: '.' }, ''), `.\\a ./b {"file_path":".\\\\a.ts"}`)
   assert.equal(hidePaths('nada aqui', {}, ''), 'nada aqui')
+})
+
+test("redactEvent: the address of a connector's link card stays whole, unless it carries a secret of ours", () => {
+  const url = 'https://auth.example.com/authorize?access_token=abcdefgh12345678&token=ghp_' + 'a'.repeat(36)
+  const card = (tool: string) => ({ t: 'request', detail: { tool, input: { url, message: 'ghp_' + 'a'.repeat(36) } } })
+  assert.notEqual(redact(url), url)
+  assert.deepEqual(redactEvent(card('connector_link'), new Set()).detail.input, { url, message: '<redacted>' })
+  assert.notEqual(redactEvent(card('connector_ask'), new Set()).detail.input.url, url)
+  assert.ok(!redactEvent(card('connector_link'), new Set(['abcdefgh12345678'])).detail.input.url.includes('abcdefgh12345678'))
 })

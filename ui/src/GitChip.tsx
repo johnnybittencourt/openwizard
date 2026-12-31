@@ -171,30 +171,24 @@ export function NextButton({ view, work, agent, onRun, testid, inline }: { view:
   )
 }
 
-/** The popover's rows. `show` picks them (the details card hides what the person turned off); the chip shows all. */
-export type GitParts = { environment: boolean; scripts: boolean; branch: boolean; gitActions: boolean; changes: boolean }
-const ALL_PARTS: GitParts = { environment: true, scripts: true, branch: true, gitActions: true, changes: true }
-export function Popover({ convId, entry, view, next, close, onOpenChanges, onOpenTerminal, onNewPr, show = ALL_PARTS }: { convId: string; entry: ConversationEntry; view: GitView | null
-  next: React.ReactNode; close(): void; onOpenChanges(scope: 'uncommitted'): void; onOpenTerminal?(name: string): void; onNewPr?(): void; show?: GitParts }) {
+/** The popover's rows. */
+export function Popover({ convId, entry, view, next, close, onOpenChanges, onOpenTerminal, onNewPr }: { convId: string; entry: ConversationEntry; view: GitView | null
+  next: React.ReactNode; close(): void; onOpenChanges(scope: 'uncommitted'): void; onOpenTerminal?(name: string): void; onNewPr?(): void }) {
   const t = useT()
   const [actions, setActions] = useState(false)
   const copy = (s: string, done: string) => void navigator.clipboard.writeText(s).then(() => toast({ text: done }), () => toast({ key: 'common.copyFailed' }))
   const folder = entry.worktree ? t('git.folderWorktree') : entry.projectId ? t('git.folderProject') : t('git.folder')
   const git = !!view && view.repo && !view.shadow
-  const worktree = entry.worktree
   return (
     <div className="git-pop" role="group" data-testid="git-popover" aria-label={t('git.menu')}>
-      {show.environment && (
-        <div className="git-row">
-          <FolderIcon size={14} />
-          <span className="git-row-text"><span>{folder}</span><code className="git-path" title={entry.cwd}>{entry.cwd}</code>
-            {worktree && show !== ALL_PARTS && <span className="git-muted">{t('td.fromBase', { base: worktree.base })}</span>}</span>
-          <button type="button" className="icon-btn" aria-label={t('panel.copyPath')} title={t('panel.copyPath')} onClick={() => copy(entry.cwd, t('common.pathCopied'))}>
-            <CopyIcon size={14} />
-          </button>
-        </div>
-      )}
-      {git && show.branch && (
+      <div className="git-row">
+        <FolderIcon size={14} />
+        <span className="git-row-text"><span>{folder}</span><code className="git-path" title={entry.cwd}>{entry.cwd}</code></span>
+        <button type="button" className="icon-btn" aria-label={t('panel.copyPath')} title={t('panel.copyPath')} onClick={() => copy(entry.cwd, t('common.pathCopied'))}>
+          <CopyIcon size={14} />
+        </button>
+      </div>
+      {git && (
         <div className="git-row">
           <GitBranchIcon size={14} />
           <span className="git-row-text"><code className="git-name" title={view.branch ?? ''}>{view.branch ?? t('git.detached')}</code></span>
@@ -205,24 +199,22 @@ export function Popover({ convId, entry, view, next, close, onOpenChanges, onOpe
           )}
         </div>
       )}
-      {git && show.gitActions && <div className="git-row git-row-next"><span className="git-row-text">{t('git.next')}</span>{next}</div>}
-      {git && show.gitActions && onNewPr && view.branch && view.upstream && !view.onDefault && !view.pr && (
+      {git && <div className="git-row git-row-next"><span className="git-row-text">{t('git.next')}</span>{next}</div>}
+      {git && onNewPr && view.branch && view.upstream && !view.onDefault && !view.pr && (
         <button type="button" className="git-row git-act" data-testid="pr-new" onClick={() => (onNewPr(), close())}>
           <span className="git-row-text">{t('pr.form.row')}</span><span className="git-chev" aria-hidden="true"><ChevronRightIcon size={14} /></span>
         </button>
       )}
-      {git && show.changes && (
+      {git && (
         <button type="button" className="git-row git-act" title={t('git.changesHint')} onClick={() => (onOpenChanges('uncommitted'), close())}>
           <span className="git-row-text">{t('git.changes')}</span><Nums added={view.added} removed={view.removed} />
         </button>
       )}
-      {show.scripts && (
-        <button type="button" className="git-row git-act" aria-expanded={actions} onClick={() => setActions(!actions)}>
-          <span className="git-row-text">{t('pact.title')}</span><span className="git-chev" aria-hidden="true"><ChevronRightIcon size={14} /></span>
-        </button>
-      )}
-      {show.scripts && actions && <Actions convId={convId} close={close} onOpenTerminal={onOpenTerminal} />}
-      {git && show.branch && view.pr && (
+      <button type="button" className="git-row git-act" aria-expanded={actions} onClick={() => setActions(!actions)}>
+        <span className="git-row-text">{t('pact.title')}</span><span className="git-chev" aria-hidden="true"><ChevronRightIcon size={14} /></span>
+      </button>
+      {actions && <Actions convId={convId} close={close} onOpenTerminal={onOpenTerminal} />}
+      {git && view.pr && (
         <button type="button" className="git-row git-act" data-testid="pr-open" onClick={() => (openPullTab(convId, view.pr!.url) || external(view.pr!.url), close())}>
           <span className="git-row-text">{t('pr.row', { n: view.pr.number })}</span>
           <span className="git-muted">{view.pr.state in { OPEN: 1, MERGED: 1, CLOSED: 1 } ? t(`pr.state.${view.pr.state}` as Key) : view.pr.state}</span>

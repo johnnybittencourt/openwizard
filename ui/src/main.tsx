@@ -18,7 +18,7 @@ initSettings() // device settings that change the look (fonts, chat width) too
 if (window.desktop?.platform) document.documentElement.dataset.platform = window.desktop.platform
 restoreSizes([
   '--side-w', '--panel-w', '--panel-diff-w', '--flow-insp-w',
-  '--panel-w-task', '--panel-w-files', '--panel-w-notes', '--panel-w-changes', '--panel-w-browser', '--panel-w-terminal', '--panel-w-pr', '--panel-w-tree',
+  '--panel-w-task', '--panel-w-files', '--panel-w-notes', '--panel-w-changes', '--panel-w-browser', '--panel-w-terminal', '--panel-w-pr',
 ]) // widths the person dragged
 
 createRoot(document.getElementById('root')!).render(

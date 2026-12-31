@@ -2,15 +2,18 @@
 // used at boot and while running. Never resends on its own: unsent -> queue, sent unconfirmed -> uncertain,
 // confirmed -> continue in the same session (anti-loop) or repeat once without acting twice.
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { BRAND } from '../shared/brand.js'
 import { format, type Lang } from '../shared/i18n/index.js'
 import type { Clock } from './clock.js'
-import { tx, type Db } from './db.js'
+import { sqliteCode, tx, type Db } from './db.js'
 import { crashed, failpoint, KV, MAX, MS, type Attention, type Caps, type Checkpoint, type Conversation, type Delivery, type DeliveryReason,
   type EventData, type Failure, type Lease, type LostWhy, type Message, type NoticeCode, type ProviderId, type Rewind, type Session,
   type Settings, type Turn, type TurnEndReason } from './model.js'
 import { redact } from './redact.js'
-import { ACTIVE, addDelivery, addMessage, attentionView, conv, cpView, cutTools, emit, many, memoSession, notice, one, patch, retireSession, rewindView,
+import { ACTIVE, addDelivery, addMessage, attentionView, conv, cpView, cutTools, emit, folderKey, HANDED, many, memoSession, notice, one, patch, retireSession, rewindView,
   run, setDelivery, setTurn, type W } from './rows.js'
 import { sweepUnsent } from './attachments.js'
 import { tell } from './say.js'
@@ -60,16 +63,16 @@ export function onLost(db: Db, turnId: string, why: LostWhy, ctx: LostCtx, stder
     else sent.push(d)
   }
 
-  // A "Guiar agora" restart that had to kill a CLI ignoring the interrupt: still a steer, never a cut turn to continue.
-  const steeredKill = why === 'killed' && t.end_reason === 'steered' && t.stop_requested_at === null
+  // A "Guiar agora" restart whose CLI ignored the interrupt, died on it or went with the app: still a steer, never a cut turn to continue.
+  const steered = t.end_reason === 'steered' && t.stop_requested_at === null
   // The turn's final state.
   let state: 'interrupted' | 'failed' = 'interrupted'
   let reason: TurnEndReason
   let failure: Failure | null = null
   if (!sent.length) reason = 'never_sent'
   else if (!t.acked_at || why === 'ack_timeout') reason = 'uncertain'
+  else if (steered) reason = 'steered'
   else if (why === 'boot') reason = 'cut'
-  else if (steeredKill) reason = 'steered'
   else if (why === 'killed' || t.stop_requested_at !== null) reason = 'killed'
   else {
     state = 'failed'
@@ -102,11 +105,18 @@ export function onLost(db: Db, turnId: string, why: LostWhy, ctx: LostCtx, stder
     for (const d of sent) uncertain(w, d)
     return { ...c, uncertain: 1 }
   }
-  if (steeredKill) {
+  if (steered) {
     for (const d of sent) setDelivery(w, d.id, { state: 'interrupted', reason: 'steered' })
     return c
   }
   return cutDecision(w, t, sent, asked.length > 0, ctx)
+}
+
+/** A routine step, a bot's request or a task: whoever waits follows this work, never the next message of the queue. */
+function awaited(db: Db, d: Delivery): boolean {
+  let head = d
+  for (let p; head.kind === 'continue' && (p = one<Delivery>(db, 'SELECT * FROM deliveries WHERE id = ?', head.parent_id)); ) head = p
+  return head.origin === 'routine' || head.sender_kind === 'agent' || !!one(db, `SELECT 1 FROM messages m WHERE m.id = ? AND ${HANDED}`, head.message_id)
 }
 
 function cutDecision(w: W, t: Turn, sent: Delivery[], hadAttention: boolean, ctx: LostCtx): LostCounts {
@@ -128,9 +138,9 @@ function cutDecision(w: W, t: Turn, sent: Delivery[], hadAttention: boolean, ctx
 
   const s = one<Session>(db, 'SELECT * FROM sessions WHERE id = ?', t.session_id)
   if (ctx.caps(t.provider)?.resume && s?.state === 'open' && s.started) {
-    const q = one<Delivery>(db, `SELECT * FROM deliveries WHERE lane = ? AND state = 'queued' AND kind <> 'compact'
+    const q = one<Delivery>(db, `SELECT * FROM deliveries WHERE lane = ? AND state = 'queued' AND kind <> 'compact' AND hold_reason IS NOT 'stopped'
       ORDER BY (sender_kind IN ('person','system')) DESC, front DESC, pos, rowid LIMIT 1`, t.lane)
-    if (q) { // the next delivery carries the note: zero extra calls
+    if (q && !awaited(db, sent[0]!)) { // the next delivery carries the note: zero extra calls
       end('cut')
       const note = [q.note, cutNote(t, settings.lang) || format(settings.lang, 'continue.cut')].filter(Boolean).join('\n').split('\n').slice(-MAX.cutNoteItems).join('\n')
       setDelivery(w, q.id, { note })
@@ -163,7 +173,8 @@ function cutDecision(w: W, t: Turn, sent: Delivery[], hadAttention: boolean, ctx
 // --- recover() -------------------------------------------------------------------------------------
 
 /** One transaction at boot, under the lease, before HTTP and the worker. */
-export function recover(db: Db, ctx: LostCtx & { prevClean: boolean }): EventData['engine.recovered'] {
+export function recover(db: Db, ctx: LostCtx & { prevClean: boolean
+  after?(cut: Turn[], rewinds: string[]): void /* the turns as they were, and the chats whose rewind was refused here; before the commit */ }): EventData['engine.recovered'] {
   return tx(db, () => {
     const w: W = { db, clock: ctx.clock, now: ctx.clock.now() }
     // a. Effects bound to a dead process never run again; a pending startTurn touched nothing and stays.
@@ -171,7 +182,8 @@ export function recover(db: Db, ctx: LostCtx & { prevClean: boolean }): EventDat
       OR (state = 'pending' AND kind <> 'startTurn')`, w.now)
     const out: EventData['engine.recovered'] = { ...zero(), attentionExpired: 0, effectsRetired: Number(retired.changes), clean: ctx.prevClean }
     // b. Every active turn.
-    for (const { id } of many<{ id: string }>(db, `SELECT id FROM turns WHERE state IN ${ACTIVE} ORDER BY created_at, rowid`)) {
+    const cut = many<Turn>(db, `SELECT * FROM turns WHERE state IN ${ACTIVE} ORDER BY created_at, rowid`)
+    for (const { id } of cut) {
       const n = onLost(db, id, 'boot', ctx)
       for (const k of Object.keys(n) as (keyof LostCounts)[]) out[k] += n[k]
     }
@@ -205,7 +217,8 @@ export function recover(db: Db, ctx: LostCtx & { prevClean: boolean }): EventDat
         cp: cpView(one<Checkpoint>(db, 'SELECT * FROM checkpoints WHERE turn_id = ?', c.turn_id)!) })
     }
     // A rewind still checking wrote nothing: refused. One restoring or undoing resumes in the rewinder (it holds the backup).
-    for (const r of many<Rewind>(db, `SELECT * FROM rewinds WHERE state = 'checking'`)) {
+    const refused = many<Rewind>(db, `SELECT * FROM rewinds WHERE state = 'checking'`)
+    for (const r of refused) {
       run(db, `UPDATE rewinds SET state = 'refused', error = ?, closed_at = ? WHERE batch_id = ?`, JSON.stringify({ code: 'interrupted' }),
         w.now, r.batch_id)
       emit(w, conv(r.conversation_id), 'rewind.changed', { conversationId: r.conversation_id,
@@ -216,8 +229,28 @@ export function recover(db: Db, ctx: LostCtx & { prevClean: boolean }): EventDat
       emit(w, 'engine', 'rest.changed', { rest: null, provider: r.provider, model: r.model })
     // g. Uploads never sent within a week.
     sweepUnsent(db, w.now)
+    ctx.after?.(cut, refused.map((r) => r.conversation_id))
     emit(w, 'engine', 'engine.recovered', out)
     return out
+  })
+}
+
+/** Boot: a chat without a project works in <chats folder>/<its id>. In a database restored from another computer (or profile) that is a
+ *  folder of the other one: here it is this one's own (runtime makes it when a turn starts). Without a restore, only when the old one is gone. */
+export function ownChatFolders(db: Db, chatsDir: string, restored: boolean): void {
+  const rows = many<Conversation>(db, 'SELECT * FROM conversations WHERE project_id IS NULL AND worktree IS NULL')
+  const split = (cwd: string) => /^(.+)[\\/]([\w-]+)$/.exec(cwd)
+  // Known by the chats that gave a folder its name; a fork works in the folder of the chat it came from.
+  const old = new Set(rows.flatMap((c) => { const m = split(c.cwd); return m && m[2] === c.id && folderKey(m[1]!) !== folderKey(chatsDir) ? [m[1]!] : [] }))
+  const moved = old.size ? rows.flatMap((c) => {
+    const m = split(c.cwd)
+    return m && old.has(m[1]!) && (restored || !fs.existsSync(c.cwd)) ? [{ id: c.id, cwd: path.join(chatsDir, m[2]!) }] : []
+  }) : []
+  if (moved.length) tx(db, () => {
+    for (const c of moved) {
+      patch(db, 'conversations', c.id, { cwd: c.cwd })
+      run(db, `UPDATE sessions SET state = 'retired', retired_reason = 'compact_handoff' WHERE conversation_id = ? AND state = 'open'`, c.id) // it knows the old folder
+    }
   })
 }
 
@@ -237,6 +270,48 @@ const alive = (pid: number) => {
   }
 }
 
+const heldBy = (l: Lease, clock: Clock) => clock.now() - l.heartbeatAt < MS.leaseStale && (l.pid === process.pid ? mine.has(l.runId) : alive(l.pid))
+const refused = () => new LeaseHeld(tell('engine.leaseHeld', { env: `${BRAND.envPrefix}_HOME` }))
+
+/** This data folder is ours until the returned call, or until the process dies: the system lets go of the lock by itself, so a crash leaves
+ *  nothing stale. It covers what the lease cannot, inside the database: the time before it opens, and one that cannot be read. */
+export function holdFolder(dataDir: string, clock: Clock): () => void {
+  const lock = new DatabaseSync(path.join(dataDir, 'engine.lock'))
+  try {
+    lock.exec('PRAGMA busy_timeout = 3000; BEGIN EXCLUSIVE') // the one before may still be closing
+  } catch (e) {
+    lock.close()
+    throw sqliteCode(e) === 5 /* BUSY */ ? refused() : e
+  }
+  let held = true
+  const letGo = () => {
+    if (held) lock.close()
+    held = false
+  }
+  // An engine from before this lock has only its lease.
+  const file = path.join(dataDir, 'engine.db')
+  let lease: Lease | null = null
+  try {
+    if (fs.existsSync(file)) {
+      const db = new DatabaseSync(file, { readOnly: true })
+      try {
+        db.exec('PRAGMA busy_timeout = 3000')
+        lease = json<Lease>((db.prepare('SELECT value FROM kv WHERE key = ?').get(KV.lease) as { value: string } | undefined)?.value ?? null)
+      } finally { db.close() }
+    }
+  } catch (e) {
+    if (sqliteCode(e) === 5) { // somebody is at work in it; anything else: damaged, or not made yet
+      letGo()
+      throw refused()
+    }
+  }
+  if (lease && !lease.clean && heldBy(lease, clock)) {
+    letGo()
+    throw refused()
+  }
+  return letGo
+}
+
 export function acquireLease(db: Db, clock: Clock): LeaseHandle {
   const runId = randomUUID()
   const read = () => json<Lease>(one<{ value: string }>(db, 'SELECT value FROM kv WHERE key = ?', KV.lease)?.value ?? null)
@@ -245,8 +320,7 @@ export function acquireLease(db: Db, clock: Clock): LeaseHandle {
   let prevClean = true
   tx(db, () => {
     const prev = read()
-    if (prev && clock.now() - prev.heartbeatAt < MS.leaseStale && (prev.pid === process.pid ? mine.has(prev.runId) : alive(prev.pid)))
-      throw new LeaseHeld(tell('engine.leaseHeld', { env: `${BRAND.envPrefix}_HOME` }))
+    if (prev && heldBy(prev, clock)) throw refused()
     prevClean = prev?.clean ?? true
     write({ runId, pid: process.pid, heartbeatAt: clock.now(), clean: false })
   })

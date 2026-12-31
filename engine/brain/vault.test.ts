@@ -545,3 +545,31 @@ test('live: an outside edit and an app write each announce the vault once, by sc
     off()
   }
 })
+
+test("a member's name stays in the history; an index of the app before this one gains it, and that app still opens it", () => {
+  const root = tmp()
+  const file = path.join(root, 'data', 'knowledge.sqlite')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  // The version number and the statement of the app before the names.
+  const before = (note: number, rev: number) => {
+    const db = new DatabaseSync(file)
+    assert.equal(migrate(db), 4)
+    if (note) db.prepare(`INSERT INTO revisions (note_id, rev, path, hash, action, author_kind, agent_id, task_id, commit_sha, proposal_id, created_at, content)
+      VALUES (?, ?, 'shared.md', 'h', 'edit', 'user', NULL, NULL, NULL, NULL, 1, NULL)`).run(note, rev)
+    db.close()
+  }
+  before(0, 0)
+  const dir = path.join(root, 'vault')
+  const v = new Vault(dir, file)
+  const made = v.create('shared.md', 'v1')
+  v.edit('shared.md', 'v2', made.hash, { kind: 'user', name: 'Maria' })
+  const id = (v.db.prepare("SELECT id FROM notes WHERE path = 'shared.md'").get() as { id: number }).id
+  v.close()
+  before(id, 3)
+  const again = new Vault(dir, file)
+  try {
+    assert.deepEqual(again.revisions('shared.md').map((r) => r.author), [{ kind: 'user' }, { kind: 'user', name: 'Maria' }, { kind: 'user' }])
+  } finally {
+    again.close()
+  }
+})

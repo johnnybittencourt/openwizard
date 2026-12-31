@@ -3,7 +3,7 @@
 import { BRAND } from './brand.js'
 import { isLanRelay, isRelayUrl, normalizeCode } from './relay.js'
 import { LOCAL_OWNER } from './team.js'
-import type { Level, ShareKind, ShareScope } from './views.js'
+import type { AttentionKind, Level, QuestionView, ShareKind, ShareScope } from './views.js'
 
 export const SHARE_SCOPES: readonly ShareScope[] = ['view', 'chat', 'team', 'run']
 export const INVITE_TTLS = { '1h': 3_600_000, '24h': 86_400_000, '7d': 604_800_000 } as const
@@ -62,11 +62,19 @@ export const guestMustWait = (g: { personId: string; scopes: readonly ShareScope
   kind: string | undefined, level: Level | undefined): boolean =>
   agentPeerPersonId !== g.personId && (kind !== 'question' || level !== 'ask' || !g.scopes.includes('run'))
 
+/** What guestMustWait goes by: a connector's form is asked like a question, but sending it lets the connector act, like an approval. */
+export const askKind = (a: { kind: AttentionKind; questions?: readonly QuestionView[] | null }): AttentionKind =>
+  a.questions?.some((q) => q.field) ? 'approval' : a.kind
+
 /** The owner of a team member as the Team page shows it: the person's name for a guest's AI, else the local person. */
 export const memberOwner = (peer: { name: string } | null | undefined): string => (peer ? peer.name : LOCAL_OWNER)
 
 /** A guest's own AIs may join a share that lets them write (their AIs answer them in it); a read-only share has no use for them. */
 export const peerAllowed = (scopes: readonly ShareScope[]): boolean => scopes.includes('chat')
+
+/** Second Brain and Kanban writes on the shared project: 'view' only reads; 'chat' or higher may create and edit (never delete). */
+export const brainWriteAllowed = (scopes: readonly ShareScope[]): boolean =>
+  scopes.some((s) => s === 'chat' || s === 'team' || s === 'run')
 
 /** The app's link scheme: `openwizard://join?code=<short code>` (through the relay) or `…?host=<host address>&code=<code>`
  *  (a host reached directly) opens the app on the join step. */

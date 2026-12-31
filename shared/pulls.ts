@@ -4,6 +4,8 @@ import { parsePatch, type DiffLine } from './chat/diff.js'
 
 export type PullState = 'open' | 'closed' | 'merged'
 export type PullReview = 'approved' | 'changes-requested' | 'review-required'
+/** How many times in a row a chat goes on by itself for its pull requests with no word from the person. */
+export const PR_WAKES = 5
 export type PullChecksState = 'passing' | 'failing' | 'pending'
 export type PullMergeability = 'mergeable' | 'conflicting' | 'unknown'
 export type MergeMethod = 'merge' | 'squash' | 'rebase'

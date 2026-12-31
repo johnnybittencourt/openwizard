@@ -7,7 +7,7 @@ import { EmptyState } from './EmptyState.js'
 import { getJson } from './engine.js'
 import { useT } from './i18n.js'
 import { ChartIcon, ProviderMark } from './icons.js'
-import { windowLabel } from './status.js'
+import { useReadUsage, windowLabel } from './status.js'
 import { PROVIDER_NAMES, useEngineState } from './store.js'
 import {
   buildPeriodColumns, enumeratePeriods, helperSpend, left, money, paceLeftPct, parseUsagePrefs, providersWithUsage, quotaRows,
@@ -43,7 +43,9 @@ export function Usage() {
       live = false
     }
   }, [days, reload])
-  const refresh = () => {
+  const [reading, read] = useReadUsage()
+  const refresh = async () => {
+    if (metric === 'limits') await read()
     setNow(Date.now())
     setReload((n) => n + 1)
   }
@@ -88,7 +90,7 @@ export function Usage() {
                 </button>
               ))}
             </div>
-            <button type="button" className="btn ghost" data-testid="use-refresh" onClick={refresh}>{t('use.refresh')}</button>
+            <button type="button" className="btn ghost" data-testid="use-refresh" disabled={reading} aria-busy={reading} onClick={() => void refresh()}>{t(reading ? 'usage.reading' : 'use.refresh')}</button>
           </div>
         </header>
         {metric === 'limits'

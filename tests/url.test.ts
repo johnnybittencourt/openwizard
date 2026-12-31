@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { toUrl } from '../shared/url.js'
+import { toUrl, webLink } from '../shared/url.js'
 
 test('address bar: localhost gets http, a domain gets https, full URLs stay, words are not URLs', () => {
   assert.equal(toUrl('localhost:5173'), 'http://localhost:5173')
@@ -45,4 +45,11 @@ test('browser: the private profile has an in-memory session, profiles are valida
   assert.equal(b.stepZoom(0.5, -1), 0.5)
   assert.deepEqual(['ERR_CONNECTION_REFUSED', 'ERR_NAME_NOT_RESOLVED', 'ERR_CERT_DATE_INVALID', 'ERR_PAGE_CRASHED', 'ERR_X'].map(b.loadErrorKind), ['refused', 'dns', 'cert', 'crashed', 'other'])
   assert.ok(b.validViewport(375, 667) && !b.validViewport(100, 667) && !b.validViewport(3840, 3840) && !b.validViewport(375.5, 667))
+})
+
+test("a connector's link: only a whole web address, with no user or password in it", () => {
+  assert.equal(webLink('https://auth.example.com/ok?state=1'), 'https://auth.example.com/ok?state=1')
+  assert.equal(webLink('http://localhost:3000/'), 'http://localhost:3000/')
+  for (const bad of ['javascript:alert(1)', 'file:///C:/x.exe', 'ms-settings:privacy', 'https://bank.com@evil.test/', 'example.com', '', null, `https://x.test/${'a'.repeat(4_000)}`])
+    assert.equal(webLink(bad), null, String(bad).slice(0, 40))
 })

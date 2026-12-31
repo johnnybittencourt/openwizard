@@ -8,7 +8,7 @@ import path from 'node:path'
 import type { Clock } from './clock.js'
 import { type Db, tx } from './db.js'
 import { type Attachment, type AttachmentView, attachLimit, isImageFile } from './model.js'
-import { attachmentView, getConv, insert, many, one, run } from './rows.js'
+import { attachmentView, folderKey, getConv, insert, many, one, patch, run, within } from './rows.js'
 import { HEADERS, json } from './server.js'
 
 export const SAFE_ID = /^[\w-]{1,64}$/
@@ -22,6 +22,18 @@ export function attachRoot(db: Db): string | null {
 export const attachDir = (db: Db, conversationId: string): string | undefined => {
   const root = attachRoot(db)
   return root && SAFE_ID.test(conversationId) ? path.join(root, conversationId) : undefined
+}
+
+/** The file of an attachment, once links are followed; null when it is gone, or is not in the attachments folder: a restored database may
+ *  say any path. realpathSync and not .native, which some virtual drives do not answer. */
+export function attachFile(db: Db, a: Pick<Attachment, 'path'>): string | null {
+  const root = attachRoot(db)
+  try {
+    const at = root && fs.realpathSync(a.path)
+    return at && within(at, fs.realpathSync(root)) && fs.statSync(at).isFile() ? at : null
+  } catch {
+    return null
+  }
 }
 
 /** A file name safe on every OS, or null when there is nothing sane to keep. */
@@ -99,16 +111,13 @@ export async function upload(db: Db, clock: Pick<Clock, 'now'>, req: http.Incomi
 export function download(db: Db, req: http.IncomingMessage, res: http.ServerResponse, id: string): void {
   const a = one<Attachment>(db, 'SELECT * FROM attachments WHERE id = ?', id)
   if (!a) return json(req, res, 404, { error: 'not_found' })
-  let st: fs.Stats
-  try {
-    st = fs.statSync(a.path)
-  } catch {
-    return json(req, res, 404, { error: 'missing' })
-  }
+  const file = attachFile(db, a)
+  const st = file && fs.statSync(file, { throwIfNoEntry: false })
+  if (!st) return json(req, res, 404, { error: 'missing' })
   res.writeHead(200, { ...HEADERS, 'Content-Security-Policy': 'sandbox', 'Content-Type': 'application/octet-stream',
     'Content-Length': st.size, 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(a.name)}` })
   if (req.method === 'HEAD') return void res.end()
-  fs.createReadStream(a.path).on('error', () => res.destroy()).pipe(res)
+  fs.createReadStream(file).on('error', () => res.destroy()).pipe(res)
 }
 
 /** A fork's copy of a sent file: its own folder under the new conversation, so either side can be deleted alone.
@@ -120,8 +129,9 @@ export function copyAttachmentFile(db: Db, a: Attachment, conversationId: string
   const id = randomUUID()
   const file = path.join(dir, id, a.name)
   fs.mkdirSync(path.dirname(file), { recursive: true })
+  const from = attachFile(db, a)
   try {
-    fs.copyFileSync(a.path, file, fs.constants.COPYFILE_EXCL)
+    if (from) fs.copyFileSync(from, file, fs.constants.COPYFILE_EXCL)
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
   }
@@ -131,14 +141,45 @@ export function copyAttachmentFile(db: Db, a: Attachment, conversationId: string
 /** Sent attachments of a conversation, newest first, each flagged when its file is gone. */
 export const sentAttachments = (db: Db, conversationId: string): AttachmentView[] =>
   many<Attachment>(db, `SELECT a.* FROM attachments a JOIN messages m ON m.id = a.message_id WHERE a.conversation_id = ?
-    AND m.deleted_batch IS NULL ORDER BY a.created_at DESC, a.rowid DESC`, conversationId).map((a) => attachmentView(a, !fs.existsSync(a.path)))
+    AND m.deleted_batch IS NULL ORDER BY a.created_at DESC, a.rowid DESC`, conversationId).map((a) => attachmentView(a, !attachFile(db, a)))
+
+/** Boot: every attachment's path is in this data folder. A database restored from another computer (or profile) names that one's; what
+ *  follows the attachments folder says where the file is here (its folder may be another row's: one sent again shares it). A path that
+ *  says nothing of the kind is emptied, so that no AI is told to open it: the file shows as gone. */
+export function ownAttachments(db: Db): void {
+  const root = attachRoot(db)
+  if (!root) return
+  const away = many<Pick<Attachment, 'id' | 'path'>>(db, `SELECT id, path FROM attachments WHERE path <> ''
+    AND (substr(path, 1, length(?)) <> ? OR instr(path, '..') > 0)`, root + path.sep, root + path.sep)
+  if (away.length) tx(db, () => {
+    for (const a of away) {
+      const [conv, dir, name] = a.path.split(/[\\/]/).slice(-3)
+      const ours = name && name !== '.' && name !== '..' && SAFE_ID.test(conv!) && SAFE_ID.test(dir!)
+      patch(db, 'attachments', a.id, { path: ours ? path.join(root, conv!, dir!, name) : '' })
+    }
+  })
+}
+
+/** An upload's own folder, <root>/<conversation>/<id>, when that is really where the path leads. */
+function uploadDir(root: string, file: string): string | null {
+  const rel = path.relative(root, path.dirname(path.resolve(file)))
+  if (rel.split(path.sep).length !== 2 || rel.startsWith('..') || path.isAbsolute(rel)) return null
+  try {
+    const dir = path.join(root, rel)
+    return folderKey(fs.realpathSync(dir)) === folderKey(path.join(fs.realpathSync(root), rel)) ? dir : null
+  } catch {
+    return null // gone already
+  }
+}
 
 /** Boot: uploads never sent within 7 days go (rows and files), drafts included; files sent with an answer stay. Call inside a tx. */
 export function sweepUnsent(db: Db, now: number): number {
   const old = many<Attachment>(db, 'SELECT * FROM attachments WHERE message_id IS NULL AND attention_id IS NULL AND created_at < ?',
     now - UNSENT_TTL)
   for (const a of old) {
-    fs.rmSync(path.dirname(a.path), { recursive: true, force: true })
+    const root = attachRoot(db)
+    const dir = root && uploadDir(root, a.path)
+    if (dir) fs.rmSync(dir, { recursive: true, force: true })
     run(db, 'DELETE FROM attachments WHERE id = ?', a.id)
   }
   return old.length

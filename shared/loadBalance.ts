@@ -1,5 +1,8 @@
 // "Balanceamento de carga" across a provider's logins: a new conversation starts on the login with the most free plan usage,
 // weighted by each login's preference. Pure; the engine feeds it the limits it already reads.
+import { liveWindows } from './usage.js'
+import type { LimitWindow, ProviderId } from './views.js'
+
 export const LOAD_WEIGHTS = [100, 50, 25, 0] as const // Preferir, Normal, Menos vezes, Só manual
 export type LoadCandidate = { id: string /* account id; '' = the CLI's default login */; weight: number; usedPercent: number | null }
 
@@ -14,6 +17,7 @@ export function chooseLogin(candidates: readonly LoadCandidate[]): string | null
   return best
 }
 
-/** The share of the plan used: its most used window. */
-export const usedOf = (windows: readonly { usedPercent: number }[] | undefined): number | null =>
-  windows?.length ? Math.max(...windows.map((w) => w.usedPercent)) : null
+/** The share of the plan used: its most used window that has not reset yet. Antigravity's named groups are allowances apart from
+ *  Gemini's: a used-up one does not stop the login. */
+export const usedOf = (provider: ProviderId, windows: readonly LimitWindow[] | undefined, now = Date.now()): number | null =>
+  windows?.length ? Math.max(0, ...liveWindows(windows, now).filter((w) => provider !== 'antigravity' || !w.label).map((w) => w.usedPercent)) : null

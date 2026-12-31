@@ -209,15 +209,6 @@ test('live browser LRU cap keeps at most 4 and evicts least recently used', () =
   assert.deepEqual(P.pruneLiveBrowsers(live, new Set(['b3', 'b1'])), ['b3', 'b1'])
 })
 
-test('newPorts ignores ports in initial or retry baseline, returns truly new ports, and handles empty lists', () => {
-  assert.deepEqual(P.newPorts([3000], [], [3000]), [])
-  assert.deepEqual(P.newPorts([], [5173], [5173]), [])
-  assert.deepEqual(P.newPorts([3000], [5173], [3000, 5173, 8080]), [8080])
-  assert.deepEqual(P.newPorts([], [], []), [])
-  assert.deepEqual(P.newPorts([], [], [3000, 5173]), [3000, 5173])
-  assert.deepEqual(P.newPorts([3000], [5173], []), [])
-})
-
 test('agentOpen, agentFocus and agentClose honour rev so human choices always win', () => {
   const s0 = P.initial()
   const opened = P.agentOpen(s0, 'notes', 0)

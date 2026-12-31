@@ -125,6 +125,25 @@ test('signed update: the shell checks the feed before the download and the file 
   assert.equal(refusals.at(-1), 'no_key')
 })
 
+test('signed update: one ready to install is not replaced by a newer one on its way, until it is installed or found bad', async (t) => {
+  const r = await release(t)
+  await signRelease(r.out, r.key.file, r.keys)
+  const info = r.feed()
+  const file = path.join(r.out, 'latest.yml', info.files[0].url)
+  const newer = await release(t, '1.3.0')
+  await signRelease(newer.out, newer.key.file, newer.keys)
+  const updater = { installerPath: file }
+  const guard = guardUpdater(updater, { keys: [...r.keys, ...newer.keys], current: '1.1.0', platform: 'win32', refused: () => {} })
+  assert.equal(guard.available(info), true)
+  assert.equal(guard.available(newer.feed()), true, 'still downloading: the newer one may take over')
+  assert.equal(await guard.downloaded({ version: '1.2.0', downloadedFile: file }), true)
+  assert.equal(guard.available(newer.feed()), false, 'its download would delete the file "Restart" installs')
+  assert.equal(await guard.install('1.2.0'), true)
+  fs.appendFileSync(file, 'x')
+  assert.equal(await guard.install('1.2.0'), false)
+  assert.equal(guard.available(newer.feed()), true, 'nothing good is waiting any more')
+})
+
 test('signed update: the shell has no other way to download or install, and every refusal has a text in both languages', () => {
   const main = fs.readFileSync(path.join(root, 'desktop', 'main.cjs'), 'utf8')
   assert.equal(main.match(/downloadUpdate\(/g)?.length, 1)

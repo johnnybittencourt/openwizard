@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { backupAtStart, backupIfDue, backupRoot, createBackup, freshBackup, listBackups, pendingRestore, stageRestore, writeBackupSettings, replaceDamaged } from './backup.js'
+import { backupAtStart, backupIfDue, backupRoot, createBackup, freshBackup, listBackups, pendingRestore, stageRestore, writeBackupSettings, replaceDamaged, roomFor } from './backup.js'
 
 test('backup: a copy leaves keys, logins and the database\'s secrets out; a staged restore applies at the next start after a safety copy; old copies are pruned', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-'))
@@ -19,7 +19,9 @@ test('backup: a copy leaves keys, logins and the database\'s secrets out; a stag
     // Secrets that live in the database (relay identity and invites, links into others' shares, webhooks): never in a copy.
     db.exec(`CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE peer_links (id TEXT PRIMARY KEY, token TEXT NOT NULL);
       CREATE TABLE joined_shares (id TEXT PRIMARY KEY, session TEXT NOT NULL); CREATE TABLE routines (id TEXT PRIMARY KEY, webhook_token TEXT, notify TEXT);
-      INSERT INTO kv VALUES ('relay.identity', 'identidade-relay-secreta'), ('relay.invite:ab', 'convite-relay-secreto'), ('settings', '{"lang":"pt-BR"}');
+      INSERT INTO kv VALUES ('relay.identity', 'identidade-relay-secreta'), ('relay.invite:ab', 'convite-relay-secreto'), ('joined.left:j1', 'sessao-anterior-1234'), ('keys.removed', '["velha"]'), ('settings', '{"lang":"pt-BR"}'),
+        ('routine.check:r1', '{"command":"velho"}'), ('routine.check:r2', '{"command":"so na copia"}'), ('pr.watch:c1', 'velho'), ('pr.watch:c2', 'so na copia');
+      CREATE TABLE conversations (id TEXT PRIMARY KEY); INSERT INTO conversations VALUES ('c1'), ('c2');
       INSERT INTO peer_links VALUES ('l1', 'link-secreto-1234'); INSERT INTO joined_shares VALUES ('j1', 'sessao-secreta-1234');
       INSERT INTO routines VALUES ('r1', 'webhook-secreto-1234', '{"url":"https://hooks.exemplo.invalid/segredo"}')`)
     // Who has access: these three are taken away after the copy; 'novo' joins after it, 'velho' is forgotten here meanwhile.
@@ -29,7 +31,7 @@ test('backup: a copy leaves keys, logins and the database\'s secrets out; a stag
       INSERT INTO devices VALUES ('fica', NULL), ('sai', NULL), ('velho', NULL); INSERT INTO shares VALUES ('fica', '["view","run"]', NULL), ('sai', '["view"]', NULL);
       INSERT INTO share_people VALUES ('fica', 'h1', NULL, NULL), ('sai', 'h2', 'c2', NULL); INSERT INTO agents VALUES ('ia', 'sai', NULL), ('minha', NULL, NULL);
       INSERT INTO pairing_codes VALUES ('p', NULL); INSERT INTO share_invites VALUES ('i', NULL)`)
-    const SECRETS = ['identidade-relay-secreta', 'convite-relay-secreto', 'link-secreto-1234', 'sessao-secreta-1234', 'webhook-secreto-1234', 'hooks.exemplo.invalid']
+    const SECRETS = ['identidade-relay-secreta', 'convite-relay-secreto', 'link-secreto-1234', 'sessao-secreta-1234', 'sessao-anterior-1234', 'keys.removed', 'webhook-secreto-1234', 'hooks.exemplo.invalid']
     fs.writeFileSync(path.join(src.data, 'keys.json'), '{"x":"sk-segredo"}')
     fs.writeFileSync(path.join(src.data, 'accounts', 'a1', 'cred.json'), 'login')
     fs.writeFileSync(path.join(src.brain, 'memoria.md'), 'versão 1')
@@ -51,7 +53,7 @@ test('backup: a copy leaves keys, logins and the database\'s secrets out; a stag
     assert.ok(copied.includes('pt-BR'), 'the rest of the database is all there')
 
     // Things change; the restore waits for the next start.
-    db.exec("UPDATE t SET v = 'depois'; UPDATE peer_links SET token = 'link-novo-1234'")
+    db.exec("UPDATE t SET v = 'depois'; UPDATE peer_links SET token = 'link-novo-1234'; UPDATE kv SET value = '{\"command\":\"novo\"}' WHERE key = 'routine.check:r1'; DELETE FROM kv WHERE key = 'routine.check:r2'; UPDATE kv SET value = 'novo' WHERE key = 'pr.watch:c1'; DELETE FROM kv WHERE key = 'pr.watch:c2'")
     db.exec(`UPDATE devices SET revoked_at = 5 WHERE id = 'sai'; UPDATE shares SET revoked_at = 5 WHERE id = 'sai'; UPDATE shares SET scopes = '["view"]' WHERE id = 'fica';
       UPDATE share_people SET revoked_at = 5, peer_hash = NULL WHERE id = 'sai'; DELETE FROM devices WHERE id = 'velho'`)
     db.close()
@@ -68,6 +70,7 @@ test('backup: a copy leaves keys, logins and the database\'s secrets out; a stag
     assert.deepEqual(one(`SELECT value FROM kv WHERE key = 'relay.identity'`), ['identidade-relay-secreta'], 'this machine\'s secrets go back in')
     assert.deepEqual(one(`SELECT token FROM peer_links WHERE id = 'l1'`), ['link-novo-1234'], 'as they are now, not as copied')
     assert.deepEqual(one(`SELECT session FROM joined_shares WHERE id = 'j1'`), ['sessao-secreta-1234'])
+    assert.deepEqual([one(`SELECT value FROM kv WHERE key = 'joined.left:j1'`), one(`SELECT value FROM kv WHERE key = 'keys.removed'`)], [['sessao-anterior-1234'], ['["velha"]']])
     assert.deepEqual(one(`SELECT webhook_token, notify FROM routines WHERE id = 'r1'`), ['webhook-secreto-1234', '{"url":"https://hooks.exemplo.invalid/segredo"}'])
     // An old copy gives nobody their access back, nor a wider one.
     const all = (db: DatabaseSync, q: string) => db.prepare(q).all().map((r) => Object.values(r))
@@ -76,6 +79,10 @@ test('backup: a copy leaves keys, logins and the database\'s secrets out; a stag
     assert.deepEqual(all(back, 'SELECT id, peer_hash, peer_code_hash, revoked_at FROM share_people ORDER BY id'), [['fica', 'h1', null, null], ['sai', null, null, 5]])
     assert.deepEqual(all(back, `SELECT id FROM agents WHERE archived_at IS NOT NULL`), [['ia']])
     assert.deepEqual([...all(back, 'SELECT used_at FROM pairing_codes'), ...all(back, 'SELECT used_at FROM share_invites')], [[at(2).getTime()], [at(2).getTime()]])
+    // Commands that run alone: this machine's own as they are now; one only the copy has waits for the person.
+    const checks = (db: DatabaseSync) => all(db, `SELECT json_extract(value, '$.command'), json_extract(value, '$.off') FROM kv WHERE key LIKE 'routine.check:%' ORDER BY key`)
+    assert.deepEqual(checks(back), [['novo', null], ['so na copia', at(2).getTime()]])
+    assert.deepEqual(all(back, `SELECT key, value FROM kv WHERE key LIKE 'pr.watch:%'`), [['pr.watch:c1', 'novo']], 'a chat wakes by its pull request only as it does here')
     back.close()
     // On a new computer nobody is in: it never gave anyone access.
     const other = path.join(dir, 'outro-pc')
@@ -85,6 +92,7 @@ test('backup: a copy leaves keys, logins and the database\'s secrets out; a stag
     await backupAtStart({ src: { data: other, brain: path.join(dir, 'outro-brain') }, dataDir: other, appVersion: '1.0.0', now: at(2) })
     const moved = new DatabaseSync(path.join(other, 'engine.db'))
     for (const table of ['devices', 'shares', 'share_people']) assert.deepEqual(all(moved, `SELECT id FROM ${table} WHERE revoked_at IS NULL`), [], table)
+    assert.deepEqual(checks(moved).map((r) => r[1]), [at(2).getTime(), at(2).getTime()], 'no command of a copy runs alone on another computer')
     moved.close()
     assert.equal(fs.readFileSync(path.join(src.brain, 'memoria.md'), 'utf8'), 'versão 1')
     assert.equal(fs.readFileSync(path.join(src.data, 'keys.json'), 'utf8'), '{"x":"sk-segredo"}', 'keys stay')
@@ -248,6 +256,41 @@ test('a restore that fails changes nothing, wherever it fails; it is tried once'
   }
 })
 
+test('a restore brings no link: what a copy edited by hand points at outside stays outside', async (t) => {
+  const h = await home(t)
+  const inside = path.join(h.src.data, 'attachments', 'fora')
+  fs.symlinkSync(h.src.brain, path.join(h.root, h.copy.name, 'data', 'attachments', 'fora'), 'junction')
+  stageRestore(h.src.data, h.root, h.copy.name)
+  assert.deepEqual(await h.start(2), { restored: h.copy.name })
+  assert.deepEqual([h.now(), fs.lstatSync(inside, { throwIfNoEntry: false })], [['antes', 'eu', 'wh', 'antes', 'antes'], undefined])
+})
+
+test('a file named like a database that is not one (Windows leaves Thumbs.db in folders) is copied as it is, and comes back', async (t) => {
+  const h = await home(t)
+  const files = [path.join(h.src.brain, 'Thumbs.db'), path.join(h.src.data, 'attachments', 'senhas.sqlite')]
+  for (const f of files) fs.writeFileSync(f, 'not a database, or one with a password')
+  const b = await createBackup({ src: h.src, root: h.root, appVersion: '1', reason: 'manual', now: h.at(3), keep: 7 })
+  for (const f of files) fs.rmSync(f)
+  stageRestore(h.src.data, h.root, b.name)
+  assert.deepEqual(await h.start(4), { restored: b.name })
+  assert.deepEqual(files.map((f) => fs.readFileSync(f, 'utf8')), files.map(() => 'not a database, or one with a password'))
+})
+
+test('two copies asked for at once into one folder take turns, and both are whole; one that fails holds nobody', async (t) => {
+  const h = await home(t)
+  const make = (s: number, root = h.root) => createBackup({ src: h.src, root, appVersion: '1', reason: 'manual', now: h.at(s), keep: 7 })
+  const whole = (name: string) => ['data/engine.db', 'data/attachments/a.txt', 'brain/nota.md', 'backup.json'].every((f) => fs.existsSync(path.join(h.root, name, f)))
+  const made = await Promise.all([make(5), make(5)])
+  assert.deepEqual(made.map((b) => whole(b.name)), [true, true])
+  const { copyFile } = fs.promises
+  let n = 0
+  const m = t.mock.method(fs.promises, 'copyFile', (a: string, b: string) => (n++ ? copyFile(a, b) : Promise.reject(new Error('cut'))))
+  const [cut, next] = await Promise.allSettled([make(6), make(7)])
+  m.mock.restore()
+  assert.deepEqual([cut.status, next.status], ['rejected', 'fulfilled'])
+  assert.deepEqual(fs.readdirSync(h.root).filter((f) => f.startsWith('.')), [])
+})
+
 test('the power goes in the middle of a restore: the next start puts all back and does it whole', async (t) => {
   const h = await home(t)
   stageRestore(h.src.data, h.root, h.copy.name)
@@ -402,4 +445,6 @@ test('little room beside the live data: no copy is begun, and it says the disk i
   await assert.rejects(h.make(), { code: 'ENOSPC' })
   assert.deepEqual(h.left(), [])
   assert.equal(h.db.prepare('SELECT count(*) n FROM kv').get()!.n, 2)
+  // Both copies are made on the live data's drive only when the backup folder is there too.
+  assert.deepEqual([roomFor(4e9, true), roomFor(4e9, false), roomFor(1e6, false)], [8e9, 4e9 + 256 * 1024 ** 2, 2e6])
 })

@@ -508,7 +508,7 @@ test("a guest's request opens codex without the servers and apps of the owner's 
     ].map((l) => JSON.stringify(l)).join('\n') + '\n')
     return file
   }
-  const read = { result: { config: { mcp_servers: { notion: { command: 'x' }, openwizard: { command: 'y' } } } } }
+  const read = { result: { config: { mcp_servers: { notion: { command: 'x' }, 'my.srv': { command: 'x' }, openwizard: { command: 'y' } } } } }
   try {
     for (const [method, o] of [['thread/start', {}], ['thread/resume', { started: true, nativeId: 'th1' }]] as const) {
       const c = setup(script(`${method.slice(7)}.jsonl`, read, method), { guest: true, mcp, ...o })
@@ -516,7 +516,9 @@ test("a guest's request opens codex without the servers and apps of the owner's 
       const sent = c.inlog().filter((e) => e.kind === 'in').map((e) => JSON.parse((e as { line: string }).line))
       await c.done(s)
       assert.deepEqual(sent.find((m) => m.method === method).params.config, { 'features.apps': false, 'features.plugins': false,
-        'mcp_servers.notion.enabled': false, 'mcp_servers.openwizard': { url: 'http://127.0.0.1:1/api/mcp', http_headers: {} } })
+        // One table: codex splits a dotted key on every dot, so a server called "my.srv" has no key of its own.
+        mcp_servers: { notion: { enabled: false }, 'my.srv': { enabled: false }, openwizard: { url: 'http://127.0.0.1:1/api/mcp', http_headers: {} } } })
+      assert.equal(path.basename(sent.find((m) => m.method === 'config/read').params.cwd), path.basename(c.opts.cwd), "the folder's own servers are listed too")
     }
     const c = setup(script('old.jsonl', { error: { code: -32601, message: 'no method' } }, 'thread/start'), { guest: true, mcp })
     await assert.rejects(c.open())
@@ -595,6 +597,44 @@ test('mcpServer/elicitation/request in ask mode raises an approval card and repl
   }
 })
 
+test('a connector\'s link and form reach the person at every level; the address opens nothing by itself, a bad one is declined', async () => {
+  const dir = tempDir('codex-link-')
+  const ev = (d: 'in' | 'out', m: object) => ({ dir: d, dt: 0, line: JSON.stringify(m) })
+  const elicit = (id: number, more: object) => ev('out', { id, method: 'mcpServer/elicitation/request', params: { threadId: 'th1', turnId: 'tu1', serverName: 'agenda', _meta: null, message: 'Entre', ...more } })
+  const file = path.join(dir, 'link.jsonl')
+  fs.writeFileSync(file, [
+    { kind: 'header', cli: 'codex', cliVersion: 'test', model: 'm', recordedAt: '2026-01-01', transport: 'stdio', args: ['app-server'], scenario: 'script', notes: 'synthetic' },
+    ev('in', { id: 1, method: 'initialize' }), ev('out', { id: 1, result: {} }), ev('in', { method: 'initialized' }),
+    ev('in', { id: 2, method: 'model/list' }), ev('out', { id: 2, result: { data: [] } }),
+    ev('in', { id: 3, method: 'thread/start' }), ev('out', { id: 3, result: { thread: { id: 'th1' } } }),
+    ev('in', { id: 4, method: 'turn/start' }), ev('out', { id: 4, result: { turn: { id: 'tu1' } } }),
+    elicit(10, { mode: 'url', elicitationId: 'e1', url: 'file:///C:/x' }), ev('in', { id: 10, result: {} }),
+    elicit(11, { mode: 'url', elicitationId: 'e2', url: 'https://agenda.example/entrar?state=1' }), ev('in', { id: 11, result: {} }),
+    elicit(12, { mode: 'form', requestedSchema: { type: 'object', properties: { dia: { type: 'integer' } }, required: ['dia'] } }), ev('in', { id: 12, result: {} }),
+    ev('out', { method: 'turn/completed', params: { threadId: 'th1', turn: { id: 'tu1', status: 'completed', error: null } } }),
+    { dir: 'in', dt: 0, eof: true }, { kind: 'exit', code: 0, signal: null },
+  ].map((l) => JSON.stringify(l)).join('\n') + '\n')
+  const c = setup(file, { level: 'full' })
+  const s = await c.open()
+  try {
+    await s.send(turn('full'))
+    const link = (await c.until((e) => e.t === 'request')) as Extract<ProviderEvent, { t: 'request' }>
+    const d = link.detail as { tool: string; input: { url: string } }
+    assert.deepEqual([link.id, link.kind, d.tool, d.input.url], ['11', 'approval', 'connector_link', 'https://agenda.example/entrar?state=1'])
+    await s.answer(link.id, { allow: true })
+    const form = (await c.until((e) => e.t === 'request' && e.id === '12')) as Extract<ProviderEvent, { t: 'request' }>
+    assert.deepEqual([form.kind, form.questions?.[0]?.field, form.questions?.[0]?.required], ['question', 'integer', true])
+    await s.answer(form.id, { allow: true, answers: [{ id: '0', choices: [], text: '7' }] })
+    await c.until(ended)
+    const sent = c.inlog().filter((e) => e.kind === 'in').map((e) => JSON.parse((e as { line: string }).line))
+    assert.deepEqual([10, 11, 12].map((id) => sent.find((m) => m.id === id && !m.method).result), [{ action: 'decline', content: null, _meta: null },
+      { action: 'accept', content: null, _meta: null }, { action: 'accept', content: { dia: 7 }, _meta: null }])
+  } finally {
+    await c.done(s)
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
 test('codexElicitationTool extracts the real tool name from structured fields or the prompt message', () => {
   assert.equal(codexElicitationTool({ serverName: 'openwizard', message: 'Allow the openwizard MCP server to run tool "workspace_state"?' }), 'workspace_state')
   assert.equal(codexElicitationTool({ serverName: 'openwizard', message: 'Allow openwizard to run tool_search?' }), 'tool_search')
@@ -651,4 +691,20 @@ test('codex: unread steer on Stop emits steerRefused; retry mid-draft emits retr
     await c.done(s)
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
+})
+
+test('the plan numbers are asked on the same connection in the middle of a turn, which goes on', async () => {
+  const c = setup('codex-turn', { bin: { command: process.execPath, args: ['-e', `require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => {
+    const m = JSON.parse(l), out = (o) => console.log(JSON.stringify(o)), answer = (result) => out({ id: m.id, result })
+    if (m.method === 'thread/start') answer({ thread: { id: 't' } })
+    else if (m.method === 'turn/start') answer({ turn: { id: 'u' } })
+    else if (m.method === 'account/rateLimits/read') { answer({ rateLimits: { primary: { usedPercent: 7 } }, params: m.params }); out({ method: 'turn/completed', params: { threadId: 't', turn: { id: 'u', status: 'completed' } } }) }
+    else if (m.id) answer({ data: [] }) })`, '--'] } })
+  const s = await c.open()
+  await s.send(turn())
+  await c.until((e) => e.t === 'ack')
+  assert.deepEqual(await s.usage!(), { rateLimits: { primary: { usedPercent: 7 } }, params: null })
+  await c.until(ended)
+  assert.deepEqual(c.kinds(), ['session', 'ack', 'end'])
+  await c.done(s)
 })

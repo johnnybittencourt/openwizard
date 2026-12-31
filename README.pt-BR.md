@@ -84,6 +84,8 @@ Você precisa de uma conta em pelo menos uma delas. Também dá para conectar um
 </tr>
 </table>
 
+Também funciona com Kiro, Qwen Code, Goose, Auggie e Droid.
+
 ## Comece em três passos
 
 1. **Instale.** Baixe o app para [Windows](https://downloads.openwizard.site/OpenWizard-1.1.3-x64.exe?from=github) ou macOS ([Apple Silicon](https://downloads.openwizard.site/OpenWizard-1.1.3-arm64.dmg?from=github) ou [Intel](https://downloads.openwizard.site/OpenWizard-1.1.3-x64.dmg?from=github)) e abra.

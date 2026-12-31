@@ -1,6 +1,7 @@
 // The engine over HTTP: token, fetch, the event stream, commands and downloads. State lives in store.ts.
 import { useSyncExternalStore } from 'react'
 import { untilAnswered, waitsFor } from '../../shared/once.js'
+import { onSilence } from '../../shared/silence.js'
 import type { AnyEvent } from '../../shared/views.js'
 
 export type { ProviderId, ProviderStatus, RestView, StateView } from '../../shared/views.js'
@@ -95,19 +96,24 @@ export type Stream = { close(): void; now(): void /* reconnect without waiting *
 /** The engine's event stream, read with fetch (EventSource cannot send the token). Reconnects with Last-Event-ID; a 401 ends it.
  * onOpen(resumed): resumed = the server continues after the last event this page saw. */
 export function listen(h: { onOpen(resumed: boolean): void; onEvent(e: StreamEvent): void; onDown(): void }): Stream {
-  const ac = new AbortController()
+  let ended = false
+  let ac = new AbortController() // of this try
   let last: number | null = null
   let wake = () => {}
   void (async () => {
-    while (!ac.signal.aborted) {
+    while (!ended) {
+      const mine = ac = new AbortController()
+      const quiet = onSilence(() => mine.abort()) // the engine pings: silence is a dead connection
       try {
         const r = await api('/api/events', { signal: ac.signal, headers: last === null ? {} : { 'last-event-id': String(last) } })
         if (r.status === 401) return // ponytail: a token from an earlier launch; the new URL (or desktop reload) brings a fresh one
         if (r.ok && r.body) {
+          quiet.heard()
           h.onOpen(last !== null)
           const reader = r.body.pipeThrough(new TextDecoderStream()).getReader()
           let buf = ''
           for (let c = await reader.read(); !c.done; c = await reader.read()) {
+            quiet.heard()
             buf += c.value
             for (let i = buf.indexOf('\n\n'); i >= 0; i = buf.indexOf('\n\n')) {
               const frame = buf.slice(0, i)
@@ -125,8 +131,10 @@ export function listen(h: { onOpen(resumed: boolean): void; onEvent(e: StreamEve
         }
       } catch {
         // engine away or aborted: retry below, unless closed
+      } finally {
+        quiet.stop()
       }
-      if (ac.signal.aborted) return
+      if (ended) return
       h.onDown()
       await new Promise<void>((ok) => {
         const t = setTimeout(ok, 2000)
@@ -134,7 +142,7 @@ export function listen(h: { onOpen(resumed: boolean): void; onEvent(e: StreamEve
       })
     }
   })()
-  return { close: () => ac.abort(), now: () => wake() }
+  return { close: () => ((ended = true), ac.abort()), now: () => wake() }
 }
 
 /** An SSE event as the reducer reads it: the server sends the whole decoded event as data. */

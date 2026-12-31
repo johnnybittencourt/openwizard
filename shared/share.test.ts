@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { cleanGuestName, guestNeed, guestRunsNow, INVITE_TTLS, inviteAppLink, isInviteTtl, lanInviteLink, memberOwner, normalizeScopes, parseInvite, peerAllowed, relayAppLink, shareCovers } from './share.js'
+import { brainWriteAllowed, cleanGuestName, guestNeed, guestRunsNow, INVITE_TTLS, inviteAppLink, isInviteTtl, lanInviteLink, memberOwner, normalizeScopes, parseInvite, peerAllowed, relayAppLink, shareCovers } from './share.js'
 import { guestMessage, guestMessageText } from './guestMessage.js'
 import { previewOf } from './views.js'
 import { base32, formatCode, isLanIp, isLanRelay, isRelayBase, isRelayUrl, normalizeCode, parseRelayBase, relayBase, roomOfCode } from './relay.js'
@@ -66,6 +66,8 @@ test('scopes: canonical order, view always in, unknown ones refuse the whole lis
   assert.deepEqual(normalizeScopes(['team', 'team']), ['view', 'team'])
   assert.equal(normalizeScopes(['admin']), null)
   assert.equal(normalizeScopes('view'), null)
+  assert.ok(!brainWriteAllowed([]) && !brainWriteAllowed(['view']))
+  assert.ok(brainWriteAllowed(['view', 'chat']) && brainWriteAllowed(['view', 'team']) && brainWriteAllowed(['view', 'run']))
 })
 
 test('invite expiry: 24 h like the production guest links, plus 1 h and 7 d', () => {

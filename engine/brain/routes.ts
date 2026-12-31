@@ -1,14 +1,16 @@
 // Segundo Cérebro over the local API: one vault per project ('geral' = chats without a project). Notes are Markdown
 // files next to the chats folder (Obsidian can open them); the index lives in the data dir.
 import { HttpError, type Route, type RouteCtx } from '../api.js'
-import { type BrainTask, type CardStatus, cardFromNote, cardShortId, COLUMNS, descriptionOf, movedCardText, newCardPath, orderForDrop, serializeCard, type Card } from '../../shared/kanban.js'
+import { type BrainTask, type CardStatus, cardFromNote, cardShortId, COLUMNS, movedCardText, newCardPath, orderForDrop, serializeCard, type Card } from '../../shared/kanban.js'
 import { Crash } from '../model.js'
-import { getConv, many, one } from '../rows.js'
-import { projectLogPath } from '../../shared/projectLog.js'
+import { getConv, isObj, many, one } from '../rows.js'
+import { guestSeesConv } from '../shares.js'
+import { guestOfAgent } from '../store.js'
+import { type AppendBody, appendLog, appendNote, authorOf, type Body } from './log.js'
 import { capForMemory, closeMemory, LOOSE, openMemory, type MemoryAuthor } from './memory.js'
-import { closeVaults, KnowledgeError, openVault, type Vault } from './vault.js'
+import { type Author, closeVaults, KnowledgeError, openVault, type Vault } from './vault.js'
 
-export { closeMemory, closeVaults }
+export { appendNote, closeMemory, closeVaults }
 
 /** The open vault of a scope (a project id or 'geral'); 404 for an unknown project. */
 export function vaultFor(c: Pick<RouteCtx, 'dirs' | 'db'>, scope: unknown): Vault {
@@ -37,18 +39,12 @@ const run = <T>(fn: () => T): { status: number; body: unknown } => {
     throw e
   }
 }
-type Body = { scope?: unknown; path?: unknown; text?: unknown; hash?: unknown; force?: unknown; agentId?: unknown; conversationId?: unknown }
-// Written through our MCP server: the revision names the agent and its chat.
-const authorOf = (b: Body) => typeof b.agentId === 'string'
-  ? { kind: 'agent' as const, agentId: b.agentId, ...(typeof b.conversationId === 'string' && { taskId: b.conversationId }) } : { kind: 'user' as const }
-
 /** Every card of the board (notes under kanban/ the board wrote), each with its description. */
 export function cards(v: Vault): (Card & { description: string })[] {
   v.sync()
-  return v.list({ folder: 'kanban', limit: 1000 }, 1000).notes.flatMap((n) => {
-    const note = v.read(n.path)
-    const c = cardFromNote({ ...note, mtime: n.mtime })
-    return c ? [{ ...c, description: descriptionOf(note.content).trim() }] : []
+  return v.indexed('kanban').flatMap((n) => {
+    const c = cardFromNote(n)
+    return c ? [{ ...c, description: n.body.trim() }] : []
   })
 }
 const isStatus = (x: unknown): x is CardStatus => COLUMNS.some((c) => c.status === x)
@@ -58,44 +54,36 @@ type CardBody = Body & { title?: unknown; description?: unknown; status?: unknow
 const imagesOf = (x: unknown): string[] | undefined => Array.isArray(x)
   ? [...new Set(x.filter((p): p is string => typeof p === 'string' && /^attachments\/[\w-][\w.-]*\.(png|jpg|gif|webp)$/.test(p) && !p.includes('..')))].slice(0, 20) : undefined
 
+/**
+ * `was`: each field as the person saw it before changing it (an older screen sends only the description, as text). A field
+ * someone else changed since is refused, never overwritten unseen; changes to different fields of a card both stay.
+ * `member`: a field they send without its `was` counts as seen empty. The owner's older screens and AI tools send none.
+ */
+function refuseStale(cur: Card & { description?: string }, b: CardBody, member: boolean): void {
+  const was: Record<string, unknown> = typeof b.was === 'string' ? { description: b.was } : isObj(b.was) ? b.was : {}
+  const text = (x: unknown) => String(x ?? '').trim()
+  const now = { ...cur, thread: cur.threadId }
+  for (const k of ['title', 'description', 'assignee', 'status', 'done', 'images', 'thread'] as const)
+    if ((member || was[k] !== undefined) && b[k] !== undefined && text(now[k]) !== text(was[k]) && text(now[k]) !== text(b[k]))
+      throw new KnowledgeError('the card changed since it was opened', 409, { conflict: true, description: cur.description, card: cur })
+}
+
 /** Creates a card (no path) or changes one; a new status puts it at the end of that column. */
-export function saveCard(v: Vault, b: CardBody, now = Date.now()) {
+export function saveCard(v: Vault, b: CardBody, now = Date.now(), author: Author = authorOf(b), member = false) {
   const all = cards(v)
   const cur = typeof b.path === 'string' ? all.find((c) => c.path === b.path) : undefined
   if (b.path !== undefined && !cur) throw new KnowledgeError('no such card', 404)
   const status = isStatus(b.status) ? b.status : cur?.status ?? 'backlog'
   const title = typeof b.title === 'string' && b.title.trim() ? b.title.trim().slice(0, 200) : cur?.title
   if (!title) throw new KnowledgeError('a card needs a title')
-  // `was`: the description the person had in front of them. Someone else's text written since is never replaced unseen.
-  if (cur && typeof b.was === 'string' && typeof b.description === 'string' && cur.description !== b.was && cur.description !== b.description)
-    throw new KnowledgeError('the card changed since it was opened', 409, { description: cur.description })
+  if (cur) refuseStale(cur, b, member)
   const order = cur && cur.status === status ? cur.order : orderForDrop(all, cur?.path ?? '', status, null)
   const done = typeof b.done === 'string' ? b.done.trim().slice(0, 500) : cur?.done
   const threadId = typeof b.thread === 'string' ? b.thread.trim() : cur?.threadId ?? ''
   const text = serializeCard({ title, status, order, assignee: typeof b.assignee === 'string' ? b.assignee : cur?.assignee ?? '',
     threadId, ...(done ? { done } : {}), createdAt: cur?.createdAt ?? now, images: imagesOf(b.images) ?? cur?.images }, typeof b.description === 'string' ? b.description : cur?.description ?? '')
   const p = cur?.path ?? newCardPath(now)
-  return cur ? v.edit(p, text, cur.hash || v.read(p).hash, authorOf(b)) : v.create(p, text, authorOf(b))
-}
-
-type AppendBody = Body & { heading?: unknown; log?: unknown /* true: the project log, wherever it is, instead of a path */ }
-
-/** Appends text (optionally under a Markdown heading) to a note, creating it if missing. */
-export function appendNote(v: Vault, b: AppendBody) {
-  if (typeof b.text !== 'string' || !b.text.trim()) throw new KnowledgeError('text required')
-  const heading = typeof b.heading === 'string' ? b.heading.trim() : ''
-  const section = heading ? `${heading.startsWith('#') ? heading : `## ${heading}`}\n\n${b.text.trim()}` : b.text.trim()
-  v.sync()
-  let cur: ReturnType<Vault['read']> | undefined
-  try {
-    cur = v.read(b.path)
-  } catch (e) {
-    if (!(e instanceof KnowledgeError && e.status === 404)) throw e
-  }
-  if (!cur) return v.create(b.path, `${section}\n`, authorOf(b), b.force === true)
-  const prev = cur.content.trimEnd()
-  const next = prev ? `${prev}\n\n${section}\n` : `${section}\n`
-  return v.edit(b.path, next, cur.hash, authorOf(b), b.force === true)
+  return cur ? v.edit(p, text, cur.hash || v.read(p).hash, author) : v.create(p, text, author)
 }
 
 /** The local calendar day (YYYY-MM-DD): the engine runs on the person's machine, so this is the day they see. */
@@ -108,14 +96,24 @@ export function localDay(ms: number): string {
 const fileName = (title: string): string =>
   title.replace(/[<>:"|?*\\/\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/[. ]+$/, '').slice(0, 100)
 
-/** Folders the app manages: the board's cards and the image store are never written by "save to the brain". */
+/** Folders the app manages: the board's cards and the image store are never written by "save to the brain". NFKC: a Mac's disk
+ *  takes "attachmentſ" for the same folder. */
 const reservedFolder = (p: string): string | undefined => {
   const [first, ...rest] = p.split('/')
-  return rest.length > 0 && ['kanban', 'attachments'].includes((first ?? '').toLowerCase()) ? first : undefined
+  return rest.length > 0 && ['kanban', 'attachments'].includes((first ?? '').normalize('NFKC').toLowerCase()) ? first : undefined
 }
-const refuseReserved = (p: string): void => {
+/** Refuses a path in one of them. "~" is how a Windows short name (ATTACH~1) reaches a folder under another spelling. */
+const refuseReserved = (p: string, status = 400, extra = {}): void => {
   const folder = reservedFolder(p)
-  if (folder !== undefined) throw new KnowledgeError(`notes cannot be written under ${folder}/`)
+  if (folder !== undefined) throw new KnowledgeError(`notes cannot be written under ${folder}/`, status, extra)
+  if (p.includes('/') && (p.split('/')[0] ?? '').includes('~')) throw new KnowledgeError('the first folder of a note path cannot contain "~"', status, extra)
+}
+/** Cards are written as cards, which checks what they link to: a member, or an AI answering one, never writes their files by hand. The
+ *  owner and what works for them may. */
+function guardReserved(c: RouteCtx, ...paths: unknown[]): void {
+  const me = c.caller?.kind === 'token' ? c.caller.agent : undefined
+  if (!c.guest && !(me && guestOfAgent(c.db, me.conversationId, me.agentId) !== null)) return
+  for (const p of paths) if (typeof p === 'string') refuseReserved(p.trim().replace(/\\/g, '/'), 403, { code: 'guest_forbidden' })
 }
 const readIfThere = (v: Vault, p: string) => {
   try {
@@ -132,16 +130,15 @@ type SaveBody = Body & { title?: unknown; replace?: unknown }
  * "Salvar no cérebro": a new title creates the note; an existing one gets the text appended under a dated heading
  * (a second save on the same day goes under that day's heading), or is replaced with `replace`. By title, the note is
  * the one of that path, else the one note anywhere with that title or name; several are an error listing them, never a guess.
+ * `member`: they replace only the version they say they saw (`hash`).
  */
-export function saveToBrain(v: Vault, b: SaveBody, now = Date.now()): { path: string; title: string; action: 'created' | 'appended' | 'replaced' } {
+export function saveToBrain(v: Vault, b: SaveBody, now = Date.now(), author: Author = authorOf(b), member = false): { path: string; title: string; action: 'created' | 'appended' | 'replaced' } {
   if (typeof b.text !== 'string' || !b.text.trim()) throw new KnowledgeError('text required')
   const title = typeof b.title === 'string' ? b.title.trim() : ''
   const byPath = typeof b.path === 'string' && b.path.trim() !== ''
   if (!byPath && !fileName(title)) throw new KnowledgeError('pass a title or a path')
   const asked = (byPath ? String(b.path) : `${fileName(title)}.md`).trim().replace(/\\/g, '/')
   refuseReserved(asked)
-  // "~" is how a Windows short name (ATTACH~1) reaches a folder under another spelling.
-  if (asked.includes('/') && (asked.split('/')[0] ?? '').includes('~')) throw new KnowledgeError('the first folder of a note path cannot contain "~"')
   v.sync()
   let existing = readIfThere(v, asked)
   if (!existing && !byPath) {
@@ -149,7 +146,7 @@ export function saveToBrain(v: Vault, b: SaveBody, now = Date.now()): { path: st
     if (matches.length > 1) throw new KnowledgeError(`several notes are named "${title.slice(0, 80)}": ${matches.slice(0, 10).join(', ')}. Pass the path of the one to save to.`, 409)
     if (matches.length === 1) existing = readIfThere(v, matches[0]!)
   }
-  const author = authorOf(b), force = b.force === true
+  const force = b.force === true
   if (!existing) {
     const saved = v.create(asked, b.text, author, force)
     // Whatever spelling got it there, a note that landed in a reserved folder does not stay.
@@ -161,7 +158,7 @@ export function saveToBrain(v: Vault, b: SaveBody, now = Date.now()): { path: st
   }
   refuseReserved(existing.path)
   if (b.replace === true) {
-    const saved = v.edit(existing.path, b.text, existing.hash, author, force)
+    const saved = v.edit(existing.path, b.text, member ? b.hash : existing.hash, author, force)
     return { path: saved.path, title: saved.title, action: 'replaced' }
   }
   const today = localDay(now)
@@ -224,7 +221,9 @@ export const brainRoutes: Route[] = [
   { method: 'POST', path: /^\/api\/brain\/card$/, run: async (c, _r, _u, _m, body) => {
     const b = (body ?? {}) as CardBody
     const v = vaultFor(c, b.scope)
-    return run(() => saveCard(v, b))
+    if (c.guest && typeof b.thread === 'string' && b.thread.trim() && !guestSeesConv(c.db, c.guest, b.thread.trim()))
+      throw new HttpError(403, 'guest_forbidden')
+    return run(() => saveCard(v, b, c.now(), authorOf(b, c), !!c.guest))
   } },
   // Drag and drop: into a column, before a card (null: at the end). Only the moved card is rewritten.
   { method: 'POST', path: /^\/api\/brain\/card\/move$/, run: async (c, _r, _u, _m, body) => {
@@ -234,9 +233,11 @@ export const brainRoutes: Route[] = [
     const status = b.status, p = b.path
     return run(() => {
       const note = v.read(p)
+      const cur = cardFromNote({ ...note, mtime: 0 })
+      if (cur) refuseStale(cur, b, !!c.guest)
       const text = movedCardText({ ...note, mtime: 0 }, status, orderForDrop(cards(v), p, status, typeof b.before === 'string' ? b.before : null))
       if (text === null) throw new KnowledgeError('no such card', 404)
-      return v.edit(p, text, note.hash, authorOf(b))
+      return v.edit(p, text, note.hash, authorOf(b, c))
     })
   } },
   { method: 'GET', path: /^\/api\/brain\/notes$/, run: async (c, _r, url) => {
@@ -250,15 +251,19 @@ export const brainRoutes: Route[] = [
   // History: every revision of a note (who, when, what), one revision's text, and going back to one (a new revision).
   { method: 'GET', path: /^\/api\/brain\/revisions$/, run: async (c, _r, url) => {
     const v = vaultFor(c, url.searchParams.get('scope'))
-    const rev = url.searchParams.get('rev')
-    return run(() => (rev === null ? { revisions: v.revisions(url.searchParams.get('path')) }
-      : { content: v.revisionContent(url.searchParams.get('path'), Number(rev)) }))
+    const rev = url.searchParams.get('rev'), p = url.searchParams.get('path')
+    return run(() => (rev === null ? { revisions: c.guest ? v.memberRevisions(p) : v.revisions(p) }
+      : { content: c.guest ? v.memberRevisionContent(p, Number(rev)) : v.revisionContent(p, Number(rev)) }))
   } },
   { method: 'POST', path: /^\/api\/brain\/rollback$/, run: async (c, _r, _u, _m, body) => {
     const b = (body ?? {}) as Body & { rev?: unknown }
     const v = vaultFor(c, b.scope)
     if (!Number.isInteger(b.rev)) throw new HttpError(400, 'bad_rev')
-    return run(() => v.rollback(b.path, b.rev as number, b.hash, authorOf(b)))
+    return run(() => {
+      guardReserved(c, b.path)
+      if (c.guest) v.memberRevisionContent(b.path, b.rev as number) // refuses what they may not read, saying nothing of it
+      return v.rollback(b.path, b.rev as number, c.guest ? b.hash ?? '' : b.hash, authorOf(b, c)) // a member without the version they saw: a conflict
+    })
   } },
   { method: 'GET', path: /^\/api\/brain\/search$/, run: async (c, _r, url) => {
     const v = vaultFor(c, url.searchParams.get('scope'))
@@ -274,19 +279,18 @@ export const brainRoutes: Route[] = [
     const v = vaultFor(c, b.scope)
     if (typeof b.text !== 'string') throw new HttpError(400, 'text_required')
     const text = b.text
-    return run(() => (b.hash === undefined ? v.create(b.path, text, authorOf(b), b.force === true) : v.edit(b.path, text, b.hash, authorOf(b), b.force === true)))
+    const author = authorOf(b, c)
+    return run(() => (guardReserved(c, b.path), b.hash === undefined ? v.create(b.path, text, author, b.force === true) : v.edit(b.path, text, b.hash, author, b.force === true)))
   } },
   // Append under an optional heading, creating the note if missing (used by log_entry).
   { method: 'POST', path: /^\/api\/brain\/append$/, run: async (c, _r, _u, _m, body) => {
     const b = (body ?? {}) as AppendBody
     const v = vaultFor(c, b.scope)
     if (typeof b.text !== 'string' || !b.text.trim()) throw new HttpError(400, 'text_required')
+    const author = authorOf(b, c)
     return run(() => {
-      if (b.log !== true) return appendNote(v, b)
-      v.sync()
-      const path = projectLogPath(v.list({ limit: 1000 }, 1000).notes, c.engine.state().settings.lang)
-      appendNote(v, { ...b, path })
-      return { path }
+      if (b.log !== true) return guardReserved(c, b.path), appendNote(v, b, false, author)
+      return { path: appendLog(v, c.engine.state().settings.lang, b, false, author) }
     })
   } },
   { method: 'POST', path: /^\/api\/brain\/remove$/, run: async (c, _r, _u, _m, body) => {
@@ -298,20 +302,24 @@ export const brainRoutes: Route[] = [
   { method: 'POST', path: /^\/api\/brain\/rename$/, run: async (c, _r, _u, _m, body) => {
     const b = (body ?? {}) as Body & { to?: unknown }
     const v = vaultFor(c, b.scope)
-    return run(() => v.rename(b.path, b.to, authorOf(b)))
+    return run(() => (guardReserved(c, b.path, b.to), v.rename(b.path, b.to, authorOf(b, c))))
   } },
 
   // "Salvar no cérebro" (a message, a selection, an agent asked to): create, append under today's heading, or replace.
   { method: 'POST', path: /^\/api\/brain\/save$/, maxBody: 1_200_000, run: async (c, _r, _u, _m, body) => {
     const b = (body ?? {}) as SaveBody
     const v = vaultFor(c, b.scope)
-    return run(() => saveToBrain(v, b, c.now()))
+    return run(() => saveToBrain(v, b, c.now(), authorOf(b, c), !!c.guest))
   } },
 
   // Proposals: an agent's note waits until the person approves (optionally edited), or rejects it.
   { method: 'GET', path: /^\/api\/brain\/proposals$/, run: async (c, _r, url) => {
     if (url.searchParams.get('all') === '1') return run(() => ({ proposals: allProposals(c) }))
     const v = vaultFor(c, url.searchParams.get('scope'))
+    // What was decided stays with the owner: an approved text may be of a note since deleted, or with something since taken out of it.
+    // It shows only while the very note it was written for is there, not another put in its place.
+    if (c.guest) return run(() => ({ proposals: v.proposals('pending').filter((p) => p.baseHash === null
+      || (readIfThere(v, p.path) && v.memberRevisions(p.path).some((r) => r.hash === p.baseHash && r.createdAt <= p.createdAt))) }))
     const status = url.searchParams.get('status')
     return run(() => ({ proposals: v.proposals(status === 'pending' || status === 'approved' || status === 'rejected' ? status : undefined) }))
   } },
@@ -320,7 +328,7 @@ export const brainRoutes: Route[] = [
     const v = vaultFor(c, b.scope)
     if (typeof b.text !== 'string' || typeof b.agentId !== 'string' || !b.agentId) throw new HttpError(400, 'text_and_agent_required')
     const text = b.text, agentId = b.agentId
-    return run(() => (v.sync(), v.propose({ path: b.path, content: text, agentId, ...(typeof b.conversationId === 'string' && { conversationId: b.conversationId }),
+    return run(() => (guardReserved(c, b.path), v.sync(), v.propose({ path: b.path, content: text, agentId, ...(typeof b.conversationId === 'string' && { conversationId: b.conversationId }),
       ...(typeof b.summary === 'string' && { summary: b.summary }) })))
   } },
   { method: 'POST', path: /^\/api\/brain\/proposal\/approve$/, maxBody: 1_200_000, run: async (c, _r, _u, _m, body) => {
@@ -345,7 +353,7 @@ export const brainRoutes: Route[] = [
   } },
   { method: 'GET', path: /^\/api\/brain\/attachment$/, run: async (c, _r, url) => {
     const v = vaultFor(c, url.searchParams.get('scope'))
-    return run(() => v.readAttachment(url.searchParams.get('path')))
+    return run(() => v.readAttachment(url.searchParams.get('path'), !!c.guest))
   } },
   { method: 'POST', path: /^\/api\/brain\/attachment\/remove$/, run: async (c, _r, _u, _m, body) => {
     const b = (body ?? {}) as Body

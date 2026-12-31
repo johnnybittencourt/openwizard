@@ -88,6 +88,20 @@ test('tool.changed merges by id (a repeated start updates the target); old event
   assert.equal(s.convs.c1!.turns.T!.state, 'completed')
 })
 
+test('the list of chats knows a file two of them changed until the next turn, and a turn gone quiet', () => {
+  const t = { id: 'T1', state: 'running', provider: 'claude', model: null, kind: 'normal', level: 'edit', slow: false }
+  const first = (s: AppState) => s.state!.conversations[0]!
+  const warn = msg(3, { author: 'system', kind: 'notice', text: '', meta: { code: 'same_file', params: { file: 'a.ts', name: 'Bia', chat: 'Topo' } } })
+  let s = run({ t: 'state', state: state() }, ev(11, 'turn.changed', { turn: t }), ev(12, 'message.created', { message: warn }), ev(13, 'turn.quiet', { turnId: 'T1', since: 7 }))
+  assert.deepEqual([first(s).sameFile, first(s).activeTurn?.quietSince], [{ file: 'a.ts', name: 'Bia', chat: 'Topo' }, 7])
+  s = reduce(s, ev(14, 'turn.quiet', { turnId: 'T1', since: null }))
+  assert.equal(first(s).activeTurn?.quietSince, null)
+  s = reduce(s, ev(15, 'turn.changed', { turn: { ...t, state: 'completed' } }))
+  assert.equal(first(s).sameFile?.file, 'a.ts', 'still true when the turn ends')
+  assert.equal(first(reduce(s, ev(16, 'turn.changed', { turn: { ...t, id: 'T2' } }))).sameFile, undefined)
+  assert.equal(first(reduce(s, ev(16, 'turn.changed', { turn: { ...t, state: 'interrupted', endReason: 'cut' } }))).lastTurn, 'stopped')
+})
+
 test('unloaded conversations: unread and preview from message.created via countsAsUnread, no refetch', () => {
   let s = run({ t: 'state', state: state() })
   s = reduce(s, ev(11, 'message.created', { message: msg(5) }, 'conv:c2'))
@@ -428,4 +442,35 @@ test('conversation.changed to another agent: the provider it leaves joins the ro
   assert.deepEqual(prior(s), ['codex', 'gemini'], 'back on claude: it is the current one, not an earlier one')
   s = reduce(s, ev(14, 'conversation.changed', { conversation: { ...conv, agentId: 'claude', title: 'B' } }, 'engine'))
   assert.deepEqual(prior(s), ['codex', 'gemini'], 'a rename keeps them')
+})
+
+test('several AIs at work in one chat: each end takes only its own turn away, open or not, live and after a reload', () => {
+  const T = (id: string, agentId: string, state = 'running') => ({ id, agentId, state, kind: 'normal', provider: 'claude', model: null, level: 'ask', slow: false }) as unknown as NonNullable<Snapshot['turn']>
+  const change = (seq: number, t: ReturnType<typeof T>) => ev(seq, 'turn.changed', { turn: t })
+  const seen = (s: AppState) => {
+    const c = s.state!.conversations[0]!
+    return [s.convs.c1!.turn?.id, s.convs.c1!.active?.map((x) => x.id), c.activeTurn?.id, c.turnStartedAt, c.activeTurns?.map((x) => x.turn.id)]
+  }
+  // Live: two bots, then the chat's own AI, whose turn stands for the chat (what Stop acts on first).
+  let s = loaded(change(11, T('L', 'luna')), change(12, T('S', 'sol')))
+  assert.deepEqual(seen(s), ['L', ['L', 'S'], 'L', 11, ['L', 'S']])
+  const mine = [change(13, T('A', 'claude')), change(14, T('A', 'claude', 'completed'))].reduce(reduce, s)
+  assert.deepEqual(seen(reduce(s, change(13, T('A', 'claude')))), ['A', ['L', 'S', 'A'], 'A', 13, ['L', 'S', 'A']])
+  assert.deepEqual(seen(mine), ['L', ['L', 'S'], 'L', 11, ['L', 'S']])
+  assert.equal(mine.state!.conversations[0]!.lastTurnMs, 1)
+  s = [ev(13, 'turn.quiet', { turnId: 'S', since: 5 }), ev(14, 'turn.slow', { turnId: 'S' }), change(15, T('L', 'luna', 'stopping')), change(16, T('L', 'luna', 'interrupted'))].reduce(reduce, s)
+  assert.deepEqual(seen(s), ['S', ['S'], 'S', 12, undefined])
+  assert.deepEqual([s.convs.c1!.turn!.quietSince, s.convs.c1!.turn!.slow], [5, true])
+  assert.deepEqual(seen(reduce(s, change(17, T('S', 'sol', 'completed')))), [undefined, [], undefined, null, undefined])
+  // After a reload; the last to start ends first. The chat was never opened: the sidebar alone.
+  const two = [T('L', 'luna'), T('S', 'sol')]
+  const list = { ...state(), conversations: [entry('c1', { activeTurn: two[0], turnStartedAt: 3, activeTurns: two.map((turn, i) => ({ turn, at: 3 + i })) })] }
+  const side = run({ t: 'state', state: list }, change(11, T('S', 'sol', 'completed')))
+  assert.deepEqual([side.state!.conversations[0]!.activeTurn?.id, side.state!.conversations[0]!.turnStartedAt], ['L', 3])
+  assert.equal(reduce(side, change(12, T('L', 'luna', 'completed'))).state!.conversations[0]!.activeTurn, undefined)
+  const open = run({ t: 'state', state: list }, { t: 'snapshot', snap: snap({ turn: two[0], active: two }) })
+  assert.deepEqual(seen(reduce(open, change(11, T('L', 'luna', 'completed')))).slice(0, 3), ['S', ['S'], 'S'])
+  // An older host tells only one of them: the other joins with its next change, and nothing it does not know is taken away.
+  const old = run({ t: 'state', state: { ...state(), conversations: [entry('c1', { activeTurn: two[0], turnStartedAt: 3 })] } }, { t: 'snapshot', snap: snap({ turn: two[0] }) })
+  assert.deepEqual(seen(reduce(old, change(11, T('S', 'sol', 'completed')))).slice(0, 3), ['L', ['L'], 'L'])
 })

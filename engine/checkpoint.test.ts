@@ -152,12 +152,15 @@ test('limits skip visibly: too many paths, too big in total, too many big files'
   assert.deepEqual(refs(dir), [], 'no restore point, no ref')
 })
 
-test('the "before" budget starts after the lock; slow captures are cut and the folder skipped after 2 in a row', async () => {
+test('the "before" budget starts after the lock; slow captures are cut and the folder skipped after 2 in a row', async (t) => {
   const { dir, h, conv } = await setup()
   const repo = await h.git.repoOf(dir)
   assert.ok(!('skip' in repo))
   const runs: string[][] = []
-  const spy: Git = { ...h.git, run: (args: string[], o: GitRunOpts) => (runs.push(args), h.git.run(args, o)) }
+  let queued!: () => void
+  const inLine = new Promise<void>((r) => (queued = r))
+  const spy: Git = { ...h.git, run: (args: string[], o: GitRunOpts) => (runs.push(args), h.git.run(args, o)),
+    locked: (key, fn) => { const p = h.git.locked(key, fn); queued(); return p } }
   const cp = createCheckpoints({ db: h.db, facts: h.facts, clock: h.clock, git: spy })
   const before = async () => {
     const t = h.start(conv)
@@ -165,16 +168,18 @@ test('the "before" budget starts after the lock; slow captures are cut and the f
     h.end(t.turnId)
     return h.cpOf(t.turnId)!
   }
-  // Another capture holds the folder's lock longer than the whole budget: the wait does not count.
-  LIMITS.beforeMs = 4000
+  // Another capture holds the folder's lock for ten minutes, far past the whole budget: the wait does not count. The clock jumps
+  // instead of the test waiting, so a busy computer has the full minute for the capture itself.
   let release!: () => void
   const held = h.git.locked(`cp:${folderKey(repo.commonDir)}`, () => new Promise<void>((r) => (release = r)))
   const waiting = before()
-  await new Promise((r) => setTimeout(r, 5000))
+  await inLine
+  const now = Date.now
+  t.mock.method(Date, 'now', () => now() + 600_000)
   release()
   await held
   const first = await waiting
-  assert.ok(first.before, 'captured after waiting 5 s for the lock')
+  assert.ok(first.before, 'captured after waiting for the lock')
   LIMITS.beforeMs = 1 // nothing finishes in 1 ms: killed, skipped/slow
   for (let i = 0; i < 2; i++) {
     const r = await before()

@@ -1,7 +1,7 @@
 // Sharing: Configurações → Compartilhamento (the owner's shares, links, people, held messages and log, plus this machine's
 // links to other people's projects), the /join page a guest opens, the /peer page, and the band a guest sees on top.
 // Rules live in engine/shares.ts and shared/share.ts; nothing here polls: lists reload when the state does (share.changed).
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { BRAND } from '../../shared/brand.js'
 import type { Key } from '../../shared/i18n/index.js'
 import { DEFAULT_INVITE_TTL, GUEST_NAME_MAX, INVITE_TTLS, inviteAppLink, type InviteTtl } from '../../shared/share.js'
@@ -113,6 +113,7 @@ export function Sharing() {
   const [err, setErr] = useState<string | null>(null)
   const [n, setN] = useState(0)
   const reload = () => setN((x) => x + 1)
+  const [made, setMade] = useState('') // the share just created: its card, where the invite is, comes into view
   // A new object after each share.changed refetch of the state: the lists follow it, never a timer.
   const tick = s?.sharing
   useEffect(() => {
@@ -157,7 +158,7 @@ export function Sharing() {
       </div>
 
       <h3 className="group-title">{t('share.new')}</h3>
-      <NewShare onDone={reload} />
+      <NewShare onDone={(id) => (setMade(id), reload())} />
 
       {err && <p className="pop-error" role="alert">{t(errorKey(err))}</p>}
 
@@ -170,7 +171,7 @@ export function Sharing() {
             <EmptyState icon={<UsersIcon size={18} />} title={t('share.empty')} hint={t('share.emptyHint')} testid="share-empty" compact bare />
           </div>
         ) : (
-          data.shares.map((sh) => <ShareCard key={sh.id} sh={sh} onChange={reload} />)
+          data.shares.map((sh) => <ShareCard key={sh.id} sh={sh} fresh={sh.id === made} onChange={reload} />)
         )}
       </div>
 
@@ -194,7 +195,7 @@ function ScopeRows({ kind, scopes, onChange, prefix }: { kind: ShareKind; scopes
   )
 }
 
-function NewShare({ onDone }: { onDone(): void }) {
+function NewShare({ onDone }: { onDone(id: string): void }) {
   const t = useT()
   const s = useEngineState()
   // Sharing is per project: the guest sees that project (its chats, team, brain) and nothing else of this machine.
@@ -212,7 +213,7 @@ function NewShare({ onDone }: { onDone(): void }) {
     setErr(null)
     const r = await postJson<{ id: string }>('/api/shares', { kind, targetId: target, scopes: scopes.filter((x) => x === 'view' || SCOPES_FOR[kind].includes(x)) })
     setBusy(false)
-    if (r.body) onDone()
+    if (r.body) onDone(r.body.id)
     else setErr(r.code ?? 'offline')
   }
   if (!options.length) {
@@ -238,8 +239,10 @@ function NewShare({ onDone }: { onDone(): void }) {
   )
 }
 
-function ShareCard({ sh, onChange }: { sh: ShareView; onChange(): void }) {
+function ShareCard({ sh, fresh, onChange }: { sh: ShareView; fresh: boolean; onChange(): void }) {
   const t = useT()
+  const card = useRef<HTMLElement>(null)
+  useEffect(() => { if (fresh) card.current?.scrollIntoView({ block: 'start' }) }, [fresh])
   const time = useTime()
   const [ttl, setTtl] = useState<InviteTtl>(DEFAULT_INVITE_TTL)
   const [link, setLink] = useState<Link | null>(null)
@@ -267,7 +270,7 @@ function ShareCard({ sh, onChange }: { sh: ShareView; onChange(): void }) {
   }
   const ttlOptions = (Object.keys(INVITE_TTLS) as InviteTtl[]).map((v): SelectOption<InviteTtl> => ({ value: v, label: t(`share.ttl.${v}`) }))
   return (
-    <section className="card share-card" data-testid="share-card" data-share-id={sh.id}>
+    <section ref={card} className="card share-card" data-testid="share-card" data-share-id={sh.id}>
       <header className="share-card-head">
         <span className="share-card-icon" aria-hidden="true">{sh.kind === 'project' ? <UsersIcon size={15} /> : <LinkIcon size={15} />}</span>
         <span className="share-card-title">

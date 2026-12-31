@@ -113,16 +113,27 @@ describe('parseChatTarget', () => {
       raw: '/tmp/outside.pdf',
     })
     assert.deepEqual(
+      parseChatTarget('C:\\Users\\ana\\My Docs (2)\\Project log.md:42', 'C:\\Users\\ana\\My Docs (2)'),
+      {
+        kind: 'file',
+        path: 'Project log.md',
+        outside: false,
+        line: 42,
+        fileKind: 'markdown',
+        raw: 'C:\\Users\\ana\\My Docs (2)\\Project log.md:42',
+      },
+    )
+    assert.deepEqual(
       parseChatTarget(
-        'C:/Users/ana/Desktop/Passeio de Domingo - Vertical com Final Completo.mp4',
+        'C:/Users/ana/Desktop/Video de Exemplo - Corte Final.mp4',
         'C:/work/proj',
       ),
       {
         kind: 'file',
-        path: 'C:/Users/ana/Desktop/Passeio de Domingo - Vertical com Final Completo.mp4',
+        path: 'C:/Users/ana/Desktop/Video de Exemplo - Corte Final.mp4',
         outside: true,
         fileKind: 'video',
-        raw: 'C:/Users/ana/Desktop/Passeio de Domingo - Vertical com Final Completo.mp4',
+        raw: 'C:/Users/ana/Desktop/Video de Exemplo - Corte Final.mp4',
       },
     )
   })

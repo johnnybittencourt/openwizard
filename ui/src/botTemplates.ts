@@ -1,5 +1,5 @@
 // Gallery of ready-made bot templates. Their texts live in shared/i18n/e5/library.ts, in both languages; a bot keeps the text it was created with.
-import { botExportOf, type BotExport } from '../../shared/botExport.js'
+import { botExportOf, buildInstructions, type BotExport } from '../../shared/botExport.js'
 import type { Key } from '../../shared/i18n/index.js'
 
 type T = (key: Key) => string
@@ -41,14 +41,6 @@ export const botTemplates = (t: T): BotTemplate[] => TEMPLATES.map(({ id, avatar
 
 /** The library bot a persona came from; undefined when it is not one. */
 export const botTemplate = (t: T, id: string): BotTemplate | undefined => botTemplates(t).find((tpl) => tpl.id === id)
-
-/** `header`: the title over the skills list ('bots.skillsHeader'). */
-export function buildInstructions(base: string, skills: readonly string[], header: string): string {
-  const trimmed = base.trim()
-  if (!skills.length) return trimmed
-  const block = `${header}\n${skills.map((skill) => `- ${skill}`).join('\n')}`
-  return trimmed ? `${trimmed}\n\n${block}` : block
-}
 
 /** A library bot as the bot file describes one: ready to create, with no AI chosen. */
 export function templateBot(id: BotTemplate['id'], t: T): BotExport {

@@ -199,6 +199,11 @@
 }
 .ap-add { color: var(--success-text); font-variant-numeric: tabular-nums; }
 .ap-del { color: var(--danger-text); font-variant-numeric: tabular-nums; }
+.ap-hint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
 .ap-meta {
   display: flex;
   flex-direction: column;
@@ -620,3 +625,15 @@
 }
 .md-math-src { font-family: var(--font-mono); }
 .md-math-block { overflow-x: auto; margin: var(--space-8) 0; }
+
+/* Requests of the tasks a chat handed out, above its composer */
+.task-asks { display: flex; flex-direction: column; gap: var(--space-8); max-height: 45vh; overflow-y: auto; }
+.task-ask { display: flex; flex-direction: column; gap: var(--space-8); flex: none; }
+.task-ask-from { display: flex; align-items: baseline; gap: var(--space-8); margin: 0; font-size: var(--fs-12); color: var(--text-2); }
+.task-ask-from > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-ask-from > a { flex: none; }
+.task-ask-text { margin: 0; font-size: var(--fs-13); overflow-wrap: anywhere; }
+.task-ask .ap { max-width: none; }
+.task-ask:not(:focus-within) .ap-kbd { display: none; } /* the letters answer only with the focus in the card */
+.task-ask-q { display: flex; flex-direction: column; gap: var(--space-10); padding: var(--space-12) var(--space-16); border: 1px solid var(--border-strong); border-radius: var(--radius-card); background: var(--surface-raised); }
+.task-ask-q .qa { margin: 0; padding: 0; border: 0; border-radius: 0; }

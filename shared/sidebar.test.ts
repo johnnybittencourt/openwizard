@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { planPinOrder, planProjectMove, reorderIds, nextAfterPark, adjacentConv, compareConvOrder, fallbackAfterLeave, leavesAfterPark, orderProjects, convStatusPill, filterConvsByTitle, newThreadTarget } from './sidebar.js'
+import { planPinOrder, planProjectMove, reorderIds, nextAfterPark, adjacentConv, compareConvOrder, fallbackAfterLeave, leavesAfterPark, orderProjects, convStatusPill, filterConvsByTitle, newThreadTarget, withTasks } from './sidebar.js'
 import type { ConversationEntry } from './views.js'
 
 const NOW = 1_000_000
@@ -163,4 +163,11 @@ test('new thread lands in the open chat project and carries its AI', () => {
   assert.deepEqual(newThreadTarget(conv('a', { projectId: 'p2', agentId: 'ag1' }), 'p1'), { projectId: 'p2', agentId: 'ag1' })
   assert.deepEqual(newThreadTarget(conv('a', { projectId: null, agentId: 'ag1' }), 'p1'), { projectId: null, agentId: 'ag1' })
   assert.deepEqual(newThreadTarget(undefined, 'p1'), { projectId: 'p1', agentId: null })
+})
+
+test('a bot\'s group has the tasks its chats handed out, whichever AI does them, and theirs', () => {
+  const [home, task, sub, other] = [conv('home', { agentId: 'bot' }), conv('task', { agentId: 'codex' }), conv('sub', { agentId: 'bot' }), conv('other')]
+  const tasks = new Map([['home', [task]], ['task', [sub]], ['elsewhere', [other]]])
+  assert.deepEqual(withTasks([home], tasks).map((c) => c.id), ['home', 'task', 'sub'])
+  assert.deepEqual(withTasks([other], tasks).map((c) => c.id), ['other'])
 })

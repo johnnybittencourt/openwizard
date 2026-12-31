@@ -3,14 +3,17 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, test } from 'node:test'
-import { createBackup, listBackups } from './backup.js'
+import { format } from '../shared/i18n/index.js'
+import { copyAttachmentFile, download, ownAttachments, sentAttachments, sweepUnsent } from './attachments.js'
+import { createBackup, listBackups, pendingRestore, stageRestore } from './backup.js'
 import { openMemory } from './brain/memory.js'
 import { fixedClock } from './clock.js'
 import { onCommit, openDb, readEvents, SCHEMA_VERSION, tx, type Db } from './db.js'
+import { openEngine } from './engine.js'
 import { checkInvariants } from './invariants.js'
-import { armFailpoint, Crash, DEFAULT_SETTINGS, type Caps, MAX, type Delivery, type Message, type Settings, type Turn } from './model.js'
+import { armFailpoint, Crash, DEFAULT_SETTINGS, type Caps, MAX, MS, type ProviderEvent, type Attachment, type Delivery, type Message, type Settings, type Turn } from './model.js'
 import { acquireLease, cutNote, LeaseHeld, onLost, recover, type LostCtx } from './recovery.js'
-import { accepted, chat, run, tempDir } from './testkit.js'
+import { accepted, CAPS as TEST_CAPS, chat, engineProcess, openTestEngine, row, rows, run, scripted, tempDir, type TestEngine } from './testkit.js'
 import pkg from '../package.json' with { type: 'json' }
 
 const START = Date.UTC(2026, 0, 1)
@@ -342,6 +345,171 @@ test('a routine that cannot be saved (disk full) ends neither the engine nor the
   })
 })
 
+/** A copy of the engine's data waiting to be restored at the next start. */
+async function staged(te: { dir: string }) {
+  const data = path.join(te.dir, 'data'), root = path.join(te.dir, 'backups')
+  const b = await createBackup({ src: { data, brain: path.join(te.dir, 'brain') }, root, appVersion: pkg.version, reason: 'manual', now: new Date(2020, 0, 1), keep: 7 })
+  stageRestore(data, root, b.name)
+  return { data, root, name: b.name }
+}
+
+test('a second engine on the same data folder puts nothing in place, neither a restore nor a whole copy over a damaged database', async () => {
+  await run({}, async (te) => {
+    await chat(te)
+    const { data, root, name } = await staged(te)
+    fs.mkdirSync(path.join(data, 'attachments'), { recursive: true })
+    fs.writeFileSync(path.join(data, 'attachments', 'novo.txt'), 'x')
+    const second = () => openEngine({ dataDir: data, chatsDir: path.join(te.dir, 'chats'), clock: te.clock, bins: {} })
+    const same = () => {
+      assert.equal(pendingRestore(data), name, 'still waiting for its turn')
+      assert.deepEqual([listBackups(root).length, fs.readdirSync(data).filter((f) => /\.(damaged|restore)-/.test(f))], [1, []])
+      assert.ok(fs.existsSync(path.join(data, 'attachments', 'novo.txt')))
+    }
+    await assert.rejects(second(), LeaseHeld)
+    same()
+    // The header is gone while the first one works: nothing can be read of it, and still nobody else repairs it.
+    const file = path.join(data, 'engine.db')
+    const h = fs.openSync(file, 'r+')
+    const head = Buffer.alloc(100)
+    fs.readSync(h, head, 0, 100, 0)
+    fs.writeSync(h, Buffer.alloc(100, 7), 0, 100, 0)
+    await assert.rejects(second(), LeaseHeld)
+    same()
+    fs.writeSync(h, head, 0, 100, 0)
+    fs.closeSync(h)
+    // An engine of an older version holds only the lease inside the database.
+    await te.engine.close()
+    let db = new DatabaseSync(file)
+    const lease = (heartbeatAt: number) => db.prepare("UPDATE kv SET value = ? WHERE key = 'engine.lease'").run(JSON.stringify({ runId: 'x', pid: process.ppid, heartbeatAt, clean: false }))
+    lease(te.clock.now())
+    await assert.rejects(second(), LeaseHeld)
+    same()
+    // Its lease cannot be read while it holds the database for itself: that is somebody at work, not a free folder.
+    db.close()
+    db = new DatabaseSync(file)
+    db.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE')
+    const error = await second().then((e) => e.close(), (e) => e)
+    db.close()
+    assert.ok(error instanceof LeaseHeld, String(error))
+    db = new DatabaseSync(file)
+    same()
+    lease(te.clock.now() - 60_000) // it died: the restore goes on
+    db.close()
+    await te.restart()
+    assert.equal(pendingRestore(data), undefined)
+  })
+})
+
+test('an engine killed a moment ago leaves nothing that stops the next one from restoring', async () => {
+  const ep = engineProcess()
+  try {
+    await ep.start()
+    const root = path.join(ep.dir, 'copias')
+    const b = await createBackup({ src: { data: ep.data, brain: path.join(ep.data, 'brain') }, root, appVersion: pkg.version, reason: 'manual', now: new Date(2020, 0, 1), keep: 7 })
+    stageRestore(ep.data, root, b.name)
+    await ep.hardKill()
+    await ep.start()
+    assert.equal(pendingRestore(ep.data), undefined)
+    assert.deepEqual(listBackups(root).map((x) => x.reason), ['before-restore', 'manual'])
+  } finally {
+    await ep.cleanup()
+  }
+})
+
+test('a copy restored on another computer: attachments and the folders of chats without a project are this one\'s, and nothing of the old place is touched', async () => {
+  const codex = scripted(TEST_CAPS, { send: (s) => void setImmediate(() => { s.emit({ t: 'ack' }); s.emit({ t: 'end', outcome: 'completed' }) }) })
+  await run({ adapters: { codex: codex.adapter } }, async (old) => {
+    accepted(old.cmd('agent.create', { agentId: 'a1', name: 'a1', provider: 'codex', model: 'm' }))
+    for (const id of ['c1', 'c2']) accepted(old.cmd('conversation.create', { conversationId: id, agentId: 'a1' }))
+    accepted(old.cmd('conversation.create', { conversationId: 'fora', agentId: 'a1', cwd: path.join(old.dir, 'work') })) // a folder the person chose
+    const db = old.engine.db
+    const file = (id: string, dir: string, message: string | null, at: number, name = 'nota.txt') => {
+      const p = path.join(old.dir, 'data', 'attachments', 'c1', dir, name)
+      fs.mkdirSync(path.dirname(p), { recursive: true })
+      fs.writeFileSync(p, 'x')
+      db.prepare('INSERT INTO attachments (id, conversation_id, message_id, name, mime, size, sha256, path, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)').run(id, 'c1', message, name, 'text/plain', 'h', p, at)
+      return p
+    }
+    accepted(old.cmd('message.send', { conversationId: 'c1', messageId: 'm1', text: 'oi' }))
+    await old.idle()
+    file('f1', 'f1', 'm1', old.clock.now())
+    file('f1-again', 'f1', 'm1', old.clock.now()) // sent again: its own row, the first one's folder
+    const never = file('f2', 'f2', null, old.clock.now() - 30 * 86_400_000) // never sent: the start deletes it
+    // Written on Windows, whatever this computer is.
+    db.prepare("UPDATE attachments SET path = 'C:\\Users\\usuario\\data\\attachments\\c1\\f1\\nota.txt' WHERE id = 'f1-again'").run()
+    accepted(old.cmd('conversation.fork', { conversationId: 'c1', messageId: 'm1', newConversationId: 'c3' })) // works in c1's folder
+    const { root, name } = await staged(old)
+
+    await run({ adapters: { codex: codex.adapter } }, async (te) => {
+      await te.engine.close()
+      stageRestore(path.join(te.dir, 'data'), root, name)
+      te.clock.advance(60_000) // the lease in the copy is of an engine still open in this process
+      await te.restart()
+      const data = path.join(te.dir, 'data')
+      const q = (sql: string) => te.engine.db.prepare(sql).all().map((r) => Object.values(r))
+      const at = path.join(data, 'attachments', 'c1', 'f1', 'nota.txt')
+      assert.deepEqual(q("SELECT id, path FROM attachments WHERE conversation_id = 'c1' ORDER BY id"), [['f1', at], ['f1-again', at]])
+      assert.deepEqual(sentAttachments(te.engine.db, 'c1').map((a) => a.missing ?? false), [false, false])
+      assert.ok(fs.existsSync(never), 'the other data folder is not ours to clean')
+      assert.deepEqual(q('SELECT id, cwd FROM conversations ORDER BY id'), [['c1', path.join(te.dir, 'chats', 'c1')], ['c2', path.join(te.dir, 'chats', 'c2')],
+        ['c3', path.join(te.dir, 'chats', 'c1')], ['fora', path.join(old.dir, 'work')]])
+      assert.deepEqual(q("SELECT state FROM sessions WHERE conversation_id = 'c1'"), [['retired']])
+      accepted(te.cmd('message.send', { conversationId: 'c1', messageId: 'm2', text: 'e agora?' }))
+      await te.idle()
+      assert.deepEqual(q("SELECT t.state FROM turns t JOIN deliveries d ON d.turn_id = t.id WHERE d.message_id = 'm2'"), [['completed']])
+    })
+  })
+})
+
+test('attachments: a row that points outside the app\'s own folder, by its text or through a link, is never read, copied or cleaned; ours all open', () => {
+  const { db, clock } = setup()
+  const home = path.dirname(db.location()!)
+  const root = path.join(home, 'attachments')
+  const put = (...at: string[]) => {
+    const p = path.join(home, ...at)
+    fs.mkdirSync(path.dirname(p), { recursive: true })
+    fs.writeFileSync(p, 'x')
+    return p
+  }
+  db.exec(`INSERT INTO messages (id, conversation_id, author, text, created_at) VALUES ('m1', 'c1', 'person', 'oi', 1)`)
+  const add = (id: string, p: string, message: string | null = 'm1') => db.prepare(`INSERT INTO attachments (id, conversation_id, message_id, name, mime, size, sha256, path, created_at)
+    VALUES (?, 'c1', ?, 'a.txt', 'text/plain', 1, 'h', ?, 1)`).run(id, message, p)
+  const secret = put('fora', 'k1', 'a.txt'), key = put('.ssh', 'a.txt')
+  const sent = put('attachments', 'c1', 'f1', 'a.txt')
+  fs.symlinkSync(path.join(home, 'fora'), path.join(root, 'ligada'), 'junction')
+  fs.symlinkSync(path.join(home, 'fora', 'k1'), path.join(root, 'c1', 'ligada'), 'junction')
+  add('ours', sent)
+  add('flat', put('attachments', 'c1', 'solto.txt')) // no folder of its own: it still opens
+  add('up', `${root}${path.sep}..${path.sep}.ssh${path.sep}a.txt`)
+  add('far', key)
+  add('link', path.join(root, 'ligada', 'k1', 'a.txt'))
+  add('link2', path.join(root, 'c1', 'ligada', 'a.txt'))
+  add('dir', path.dirname(sent))
+  ownAttachments(db)
+  const all = () => db.prepare('SELECT * FROM attachments ORDER BY rowid').all() as Attachment[]
+  const status = (id: string) => {
+    let s = 0
+    download(db, { method: 'HEAD', headers: {} } as never, { writeHead: (n: number) => (s = n), setHeader() {}, end() {} } as never, id)
+    return s
+  }
+  assert.deepEqual(all().map((a) => [a.id, status(a.id)]), [['ours', 200], ['flat', 200], ['up', 404], ['far', 404], ['link', 404], ['link2', 404], ['dir', 404]])
+  assert.deepEqual(sentAttachments(db, 'c1').filter((a) => !a.missing).map((a) => a.id).sort(), ['flat', 'ours'])
+  assert.deepEqual(all().filter((a) => fs.existsSync(copyAttachmentFile(db, a, 'c2', 'm2')!.path)).map((a) => a.id), ['ours', 'flat'])
+  // Never sent, and old: its own folder goes, never the one of a whole chat, of another row's name for it, or outside.
+  db.exec('DELETE FROM attachments')
+  add('dot', `/outra/attachments/c1/f1/.`, null)
+  add('dot-here', `${root}${path.sep}c1${path.sep}f1${path.sep}.`, null)
+  add('flat', path.join(root, 'c1', 'solto.txt'), null)
+  add('link', path.join(root, 'ligada', 'k1', 'a.txt'), null)
+  add('link2', path.join(root, 'c1', 'ligada', 'a.txt'), null)
+  add('up', `${root}${path.sep}..${path.sep}.ssh${path.sep}a.txt`, null)
+  add('old', put('attachments', 'c1', 'f2', 'a.txt'), null)
+  ownAttachments(db)
+  tx(db, () => assert.equal(sweepUnsent(db, clock.now()), 7))
+  assert.deepEqual([secret, key, sent].map((f) => fs.existsSync(f)), [true, true, true])
+  assert.equal(fs.existsSync(path.join(root, 'c1', 'f2')), false)
+})
+
 test('a damaged database: the app opens with the newest whole copy and keeps the damaged file; a newer schema is not damage', async () => {
   await run({}, async (te) => {
     await chat(te)
@@ -386,5 +554,191 @@ test('a damaged database: the app opens with the newest whole copy and keeps the
     te.clock.advance(1_000)
     await te.restart()
     assert.deepEqual([chats(), te.engine.state().engine.replaced, damaged().length], [[], { from: null }, 2])
+  })
+})
+
+// --- whoever waits for the work hears how it ended ---
+
+/** A real engine with one task ('sub') of c1 at work; the coordinator's own turns are never started by the script. */
+async function task(fn: (te: TestEngine, a: ReturnType<typeof scripted>, told: () => string[]) => Promise<void>, o: { silent?: true; settings?: Partial<Settings> } = {}) {
+  const a = scripted(TEST_CAPS, { send: (s) => void setImmediate(() => { if (!o.silent) s.emit({ t: 'ack' }) }) })
+  const te = await openTestEngine({ adapters: { codex: a.adapter }, settings: o.settings ?? {} })
+  try {
+    await chat(te, { agent: { provider: 'codex', model: 'm' } })
+    accepted(te.cmd('conversation.create', { conversationId: 'sub', agentId: 'a1', channel: JSON.stringify({ worker_of: 'c1', task: 'sub' }) }))
+    accepted(te.cmd('message.send', { conversationId: 'sub', messageId: 'm-sub', text: '[Do chat "c1"]\nTASK' }))
+    await te.idle()
+    await fn(te, a, () => rows(te, `SELECT text FROM messages WHERE conversation_id = 'c1' AND id LIKE 'worker:%' AND deleted_batch IS NULL ORDER BY n`).map((r) => String(r.text).split('\n')[1]!))
+  } finally { await te.close() }
+}
+const say = (key: 'worker.uncertain' | 'worker.cut' | 'worker.stopped' | 'worker.failed') => format('pt-BR', key, { title: 'sub' })
+
+test('a task nobody can go on with is told once to its coordinator, and as what it is: uncertain or cut', async () => {
+  await task(async (te, _a, told) => {
+    te.advance(MS.ack + 1)
+    await te.idle()
+    assert.deepEqual(told(), [`${say('worker.uncertain')}.`], 'never confirmed while running')
+    await te.restart()
+    await te.idle()
+    assert.equal(told().length, 1)
+  }, { silent: true })
+  await task(async (te, _a, told) => {
+    await te.crash()
+    await te.idle()
+    assert.deepEqual(told(), [`${say('worker.uncertain')}.`], 'the app died before the confirmation')
+  }, { silent: true })
+  await task(async (te, a, told) => {
+    a.sessions[0]!.emit({ t: 'request', id: 'q1', kind: 'approval', summary: 'rm x', detail: { tool: 'Bash', input: { command: 'rm x' } } } as ProviderEvent)
+    await te.idle()
+    await te.restart()
+    await te.idle()
+    assert.deepEqual(told(), [`${say('worker.cut')}.`], 'closed while it waited for the person')
+  })
+  await task(async (te, a, told) => {
+    await te.restart()
+    await te.idle()
+    assert.deepEqual(told(), [], 'it goes on by itself')
+    for (const e of [{ t: 'text', delta: 'done it' }, { t: 'end', outcome: 'completed' }] as ProviderEvent[]) a.sessions.findLast((s) => !s.closed)!.emit(e)
+    await te.idle()
+    assert.equal(told().length, 1)
+  })
+})
+
+test('a task cut with a message held by Stop in its queue goes on by itself instead of waiting inside that message', async () => {
+  await task(async (te, _a, told) => {
+    accepted(te.cmd('message.send', { conversationId: 'sub', messageId: 'held', text: 'later' }))
+    te.engine.db.exec(`UPDATE deliveries SET hold_reason = 'stopped' WHERE message_id = 'held'`)
+    await te.restart()
+    await te.idle()
+    assert.equal(rows(te, `SELECT 1 FROM deliveries WHERE kind = 'continue'`).length, 1)
+    assert.deepEqual(told(), [])
+  })
+})
+
+test('a task stopped with its chat stays silent across a restart', async () => {
+  await task(async (te, _a, told) => {
+    te.engine.db.exec(`UPDATE turns SET stop_requested_at = 1, state = 'stopping', end_reason = 'quiet' WHERE conversation_id = 'sub'`)
+    await te.crash()
+    await te.idle()
+    assert.deepEqual(told(), [])
+  })
+})
+
+/** Luna (called by the person) and the bots she may ask, each a scripted CLI told apart by its model. */
+async function bots(fn: (te: TestEngine, x: { of(agent: string): ReturnType<typeof scripted>['sessions'][number]; reply(agent: string, text: string): Promise<void>
+  fail(agent: string): Promise<void>; heard(): string; luna(): number }) => Promise<void>, levels: Record<string, 'ask' | 'full'> = {}) {
+  const a = scripted(TEST_CAPS, { send: (s) => void setImmediate(() => s.emit({ t: 'ack' })) })
+  const te = await openTestEngine({ adapters: { codex: a.adapter } })
+  try {
+    for (const n of ['apple', 'luna', 'sol', 'bea']) accepted(te.cmd('agent.create', { agentId: n, name: n[0]!.toUpperCase() + n.slice(1), provider: 'codex',
+      model: `m-${n}`, level: levels[n] ?? 'ask', ...(n !== 'apple' && { persona: JSON.stringify({ role: 'x' }) }) }))
+    await chat(te, { agentId: 'apple', create: false })
+    accepted(te.cmd('project.create', { projectId: 'p', name: 'S', conversationId: 'c1' }))
+    accepted(te.cmd('project.team', { projectId: 'p', team: { leaderId: null, members: ['luna', 'sol', 'bea'].map((agentId) => ({ agentId })) } }))
+    accepted(te.cmd('message.send', { conversationId: 'c1', messageId: 'm1', text: '@Luna go' }))
+    await te.idle()
+    const of = (agent: string) => a.sessions.findLast((s) => s.spawned!.model === `m-${agent}` && !s.closed)!
+    const end = async (agent: string, evs: ProviderEvent[]) => { for (const e of evs) of(agent).emit(e); await te.idle() }
+    await fn(te, { of, heard: () => of('luna').sent.at(-1)!.text, reply: (n, text) => end(n, [{ t: 'text', delta: text }, { t: 'end', outcome: 'completed' }]),
+      fail: (n) => end(n, [{ t: 'end', outcome: 'failed', failure: { class: 'refused', message: 'no', source: 'status' } }]),
+      luna: () => rows(te, `SELECT 1 FROM deliveries WHERE agent_id = 'luna' AND sender_kind = 'agent'`).length })
+  } finally { await te.close() }
+}
+
+test('the bot that asked goes on when the last one it asked fails, with who did not answer', async () => {
+  await bots(async (te, x) => {
+    await x.reply('luna', '@Sol A\n@Bea B')
+    await x.reply('bea', 'B done')
+    assert.equal(x.luna(), 0)
+    await x.fail('sol')
+    assert.equal(x.luna(), 1)
+    assert.match(x.heard(), /B done[\s\S]*Sol/)
+    await x.reply('luna', 'thanks')
+    assert.equal(x.luna(), 1, 'once')
+    assert.equal(rows(te, `SELECT 1 FROM deliveries WHERE state IN ('queued','running')`).length, 0)
+  })
+  await bots(async (_te, x) => {
+    await x.reply('luna', '@Sol A')
+    x.of('sol').emit({ t: 'text', delta: 'half a sen' })
+    await x.fail('sol')
+    assert.equal(x.luna(), 1)
+    assert.ok(x.heard().includes(format('pt-BR', 'bot.noAnswer', { names: 'Sol' })), x.heard())
+    assert.ok(!x.heard().includes('? respondeu'), 'nobody answered')
+  })
+})
+
+test('the bot that asked goes on when the one it asked is lost at a restart, archived or taken off the queue; Stop still ends the chain', async () => {
+  await bots(async (te, x) => {
+    await x.reply('luna', '@Sol A')
+    x.of('sol').emit({ t: 'request', id: 'q1', kind: 'approval', summary: 'rm x', detail: { tool: 'Bash', input: { command: 'rm x' } } } as ProviderEvent)
+    await te.idle()
+    await te.restart()
+    await te.idle()
+    assert.equal(x.luna(), 1)
+  })
+  await bots(async (te, x) => {
+    await x.reply('luna', '@Sol A')
+    accepted(te.cmd('message.send', { conversationId: 'c1', messageId: 'm2', text: '@Sol and this' }))
+    await te.restart()
+    await te.idle()
+    assert.equal(x.luna(), 0)
+    await x.reply('sol', 'A done')
+    assert.equal(x.luna(), 1, 'the person had something for that bot in the queue')
+  })
+  for (const how of ['archive', 'cancel'] as const) await bots(async (te, x) => {
+    te.engine.db.prepare(`INSERT INTO rests (provider, account_id, model, reason, until, strikes, detail, at) VALUES ('codex', '', 'm-sol', 'limit', ?, 1, '', 1)`).run(te.clock.now() + 3600_000)
+    await x.reply('luna', '@Sol A')
+    const d = row(te, `SELECT id, state, hold_reason FROM deliveries WHERE agent_id = 'sol'`)
+    assert.deepEqual([d.state, d.hold_reason], ['queued', 'rest'])
+    if (how === 'archive') accepted(te.cmd('agent.archive', { agentId: 'sol', archived: true }))
+    else accepted(te.cmd('delivery.cancel', { deliveryId: String(d.id) }))
+    await te.idle()
+    assert.deepEqual([row(te, `SELECT state FROM deliveries WHERE agent_id = 'sol'`).state, x.luna()], ['cancelled', 1], how)
+  })
+  await bots(async (te, x) => {
+    await x.reply('luna', '@Sol A')
+    accepted(te.cmd('turn.stop', { turnId: String(row(te, `SELECT id FROM turns WHERE agent_id = 'sol'`).id) }))
+    x.of('sol').emit({ t: 'end', outcome: 'interrupted' })
+    await te.idle()
+    assert.equal(x.luna(), 0)
+  })
+})
+
+test('two bots at work in one chat: the list and the chat know both, and the one left when the other ends', async () => {
+  await bots(async (te, x) => {
+    await x.reply('luna', '@Sol A\n@Bea B')
+    const entry = () => te.engine.state().conversations.find((c) => c.id === 'c1')!
+    const seen = () => [entry().activeTurn?.agentId, entry().activeTurns?.map((y) => y.turn.agentId), te.engine.snapshot('c1')!.turn?.agentId, te.engine.snapshot('c1')!.active?.map((y) => y.agentId)]
+    assert.deepEqual(seen(), ['sol', ['sol', 'bea'], 'sol', ['sol', 'bea']])
+    await x.reply('sol', 'A done')
+    assert.deepEqual(seen(), ['bea', undefined, 'bea', ['bea']])
+    accepted(te.cmd('turn.stop', { turnId: te.engine.snapshot('c1')!.turn!.id }))
+    x.of('bea').emit({ t: 'end', outcome: 'interrupted' })
+    await te.idle()
+    assert.deepEqual(seen(), [undefined, undefined, undefined, []])
+  })
+})
+
+test('a card about calling a bot that nobody answers expires as a no, and the bot that asked goes on', async () => {
+  await bots(async (te, x) => {
+    await x.reply('luna', '@Sol A')
+    await x.reply('sol', 'A done\n@Bea check it')
+    assert.equal(x.luna(), 0)
+    te.advance(DEFAULT_SETTINGS.attentionTtlMs + 1)
+    await te.idle()
+    assert.deepEqual([row(te, 'SELECT state FROM attention').state, x.luna(), rows(te, `SELECT 1 FROM deliveries WHERE agent_id = 'bea'`).length], ['expired', 1, 0])
+  }, { bea: 'full' })
+})
+
+test('"Resume queue" frees what Stop held for a bot called into the chat too', async () => {
+  await bots(async (te, x) => {
+    accepted(te.cmd('message.send', { conversationId: 'c1', messageId: 'm2', text: '@Luna and this' }))
+    accepted(te.cmd('turn.stop', { turnId: String(row(te, `SELECT id FROM turns WHERE state = 'running'`).id) }))
+    x.of('luna').emit({ t: 'end', outcome: 'interrupted' })
+    await te.idle()
+    assert.equal(row(te, `SELECT hold_reason h FROM deliveries WHERE message_id = 'm2'`).h, 'stopped')
+    accepted(te.cmd('queue.resume', { conversationId: 'c1' }))
+    await te.idle()
+    assert.equal(row(te, `SELECT state FROM deliveries WHERE message_id = 'm2'`).state, 'running')
   })
 })

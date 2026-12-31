@@ -174,3 +174,6 @@
 .usage-win .usage-track {
   display: block;
 }
+.usage-refresh {
+  justify-self: end;
+}

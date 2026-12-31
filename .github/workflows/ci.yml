@@ -9,8 +9,9 @@ on:
 permissions:
   contents: read
 
+# The parts run at the same time; "check" at the end is what a pull request must pass.
 jobs:
-  check:
+  engine:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -19,8 +20,6 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         # 24 = what the app runs on (system Node and Electron 41) and the minimum: on 22 the test runner exits under unref'd timers
         node: [24]
-    env:
-      OPENWIZARD_UI_OUT: ${{ github.workspace }}/ui-shots
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -41,21 +40,64 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npx --no -- vite build
-      # UI tours on the systems the app ships for, on the dist/ built above. Install scripts were skipped, so fetch the Electron binary here.
-      - if: matrix.node == 24 && runner.os != 'Linux'
-        run: node node_modules/electron/install.js
-      - if: matrix.node == 24 && runner.os != 'Linux'
+
+  # UI tours on the systems the app ships for. One or two steps that fail run once more, alone, and the run's page says so (tests/ui/launch.cjs).
+  tour:
+    name: tour ${{ matrix.tour.name }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The shortest last: when fewer Macs are free than parts, it is the one that waits.
+        tour:
+          - { name: e3-1, file: smoke-e3, part: 1 }
+          - { name: e3-2, file: smoke-e3, part: 2 }
+          - { name: e2-1, file: smoke-e2, part: 1 }
+          - { name: e2-2, file: smoke-e2, part: 2 }
+          - { name: e1, file: smoke }
+        os: [windows-latest, macos-latest]
+    env:
+      OPENWIZARD_UI_OUT: ${{ github.workspace }}/ui-shots
+      OPENWIZARD_UI_PART: ${{ matrix.tour.part }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      # Install scripts were skipped, so fetch the Electron binary here.
+      - run: node node_modules/electron/install.js
+      - if: matrix.tour.name == 'e1'
         run: npx --no -- electron tests/ui/look-redirect.cjs desktop/look.cjs
-      - if: matrix.node == 24 && runner.os != 'Linux'
-        run: node tests/ui/smoke.cjs
-      - if: matrix.node == 24 && runner.os != 'Linux'
-        run: node tests/ui/smoke-e2.cjs
-      - if: matrix.node == 24 && runner.os != 'Linux'
-        run: node tests/ui/smoke-e3.cjs
-      - if: always() && matrix.node == 24
+      - run: node tests/ui/${{ matrix.tour.file }}.cjs
+      - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ui-${{ matrix.os }}
+          name: ui-${{ matrix.tour.name }}-${{ matrix.os }}
           path: ui-shots/
           retention-days: 14
           if-no-files-found: ignore
+
+  # The three names a pull request is required to pass. always(): a skipped check would count as passed.
+  check:
+    needs: [engine, tour]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [24]
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "engine, tour: $RESULTS"
+          [ "$RESULTS" = 'success success' ]

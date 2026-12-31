@@ -4,16 +4,19 @@ import { isObj, getConv } from './rows.js'
 import type { Db } from './db.js'
 import type { StateView } from '../shared/views.js'
 import { BOT_CALL_REFUSAL } from '../shared/agentTools.js'
+import { brainWriteAllowed } from '../shared/share.js'
 import { channelNode, parseTeam, resolveTeam } from '../shared/team.js'
 import { workerParent } from './mcpTools.js'
 import { openMemory } from './brain/memory.js'
-import { guestOfAgent } from './store.js'
+import { guestOf } from './shares.js'
+import { chatBots, guestOfAgent } from './store.js'
 
 type Lane = { conversationId: string; agentId: string }
 const CHAT = /^\/api\/conversations\/([^/]+)(?:\/(.+))?$/
 const CHAT_POSTS = /^(?:agent\/[a-z-]+|m365|browser|panel)$/
-/** What a guest's request still reaches through the owner's AI: the project's chats, its tasks and, to read, its notes and board. The rest
- *  (browser, panel, terminal, notepad, whatever is added later) is the owner's own. m365 and memory refuse it in their own words. */
+/** What a guest's request still reaches through the owner's AI: the project's chats, its tasks and, when the share lets them
+ *  write, its notes and board. The rest (browser, panel, terminal, notepad, whatever is added later) is the owner's own.
+ *  m365 and memory refuse it in their own words. */
 const GUEST_CHAT_POSTS = /^(?:agent\/(?:chat-read|chat-search|chat-open|progress|delegate|ask|task-[a-z]+)|m365)$/
 const GUEST_REFUSAL = "This is the project owner's own: it is not used on a guest's request."
 const GUEST_NOTE_REFUSAL = "Notes and cards are not written on a guest's request. Use propose_note: the project's owner approves it."
@@ -24,12 +27,21 @@ const has = (o: Record<string, unknown>, keys: string): boolean => Object.keys(o
 
 /** Before the body is read: null when this address is the agent's to call, else the refusal. */
 export function refusedRoute(db: Db, me: Lane, method: string, url: URL): string | null {
-  return refusedAgent(db, me, method, url) ?? (guestOfAgent(db, me.conversationId, me.agentId) !== null ? refusedGuest(method, url.pathname) : null)
+  const base = refusedAgent(db, me, method, url)
+  if (base) return base
+  const guestDeviceId = guestOfAgent(db, me.conversationId, me.agentId)
+  return guestDeviceId !== null ? refusedGuest(db, me, guestDeviceId, method, url.pathname) : null
 }
-function refusedGuest(method: string, p: string): string | null {
+function refusedGuest(db: Db, me: Lane, guestDeviceId: string, method: string, p: string): string | null {
   const chat = CHAT.exec(p)?.[2]
   if (p === '/api/look' || (chat !== undefined && !(method === 'POST' && GUEST_CHAT_POSTS.test(chat)))) return GUEST_REFUSAL
-  return method === 'POST' && p.startsWith('/api/brain/') && p !== '/api/brain/propose' ? GUEST_NOTE_REFUSAL : null
+  if (p.startsWith('/api/brain/')) {
+    const mine = getConv(db, me.conversationId)
+    const g = guestOf(db, guestDeviceId)
+    if (!mine?.project_id || !g || g.kind !== 'project' || g.targetId !== mine.project_id) return GUEST_REFUSAL
+    if (method === 'POST' && p !== '/api/brain/propose' && !brainWriteAllowed(g.scopes)) return GUEST_NOTE_REFUSAL
+  }
+  return null
 }
 function refusedAgent(db: Db, me: Lane, method: string, url: URL): string | null {
   const p = url.pathname
@@ -63,6 +75,8 @@ export function refusedBody(db: Db, me: Lane, p: string, dataDir: string, body: 
   const signed = [b.agentId, b.authorAgentId].every((a) => a === undefined || (typeof a === 'string' && ownAgent(me, a)))
     && (b.conversationId === undefined || b.conversationId === me.conversationId)
   if (p === '/api/look') return b.conversationId === me.conversationId ? null : 'owner_only'
+  // A card links a chat of this project only.
+  if (p === '/api/brain/card' && typeof b.thread === 'string' && b.thread.trim() && (getConv(db, b.thread.trim())?.project_id ?? null) !== (mine?.project_id ?? null)) return 'owner_only'
   if (p.startsWith('/api/brain/')) return signed && b.scope === (mine?.project_id ?? 'geral') ? null : 'owner_only'
   if (p === '/api/memory') return signed ? null : 'owner_only'
   if (p === '/api/memory/remove') {
@@ -101,7 +115,8 @@ export function refusedCommand(db: Db, me: Lane, body: unknown): string | null {
       if (me.agentId !== mine.agent_id) return BOT_CALL_REFUSAL
       return has(p, 'conversationId agentId title cwd projectId channel') && p.agentId === mine.agent_id && p.cwd === mine.cwd && project && asWorker(p.channel, mine) ? null : 'owner_only'
     case 'routine.create':
-      return has(p, 'routineId name agentId schedule steps prompt quiet projectId') && p.agentId === me.agentId && project
+      return has(p, 'routineId name agentId schedule steps prompt quiet projectId reportTo') && project && (p.reportTo === undefined || p.reportTo === mine.id)
+        && (p.agentId === me.agentId || chatBots(db, mine).some((b) => b.id === p.agentId))
         && (p.steps === undefined || (Array.isArray(p.steps) && p.steps.every((s) => isObj(s) && has(s, 'id kind prompt question title')))) ? null : 'owner_only'
     case 'routine.run': return has(p, 'routineId runId') && routine() ? null : 'owner_only'
     case 'routine.update': return has(p, 'routineId enabled') && routine() ? null : 'owner_only'
@@ -120,7 +135,7 @@ export function agentState(st: StateView, me: Lane): object {
   return {
     // The tools sign with this chat's agent: for a bot called into it, that is the bot.
     conversations: conversations.map((c) => (c === mine ? { ...c, agentId: me.agentId } : c)), projects, personalTeam: st.personalTeam ?? null,
-    routines: (st.routines ?? []).filter((r) => here.has(r.conversationId)),
+    routines: (st.routines ?? []).filter((r) => here.has(r.conversationId)).map(({ check: _person, ...r }) => r),
     agents: st.agents.filter((a) => seen.has(a.id)).map((a) => ({ id: a.id, name: a.name, provider: a.provider, archived: a.archived, persona: a.persona ? '{}' : null })),
     providers: st.providers.map((p) => ({ id: p.id, caps: p.caps })),
     settings: { lang: st.settings.lang },

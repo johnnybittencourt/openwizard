@@ -3,11 +3,13 @@
 // registered tree and exits. It never touches a pid whose del arrived, so foreign processes stay untouched.
 // Windows: the reaper breaks out of node's kill-on-close job (detached) so it outlives the engine, and finds a CLI's
 // grandchildren by parent pid through WMI (cscript, no PowerShell): a detached grandchild still names its dead parent.
-import { fork, spawnSync } from 'node:child_process'
+import { execFile, fork, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { cleanEnv, killPidTree, useReaper, type ReaperLink } from './procs.js'
 
 const HERE = fileURLToPath(import.meta.url)
@@ -41,21 +43,41 @@ export function startReaper(): Reaper {
   return r
 }
 
+export type Proc = { pid: number; ppid: number; at: number /* when it started */; name?: string }
+/** `pid ppid CreationDate Name` lines (WMI). */
+function parseWmi(snapshot: string): Proc[] {
+  return snapshot.split('\n').flatMap((l) => {
+    const m = /^(\d+) (\d+) (\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\.(\d{3})\d*([+-]\d+)(?: (.*?)(?:\.exe)?)?\r?$/i.exec(l)
+    if (!m) return []
+    const [pid, ppid, y, mo, d, h, mi, s, ms, off] = m.slice(1, 11).map(Number) as number[]
+    return [{ pid: pid!, ppid: ppid!, at: Date.UTC(y!, mo! - 1, d!, h!, mi!, s!, ms!) - off! * 60_000, ...(m[11] && { name: m[11] }) }] // CreationDate is local time + offset in minutes
+  })
+}
+/** `ps -o pid=,ppid=,pgid=,etime=` ([[dd-]hh:]mm:ss). A process whose parent is gone is still of its group's leader. Ages come in
+ *  whole seconds: it may have started up to one earlier than this says, never later. */
+export function parsePs(out: string, now: number): Proc[] {
+  return out.split('\n').flatMap((l) => {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)\s*$/.exec(l)
+    if (!m) return []
+    const [pid, ppid, pgid, d, h, mi, s] = m.slice(1).map((x) => Number(x ?? 0)) as number[]
+    return [{ pid: pid!, ppid: ppid === 1 && pgid !== pid ? pgid! : ppid!, at: now - (((d! * 24 + h!) * 60 + mi!) * 60 + s! + 1) * 1000 }]
+  })
+}
+
 /** Windows: the live registered pids plus every process created since its root registered whose parent chain reaches it,
  *  null without a snapshot. `snapshot` lines are "pid ppid CreationDate" (WMI). A root whose pid now belongs to a newer
  *  process was reused: neither it nor its children are touched. */
 export function winTree(roots: Map<number, number>, snapshot: string): number[] | null {
-  const kids = new Map<number, { pid: number; at: number }[]>()
+  const procs = parseWmi(snapshot)
+  return procs.length ? treeOf(roots, procs) : null
+}
+export function treeOf(roots: Map<number, number>, procs: readonly Proc[]): number[] {
+  const kids = new Map<number, Proc[]>()
   const born = new Map<number, number>()
-  for (const l of snapshot.split('\n')) {
-    const m = /^(\d+) (\d+) (\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\.(\d{3})\d*([+-]\d+)/.exec(l)
-    if (!m) continue
-    const [pid, ppid, y, mo, d, h, mi, s, ms, off] = m.slice(1).map(Number) as number[]
-    const at = Date.UTC(y!, mo! - 1, d!, h!, mi!, s!, ms!) - off! * 60_000 // CreationDate is local time + offset in minutes
-    born.set(pid!, at)
-    kids.set(ppid!, [...(kids.get(ppid!) ?? []), { pid: pid!, at }])
+  for (const p of procs) {
+    born.set(p.pid, p.at)
+    kids.set(p.ppid, [...(kids.get(p.ppid) ?? []), p])
   }
-  if (!born.size) return null
   const out = new Set<number>()
   for (const [root, since] of roots) {
     if ((born.get(root) ?? 0) > since) continue
@@ -70,8 +92,8 @@ export function winTree(roots: Map<number, number>, snapshot: string): number[] 
   return [...out]
 }
 
-const WMI = 'var e=new Enumerator(GetObject("winmgmts:").ExecQuery("SELECT ProcessId,ParentProcessId,CreationDate FROM Win32_Process"));'
-  + 'for(;!e.atEnd();e.moveNext()){var p=e.item();WScript.Echo(p.ProcessId+" "+p.ParentProcessId+" "+p.CreationDate)}'
+const WMI = 'var e=new Enumerator(GetObject("winmgmts:").ExecQuery("SELECT ProcessId,ParentProcessId,CreationDate,Name FROM Win32_Process"));'
+  + 'for(;!e.atEnd();e.moveNext()){var p=e.item();WScript.Echo(p.ProcessId+" "+p.ParentProcessId+" "+p.CreationDate+" "+String(p.Name).replace(/[^ -~]/g,"?"))}' // plain letters: one the console cannot write would end the list
 /** Windows process list via cscript (WMI); '' when Windows Script Host is unavailable. */
 function wmiSnapshot(): string {
   const f = path.join(os.tmpdir(), `reaper-${process.pid}.js`)
@@ -80,6 +102,27 @@ function wmiSnapshot(): string {
     return spawnSync('cscript', ['//nologo', '//E:jscript', f], { encoding: 'utf8', windowsHide: true, timeout: 10_000 }).stdout ?? ''
   } catch {
     return ''
+  } finally {
+    fs.rmSync(f, { force: true })
+  }
+}
+
+/** How long this computer gets to tell what runs on it. Generous: it is slow exactly when it is busy, an answer cut off is asked
+ *  for all over again, and nobody waits in front of it. */
+export const TELL_MS = 20_000
+/** Every process of this computer now; empty when the system does not tell, thrown when it took too long to. */
+export async function processes(): Promise<Proc[]> {
+  const run = promisify(execFile)
+  const opts = { windowsHide: true, timeout: TELL_MS, maxBuffer: 8 << 20 }
+  const none = (e: { killed?: boolean }): Proc[] => { if (e.killed) throw e; return [] }
+  if (process.platform !== 'win32')
+    return run('ps', ['-axo', 'pid=,ppid=,pgid=,etime='], opts).then((r) => parsePs(r.stdout, Date.now()), none)
+  const f = path.join(os.tmpdir(), `processes-${randomUUID()}.js`)
+  try {
+    fs.writeFileSync(f, WMI)
+    return parseWmi((await run('cscript', ['//nologo', '//E:jscript', f], opts)).stdout)
+  } catch (e) {
+    return none(e as { killed?: boolean })
   } finally {
     fs.rmSync(f, { force: true })
   }

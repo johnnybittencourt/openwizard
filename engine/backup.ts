@@ -8,7 +8,8 @@ import path from 'node:path'
 import { backup as sqliteBackup, DatabaseSync, type StatementSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
 import { sqliteCode } from './db.js'
-import { within } from './rows.js'
+import { writeDurable } from './durable.js'
+import { folderKey, within } from './rows.js'
 
 /** What a copy holds, by name: the engine's data dir and the notes folder (next to the chats folder). */
 export type Sources = { data: string; brain: string }
@@ -51,13 +52,14 @@ async function copyDb(from: string, to: string): Promise<void> {
   }
 }
 
-// Secrets inside engine.db that never go into a copy (a synced drive is someone else's computer): this host's relay identity
-// and invite keys, links into other people's shares, routine webhook tokens and notice destinations. They are blanked in a private
-// copy beside the live data, and only what is left goes to the backup folder, without its free pages: a sync program uploads a file as
-// soon as it is there. A restore puts back this machine's current ones. A table an older copy lacks is skipped.
+// Secrets inside engine.db that never go into a copy (a synced drive is someone else's computer): this host's relay identity and invite
+// keys, links into other people's shares, which keys were taken out of this machine's keys.json, routine webhook tokens and notice
+// destinations. They are blanked in a private copy beside the live data, and only what is left goes to the backup folder, without its free
+// pages: a sync program uploads a file as soon as it is there. A restore puts back this machine's current ones. A table an older copy lacks
+// is skipped.
 const DB_SECRETS = [
-  { read: `SELECT key, value FROM kv WHERE key = 'relay.identity' OR key LIKE 'relay.invite:%'`,
-    blank: `DELETE FROM kv WHERE key = 'relay.identity' OR key LIKE 'relay.invite:%'`, put: 'INSERT OR REPLACE INTO kv (key, value) VALUES (:key, :value)' },
+  { read: `SELECT key, value FROM kv WHERE key = 'relay.identity' OR key LIKE 'relay.invite:%' OR key LIKE 'joined.left:%' OR key = 'keys.removed'`,
+    blank: `DELETE FROM kv WHERE key = 'relay.identity' OR key LIKE 'relay.invite:%' OR key LIKE 'joined.left:%' OR key = 'keys.removed'`, put: 'INSERT OR REPLACE INTO kv (key, value) VALUES (:key, :value)' },
   { read: 'SELECT id, token FROM peer_links', blank: `UPDATE peer_links SET token = ''`, put: 'UPDATE peer_links SET token = :token WHERE id = :id' },
   { read: 'SELECT id, session FROM joined_shares', blank: `UPDATE joined_shares SET session = ''`, put: 'UPDATE joined_shares SET session = :session WHERE id = :id' },
   { read: 'SELECT id, webhook_token, notify FROM routines', blank: 'UPDATE routines SET webhook_token = NULL, notify = NULL',
@@ -102,13 +104,16 @@ function alive(pid: number): boolean {
     return (e as NodeJS.ErrnoException).code === 'EPERM'
   }
 }
+const SPARE = 256 * 1024 ** 2
+/** Free bytes the live data's drive needs for a copy of a database of `size`: the private one is as big as it, and the one without secrets
+ *  goes to the same drive or not. Either way the live database must still be able to write. */
+export const roomFor = (size: number, sameDrive: boolean) => size + (sameDrive ? size : Math.min(size, SPARE))
 /** The live database without its secrets, at `to`. */
 async function copyBlanked(live: string, to: string): Promise<void> {
   const size = [live, `${live}-wal`].reduce((n, f) => n + (fs.statSync(f, { throwIfNoEntry: false })?.size ?? 0), 0)
   let free = Infinity
   try { const d = fs.statfsSync(path.dirname(live)); free = d.bavail * d.bsize } catch { /* a drive that does not say */ }
-  // The live database shares this drive and must still be able to write while the private copy is there.
-  if (free < size * 2) throw Object.assign(new Error('no room for the private copy of the database'), { code: 'ENOSPC' })
+  if (free < roomFor(size, fs.statSync(path.dirname(live)).dev === fs.statSync(path.dirname(to)).dev)) throw Object.assign(new Error('no room for the private copy of the database'), { code: 'ENOSPC' })
   const dir = fs.mkdtempSync(path.join(path.dirname(live), `.backup-tmp-${process.pid}-`)) // private to this user
   making.add(dir)
   try {
@@ -155,6 +160,12 @@ const ACCESS = [
   { read: 'SELECT id, revoked_at, peer_hash FROM share_people',
     shut: 'UPDATE share_people SET revoked_at = coalesce(revoked_at, :now), peer_hash = NULL, peer_code_hash = NULL',
     put: 'UPDATE share_people SET revoked_at = :revoked_at, peer_hash = :peer_hash WHERE id = :id' },
+  // Commands that run by themselves (a routine's check): the ones this machine has now; one only the copy has waits for the person's yes.
+  { read: `SELECT key, value FROM kv WHERE key LIKE 'routine.check:%'`, shut: `UPDATE kv SET value = json_set(value, '$.off', :now) WHERE key LIKE 'routine.check:%'`,
+    put: `INSERT OR REPLACE INTO kv (key, value) SELECT :key, :value WHERE EXISTS (SELECT 1 FROM routines WHERE 'routine.check:' || id = :key)` },
+  // A chat that wakes by its pull request: as it is here. An old copy would tell the AI the same news again, a second computer would do the work twice.
+  { read: `SELECT key, value FROM kv WHERE key LIKE 'pr.watch:%'`, shut: `DELETE FROM kv WHERE key LIKE 'pr.watch:%' AND :now > 0`,
+    put: `INSERT OR REPLACE INTO kv (key, value) SELECT :key, :value WHERE EXISTS (SELECT 1 FROM conversations WHERE 'pr.watch:' || id = :key)` },
 ]
 /** One-use codes of the copy are spent, and the AIs of guests who are out leave with them (as in shares.ts endPerson). */
 const SPENT = ['UPDATE pairing_codes SET used_at = :now WHERE used_at IS NULL', 'UPDATE share_invites SET used_at = :now WHERE used_at IS NULL',
@@ -192,7 +203,11 @@ async function copyFolder(from: string, to: string): Promise<void> {
     const s = path.join(from, e.name), t = path.join(to, e.name)
     if (e.isDirectory()) await copyFolder(s, t)
     else if (!e.isFile() || SKIP.test(e.name)) continue
-    else if (/\.(sqlite|db)$/.test(e.name)) await copyDb(s, t)
+    else if (/\.(sqlite|db)$/.test(e.name)) await copyDb(s, t).catch((e) => {
+      if (!isDamaged(e)) throw e
+      fs.rmSync(t, { force: true })
+      return fs.promises.copyFile(s, t) // only named like one (Thumbs.db), with a password, or damaged: as it is, or no copy would ever be made
+    })
     else await fs.promises.copyFile(s, t)
   }
 }
@@ -247,7 +262,17 @@ function ownBackups(root: string, dataDir: string): BackupInfo[] {
   return listBackups(root).filter((b) => !b.machine || b.machine === id)
 }
 
-export async function createBackup(o: { src: Sources; root: string; appVersion: string; reason: BackupInfo['reason']; now: Date; keep: number; hold?: string }): Promise<BackupInfo> {
+type NewCopy = { src: Sources; root: string; appVersion: string; reason: BackupInfo['reason']; now: Date; keep: number; hold?: string }
+const lastIn = new Map<string, Promise<unknown>>()
+/** One at a time per folder: two of the same second ("back up now" and the daily one) have the same name, and would build over each other. */
+export function createBackup(o: NewCopy): Promise<BackupInfo> {
+  const key = folderKey(o.root)
+  const p = (lastIn.get(key) ?? Promise.resolve()).then(() => makeBackup(o))
+  const end = p.then(() => {}, () => {}).then(() => { if (lastIn.get(key) === end) lastIn.delete(key) })
+  lastIn.set(key, end)
+  return p
+}
+async function makeBackup(o: NewCopy): Promise<BackupInfo> {
   const name = nameOf(o.now)
   const final = path.join(o.root, name)
   const staging = path.join(o.root, `.incompleto-${name}`)
@@ -299,7 +324,7 @@ export function readBackupSettings(dataDir: string): BackupSettings {
   }
 }
 export function writeBackupSettings(dataDir: string, s: BackupSettings): void {
-  fs.writeFileSync(path.join(dataDir, 'backup-settings.json'), JSON.stringify(s, null, 2))
+  writeDurable(path.join(dataDir, 'backup-settings.json'), JSON.stringify(s, null, 2))
 }
 /** Where copies go: the chosen folder (a synced drive, say), else `backups` beside the notes and chats. */
 export const backupRoot = (s: BackupSettings, src: Sources) => (s.folder && !insideCopied(s.folder, src) ? s.folder : path.join(path.dirname(src.brain), 'backups'))
@@ -453,7 +478,7 @@ export async function backupAtStart(o: { src: Sources; dataDir: string; appVersi
       for (const l of lives) {
         const from = l === o.src.brain ? path.join(copy, 'brain') : path.join(copy, 'data', path.basename(l))
         remove(l + NEW)
-        if (fs.existsSync(from)) fs.cpSync(from, l + NEW, { recursive: true })
+        if (fs.existsSync(from)) fs.cpSync(from, l + NEW, { recursive: true, filter: (s) => !fs.lstatSync(s).isSymbolicLink() }) // a copy has none; one edited by hand could lead anywhere
       }
       const db = path.join(o.src.data, 'engine.db')
       adopt(db + NEW, db, o.now.getTime())

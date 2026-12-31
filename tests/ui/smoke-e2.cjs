@@ -20,18 +20,11 @@ const OUT = path.resolve(process.env.OPENWIZARD_UI_OUT || path.join(os.tmpdir(),
 
 // Started from plain Node: relaunch under Electron, telling the shim which node runs the fake CLI.
 if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE) {
-  const env = { ...process.env, OO_SMOKE_NODE: process.versions.electron ? process.env.OO_SMOKE_NODE ?? 'node' : process.execPath }
-  delete env.ELECTRON_RUN_AS_NODE
-  const child = spawn(require('electron'), [__filename], { env, stdio: 'inherit' })
-  child.on('exit', (code, signal) => {
-    if (code) console.error(`[ui] a janela terminou com o código ${code} (0x${(code >>> 0).toString(16)})`)
-    if (signal) console.error(`[ui] a janela foi encerrada: ${signal}`)
-    process.exit(code ?? 1)
-  })
+  require('./launch.cjs').launch(__filename, OUT, 'report-e2.json')
   return
 }
 
-const { app, BrowserWindow, nativeTheme, clipboard, ipcMain } = require('electron')
+const { app, BrowserWindow, nativeTheme, clipboard, ipcMain, powerMonitor, powerSaveBlocker } = require('electron')
 const { startOnSavedPort, stopEngine } = require(path.join(root, 'desktop', 'engine.cjs'))
 const brand = require(path.join(root, 'shared', 'brand.json'))
 const url = (f) => require('node:url').pathToFileURL(path.join(root, 'dist', ...f.split('/'))).href
@@ -44,6 +37,10 @@ const INLOG = path.join(BIN, 'inlog.jsonl')
 const W = 1440
 const H = 900
 const ONLY = process.env.OPENWIZARD_UI_ONLY?.split(',')
+// OPENWIZARD_UI_PART=1 or 2 (CI) runs the steps before SECOND_HALF, or from it on.
+const PART = Number(process.env.OPENWIZARD_UI_PART) || 0
+const SECOND_HALF = 'chave-na-caixa'
+let half = 1
 const MOD = process.platform === 'darwin' ? 'meta' : 'control'
 const PATHKEY = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'
 
@@ -55,6 +52,13 @@ const gitDir = () => {
   // Git for Windows: its cmd\ folder holds only git; the MSYS bin folders (Git Bash) bring a whole toolbox along.
   return dirs.find((d) => /[\\/]cmd$/i.test(d)) ?? dirs[0]
 }
+
+/** The plan usage of the main Claude login: saved from an earlier run (seed) and what the CLI answers when asked again. */
+const PLAN = { rate_limits_available: true, rate_limits: {
+  five_hour: { utilization: 70, resets_at: Date.now() + 2 * 3_600_000 },
+  seven_day: { utilization: 40, resets_at: Date.now() + 3 * 86_400_000 },
+  seven_day_opus: { utilization: 55, resets_at: Date.now() + 3 * 86_400_000 },
+} }
 
 // --- fake provider: a shim at a fixed path; the engine's cleanEnv drops OPENWIZARD_*, so the shim sets them itself ---
 function writeShim() {
@@ -90,6 +94,11 @@ if (argv[0] === 'auth') {
     process.exit(0)
   }
 }
+// The plan usage being read: the numbers seed() saved, for the main login only.
+if (argv.includes('--strict-mcp-config') && !argv.includes('--resume') && !argv.includes('--session-id')) {
+  Object.assign(process.env, { FAKE_USAGE_MODE: process.env.CLAUDE_CONFIG_DIR ? 'unavailable' : 'ok', FAKE_USAGE_MODELS: '[]', FAKE_USAGE_REPLY: ${JSON.stringify(JSON.stringify(PLAN))} })
+  return void import(${JSON.stringify(require('node:url').pathToFileURL(path.join(root, 'engine', 'testbin', 'fake-claude-usage.mjs')).href)})
+}
 const [rec, speed] = fs.readFileSync(path.join(__dirname, 'scenario'), 'utf8').trim().split(/\\s+/)
 const file = path.isAbsolute(rec) ? rec : path.join(${JSON.stringify(RECS)}, rec + '.jsonl')
 // Recorded paths read <cwd>: this run's folder (escaped for a JSON string inside a JSON string).
@@ -102,6 +111,8 @@ fs.writeFileSync(out, text)
 const P = ${JSON.stringify(brand.envPrefix)} + '_FAKE_'
 const env = { ...process.env, [P + 'RECORDING']: out, [P + 'INLOG']: path.join(__dirname, 'inlog.jsonl'), ...(speed ? { [P + 'SPEED']: speed } : {}) }
 const c = spawn(process.execPath, [${JSON.stringify(fake)}, ...argv.map((a) => (a === '--resume' || a === '--session-id' ? flag : a))], { stdio: 'inherit', env })
+// ./dev-server: this AI leaves a web server running, started a while after it opened and before the idle close (1.5 s here).
+if (fs.existsSync(path.join(__dirname, 'dev-server'))) setTimeout(() => spawn(process.execPath, ['-e', "require('http').createServer((q, r) => r.end('ok')).listen(0, '127.0.0.1')"], { stdio: 'ignore', windowsHide: true }), 1000)
 c.on('exit', (code) => {
   if (c.pid) fs.appendFileSync(path.join(__dirname, 'inlog.jsonl'), JSON.stringify({ pid: c.pid, at: Date.now(), kind: 'reaped', code }) + '\\n')
   process.exit(code ?? 1)
@@ -184,6 +195,7 @@ const CONV = { laranja: 'c-laranja', md: 'c-md', ctx: 'c-ctx', falha: 'c-falha',
 const MD = [
   '## Resumo', '', 'Veja a **tabela** e o código:', '', '| Fruta | Preço |', '|:--|--:|', '| laranja | 2,50 |', '| "uva, verde" | 4 |', '',
   '```js', 'console.log("oi")', '```', '', '```mermaid', 'graph TD; A-->B', '```', '',
+  '$$', '\\frac{1}{2} + \\sqrt{x}', '$$', '',
   'Um [link perigoso](javascript:alert(1)) e <script>alert(1)</script> como texto.',
 ].join('\n')
 async function seed() {
@@ -204,9 +216,9 @@ async function seed() {
   // Plan windows the footer shows: Claude (5 h urgent + weekly + opus), Codex, and Antigravity.
   fs.writeFileSync(path.join(HOME, 'limits.json'), JSON.stringify([
     ['claude', [
-      { mins: 300, usedPercent: 70, resetsAt: now + 2 * 3_600_000 },
-      { mins: 10080, usedPercent: 40, resetsAt: now + 3 * 86_400_000 },
-      { mins: 10080, usedPercent: 55, resetsAt: now + 3 * 86_400_000, label: 'Opus' },
+      { mins: 300, usedPercent: 70, resetsAt: PLAN.rate_limits.five_hour.resets_at },
+      { mins: 10080, usedPercent: 40, resetsAt: PLAN.rate_limits.seven_day.resets_at },
+      { mins: 10080, usedPercent: 55, resetsAt: PLAN.rate_limits.seven_day_opus.resets_at, label: 'Opus' },
     ]],
     ['codex', [
       { mins: 300, usedPercent: 31, resetsAt: now + 90 * 60_000 },
@@ -215,8 +227,11 @@ async function seed() {
     ['antigravity', [
       { mins: 300, usedPercent: 35, resetsAt: now + 130 * 60_000 },
       { mins: 10080, usedPercent: 12, resetsAt: now + 4 * 86_400_000 },
+      { mins: 300, usedPercent: 0, resetsAt: null, label: 'Claude + GPT' },
+      { mins: 10080, usedPercent: 20, resetsAt: now + 6 * 86_400_000, label: 'Claude + GPT' },
     ]],
   ]))
+  fs.writeFileSync(path.join(HOME, 'limits-at.json'), JSON.stringify([['claude', now], ['codex', now], ['antigravity', now]]))
   const conv = (id, title, at, ctx) => {
     const cwd = path.join(HOME, 'work', id)
     fs.mkdirSync(cwd, { recursive: true })
@@ -409,12 +424,29 @@ app.whenReady().then(async () => {
   const settle = async () => {
     for (const end = Date.now() + 30_000; Date.now() < end; await sleep(200))
       if (!liveFakes().length) return
-    throw new Error(`as CLIs falsas não terminaram: ${JSON.stringify(liveFakes())}`)
+    const stuck = liveFakes()
+    // Only this step fails: left running, it would fail every later one that waits here.
+    for (const f of stuck) try { process.kill(f.pid, 'SIGKILL') } catch {}
+    throw new Error(`as CLIs falsas não terminaram: ${JSON.stringify(stuck)}`)
   }
 
   ipcMain.handle('desktop:token', () => TOKEN)
   ipcMain.on('desktop:access', (e) => { e.returnValue = require('../../desktop/access.cjs').channelsFor('local') })
   ipcMain.on('desktop:theme', () => {})
+  // The app's own keep-awake over the system's real blocker: `holds` is what Electron says is held on this computer.
+  const asked = []
+  const holds = () => asked.filter((a) => powerSaveBlocker.isStarted(a.id)).map((a) => a.kind)
+  let refuseAwake = false
+  const awake = require(path.join(root, 'desktop', 'awake.cjs')).keepAwake({
+    blocker: { stop: (id) => powerSaveBlocker.stop(id), isStarted: (id) => powerSaveBlocker.isStarted(id), start: (kind) => {
+      if (refuseAwake) throw new Error('recusado')
+      const id = powerSaveBlocker.start(kind)
+      asked.push({ id, kind })
+      return id
+    } },
+    file: path.join(HOME, 'awake.json'), tell: (s) => win.webContents.send('desktop:awake', s) })
+  ipcMain.handle('desktop:awake-get', () => awake.state())
+  ipcMain.on('desktop:awake-set', (_e, mode) => awake.set(mode))
   nativeTheme.themeSource = 'dark'
   const guard = (wc, label) => {
     const ses = wc.session
@@ -445,7 +477,7 @@ app.whenReady().then(async () => {
     const torn = (d) => (d.error === 'net::ERR_FAILED' && began.has(d.id))
       || (['net::ERR_FAILED', 'net::ERR_NETWORK_IO_SUSPENDED', 'net::ERR_NETWORK_CHANGED'].includes(d.error) && new URL(d.url).pathname === '/api/events')
     ses.webRequest.onErrorOccurred((d) => !['net::ERR_ABORTED', 'net::ERR_CACHE_MISS'].includes(d.error) && !torn(d) && !allow?.net?.test(d.error)
-      && problems.push([current, `${d.error} ${d.method} ${d.url.replace(BASE, '')}`]))
+      && problems.push([current, `${label}: ${d.error} ${d.method} ${d.url.replace(BASE, '')}`]))
   }
   const makeWindow = async (o) => {
     const win = new BrowserWindow({ width: W, height: H, useContentSize: true, show: false, paintWhenInitiallyHidden: true,
@@ -515,7 +547,8 @@ app.whenReady().then(async () => {
   let tookOwn = false
   const shot = async (name) => {
     if (name === current) tookOwn = true
-    await until(`document.getAnimations().every((a) => a.playState !== 'running')`, 'animações terminarem', 3000).catch(() => {})
+    // A toast's countdown bar runs for as long as the toast shows: not something to wait for.
+    await until(`document.getAnimations().every((a) => a.playState !== 'running' || a.animationName === 'toast-deplete')`, 'animações terminarem', 3000).catch(() => {})
     await js('document.fonts.ready.then(() => true)')
     wc.invalidate()
     await sleep(250)
@@ -525,7 +558,8 @@ app.whenReady().then(async () => {
   }
   const sent = (type, step = current) => posts.filter((p) => p.type === type && p.step === step)
   const step = async (title, fn) => {
-    if (ONLY && !ONLY.includes(title)) return
+    if (title === SECOND_HALF) half = 2
+    if (ONLY ? !ONLY.includes(title) : PART && half !== PART) return
     current = title
     tookOwn = false
     if (nativeTheme.themeSource !== 'dark') {
@@ -583,8 +617,11 @@ app.whenReady().then(async () => {
   }
   /** A real mouse click (user activation: the clipboard needs it). */
   const press = async (id, nth = 0) => {
-    const r = await js(`(() => { const l = ${all(id)}; const e = l[${nth} < 0 ? l.length + (${nth}) : ${nth}]; if (!e) return null
+    const at = () => js(`(() => { const l = ${all(id)}; const e = l[${nth} < 0 ? l.length + (${nth}) : ${nth}]; if (!e) return null
       e.scrollIntoView({ block: 'center' }); const b = e.getBoundingClientRect(); return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) } })()`)
+    // The page may still be growing: a click where the button just was lands on its neighbour.
+    let r = await at()
+    for (let i = 0, was = null; r && i < 30 && !(was && was.x === r.x && was.y === r.y); i++) (was = r), await sleep(100), (r = await at())
     ok(r, `não achei [data-testid=${id}]`)
     for (const type of ['mouseMove', 'mouseDown', 'mouseUp']) wc.sendInputEvent({ type, x: r.x, y: r.y, button: 'left', clickCount: 1 })
     await sleep(100)
@@ -772,6 +809,55 @@ app.whenReady().then(async () => {
       await shot('subagente-aberto')
       await click('subagent-back')
       await until(`decodeURIComponent(location.hash.slice(4)) === ${JSON.stringify(parent)} && ${all('subagent-card')}.length === 3`, 'o link de volta retorna à conversa principal')
+    })
+
+    await step('pedido-da-tarefa-no-chat-principal', async () => {
+      // A task of the chat, and a task of that task, ask for something: both are answered in the main chat, which says who asks.
+      const main = await newConv('Chat que distribui')
+      const task = async (of, name) => {
+        const id = `w-${randomUUID().slice(0, 8)}`
+        await cmd('conversation.create', { conversationId: id, agentId: 'claude', channel: JSON.stringify({ worker_of: of, task: name }) })
+        return id
+      }
+      const first = await task(main, 'Criar a pasta')
+      const second = await task(first, 'Escolher a cor')
+      await openConv(main)
+      ok(!(await has('task-asks')), 'pedido de tarefa sem nenhuma tarefa pedindo')
+      scenario('claude-approval-allow')
+      await cmd('message.send', { conversationId: first, messageId: randomUUID(), text: 'crie a pasta' })
+      await until(`!!${tid('task-ask')} && !!${tid('approve')}`, 'o cartão da tarefa no chat principal', 15_000)
+      ok((await text('task-ask')).includes('Criar a pasta'), `o cartão não diz qual tarefa pede: ${await text('task-ask')}`)
+      ok((await text('approve-chat')).includes('nesta tarefa'), `a permissão é da tarefa, não deste chat: ${await text('approve-chat')}`)
+      scenario('claude-ask-question')
+      await cmd('message.send', { conversationId: second, messageId: randomUUID(), text: 'pergunte a cor' })
+      await until(`${all('task-ask')}.length === 2 && ${all('question-option')}.length >= 2`, 'a pergunta da tarefa da tarefa', 15_000)
+      await sleep(300)
+      await shot('pedido-da-tarefa')
+      // Letters go to no card while the focus is in none of them; the chat's own box stays free.
+      await js(`document.activeElement?.blur()`)
+      key('a')
+      await sleep(300)
+      ok(!sent('attention.answer').length && (await has('approve')), 'a letra solta respondeu a tarefa')
+      const loaded = new Promise((r) => wc.once('did-finish-load', r))
+      wc.reload()
+      await loaded
+      await until(`${all('task-ask')}.length === 2`, 'os pedidos continuam depois de recarregar', 15_000)
+      await js(`document.documentElement.dataset.theme = 'light'`)
+      await sleep(300)
+      await shot('pedido-da-tarefa-claro')
+      await js(`delete document.documentElement.dataset.theme`)
+      await js(`${all('task-ask')}[1].scrollIntoView({ block: 'end' })`)
+      await sleep(200)
+      await shot('pergunta-da-tarefa')
+      scenario('claude-turn') // the tasks' results wake the chats that handed them out
+      await click('question-option', 1)
+      await until(`${all('task-ask')}.length === 1 && !${tid('question')}`, 'a pergunta foi respondida no chat principal', 15_000)
+      ok(Object.values((await snap(second)).attention).every((x) => x.state === 'answered'), 'a resposta não chegou à tarefa')
+      // Answered elsewhere: it leaves this chat too.
+      const [q] = Object.values((await snap(first)).attention).filter((x) => x.state === 'pending')
+      await cmd('attention.answer', { attentionId: q.id, decision: 'allow' })
+      await until(`!${tid('task-asks')}`, 'respondido em outro lugar, some daqui', 15_000)
+      await settle()
     })
 
     await step('enviar-e-transmitir', async () => {
@@ -1706,6 +1792,15 @@ app.whenReady().then(async () => {
     })
 
     await step('markdown-tabela-codigo', async () => {
+      const math = (v) => js(`localStorage.setItem('openwizard.settings.values', JSON.stringify({ ...JSON.parse(localStorage.getItem('openwizard.settings.values') ?? '{}'), mathRenderingEnabled: ${v} })), 0`)
+      const reload = async () => {
+        const loaded = new Promise((r) => wc.once('did-finish-load', r))
+        wc.reload()
+        await loaded
+      }
+      await until(`!!${tid('shell')}`, 'a página').catch(() => go('#/', 'shell'))
+      await math(true)
+      await reload()
       await openConv(CONV.md)
       await until(`!!${tid('table-copy-csv')}`, 'tabela com Copiar como CSV')
       clipboard.writeText('')
@@ -1718,11 +1813,27 @@ app.whenReady().then(async () => {
       await press('code-copy', 0)
       await sleep(400)
       ok(clipboard.readText().trim() === 'console.log("oi")', `código: ${JSON.stringify(clipboard.readText())}`)
+      // Drawn, with its own letters and stylesheet: a new version of the library changes all three.
+      await until(`!!document.querySelector('[data-testid=msg-agent] .md-math-block .mfrac') && [...document.fonts].some((f) => /KaTeX_Main/.test(f.family) && f.status === 'loaded')
+        && getComputedStyle(document.querySelector('[data-testid=msg-agent] .katex-mathml')).position === 'absolute'`, 'fórmula desenhada')
       const card = await js(`${all('msg-agent')}.at(-1).innerText`)
       ok(card.includes(T('md.diagram')), 'bloco mermaid sem "Diagrama"')
       ok(card.includes('<script>alert(1)</script>'), '<script> não aparece como texto')
       ok(await js(`!document.querySelector('[data-testid=msg-agent] script') && ![...document.querySelectorAll('[data-testid=msg-agent] a')].some((a) => /^javascript:/i.test(a.getAttribute('href') ?? ''))`), 'javascript: virou link ou <script> virou elemento')
       ok(card.includes('link perigoso'), 'o texto do link sumiu')
+      await shot('markdown-tabela-codigo')
+      nativeTheme.themeSource = 'light'
+      await sleep(400)
+      await shot('markdown-tabela-codigo-claro')
+      await width(560)
+      await js(`document.querySelector('.md-math-block').scrollIntoView({ block: 'center' })`)
+      try { await shot('markdown-tabela-codigo-estreito') } finally {
+        await width(W)
+        nativeTheme.themeSource = 'dark'
+        await math(false)
+        await reload()
+        await sleep(400)
+      }
     })
 
     await step('markdown-streaming-e-video', async () => {
@@ -1877,7 +1988,11 @@ app.whenReady().then(async () => {
       scenario(slowWriter(30))
       await sendText('Escreva um pouco.')
       await until(said('Depois 5'), 'a resposta crescendo', 15_000)
-      await js(`${TL}.scrollTop = 0; ${TL}.dispatchEvent(new Event('scroll'))`)
+      // Text can land before the page hears of the scroll (a slow machine): the person who went up stays there.
+      await js(`window.__hold = (e) => e.stopImmediatePropagation(), addEventListener('scroll', window.__hold, true), ${TL}.scrollTop = 0`)
+      try { await until(said('Depois 9'), 'texto antes do aviso de rolagem') } finally { await js(`removeEventListener('scroll', window.__hold, true)`) }
+      ok(await js(`${TL}.scrollTop < 40`), 'o texto novo levou de volta ao fim quem tinha subido')
+      await js(`${TL}.dispatchEvent(new Event('scroll'))`)
       await until(`!!${tid('to-bottom')}`, 'botão de ir ao fim')
       await click('to-bottom')
       await turnDone(c2)
@@ -1897,12 +2012,7 @@ app.whenReady().then(async () => {
           window.__unfetch = () => { window.fetch = real } })()`)
         try {
           const rows = await js(`${all('msg-person')}.length`)
-          // Text that lands before the scroll event takes the list back to the end (a slow machine): scroll again, as a person would.
-          let y
-          for (let i = 0; i < 20 && !(await js('window.__older')); i++) {
-            y = await js(`${TL}.scrollTop = 60, window.__row = ${all('msg-person')}[1], window.__row.getBoundingClientRect().top`)
-            await sleep(100)
-          }
+          const y = await js(`${TL}.scrollTop = 60, window.__row = ${all('msg-person')}[1], window.__row.getBoundingClientRect().top`)
           await until(`${all('msg-person')}.length > ${rows} + 5`, `${label}: a página mais antiga`)
           await sleep(500)
           const r = await js('({ y: window.__row.getBoundingClientRect().top, on: window.__row.isConnected, n: window.__older })')
@@ -2189,6 +2299,69 @@ app.whenReady().then(async () => {
       const box = await js(`(() => { const e = ${tid('composer-input')}, cs = getComputedStyle(e); return { h: e.getBoundingClientRect().height, lh: parseFloat(cs.lineHeight), max: cs.maxHeight } })()`)
       ok(box.h >= box.lh * 2.9, `caixa baixa: ${JSON.stringify(box)}`)
       await shot('compositor-mais-alto-sem-faixa-git')
+    })
+
+    await step('chave-na-caixa', async () => {
+      const KEY = `sk-proj-${'a1B2c3D4'.repeat(4)}`
+      const c = await newConv('Chave na caixa')
+      await openConv(c)
+      await type('composer-input', `Teste o acesso com ${KEY}`)
+      await until(`!!${tid('secret-notice')}`, 'aviso de chave na caixa')
+      ok((await text('secret-notice')).includes(T('cmp.key.title')), await text('secret-notice'))
+      await shot('chave-na-caixa')
+      nativeTheme.themeSource = 'light'
+      await sleep(400)
+      await shot('chave-na-caixa-claro')
+      nativeTheme.themeSource = 'dark'
+      // Closed: not asked again about the same key, still asked about another; and it never holds a send back.
+      await js(`${tid('secret-notice')}.querySelector('.cb-dismiss').click()`)
+      await until(`!${tid('secret-notice')}`, 'aviso fechado')
+      await wc.insertText(' agora')
+      await sleep(400)
+      ok(!(await js(`!!${tid('secret-notice')}`)), 'a mesma chave foi avisada de novo')
+      await wc.insertText(' e a senha: Tr0vao!azul')
+      await until(`!!${tid('secret-notice')}`, 'aviso da outra chave')
+      // Typed on and corrected, it is still about to be sent; back from another chat too.
+      await wc.insertText('9')
+      await sleep(300)
+      key('Backspace')
+      await sleep(300)
+      ok(await js(`!!${tid('secret-notice')}`), 'o aviso sumiu ao corrigir a senha')
+      await openConv(await newConv('Outro chat'))
+      await openConv(c)
+      await until(`!!${tid('secret-notice')}`, 'aviso de volta com a senha ainda na caixa')
+      const sent = () => posts.filter((p) => p.type === 'message.send' && p.payload.text.includes('Tr0vao!azul')).length
+      const before = sent()
+      key('Enter')
+      await until(`${tid('composer-input')}.value === '' && !${tid('secret-notice')}`, 'Enter enviou com o aviso aberto')
+      ok(sent() === before + 1, 'a mensagem não foi')
+      await turnDone(c)
+    })
+
+    await step('arquivo-de-chaves-estragado', async () => {
+      allow = { net: /ERR_BLOCKED_BY_CLIENT|ERR_FAILED|ERR_CONNECTION|ERR_SOCKET_NOT_CONNECTED|ERR_EMPTY_RESPONSE/, console: /net::ERR_|Failed to (load resource|fetch)|401/, http: /^(401|503) / }
+      const reload = async () => {
+        const loaded = new Promise((r) => wc.once('did-finish-load', r))
+        wc.reload()
+        await loaded
+        await until(`!!${tid('shell')} && !${tid('offline-band')}`, 'página de volta', 15_000)
+      }
+      await stopEngine(engine)
+      for (const f of ['keys.json', 'connectors.json']) fs.writeFileSync(path.join(HOME, f), Buffer.alloc(80))
+      await startApp()
+      await reload()
+      await until(`!!${tid('band-lost-keys')} && !!${tid('band-lost-connectors')}`, 'avisos dos arquivos estragados', 10_000)
+      await shot('arquivo-de-chaves-estragado')
+      nativeTheme.themeSource = 'light'
+      await sleep(400)
+      await shot('arquivo-de-chaves-estragado-claro')
+      nativeTheme.themeSource = 'dark'
+      for (const k of ['keys', 'connectors']) await js(`${tid(`band-lost-${k}`)}.querySelector('button').click()`)
+      await reload()
+      await sleep(500)
+      ok(!(await js(`!!${tid('band-lost-keys')} || !!${tid('band-lost-connectors')}`)), 'o aviso fechado voltou')
+      ok(fs.readdirSync(HOME).filter((f) => /^(keys|connectors)\.json\.unreadable-/.test(f)).length === 2, 'os arquivos estragados não foram guardados')
+      tookOwn = true
     })
 
     // --- the browser window: no preload, the token in the address, fake voice ---
@@ -2533,10 +2706,11 @@ app.whenReady().then(async () => {
         await until(`!!${tid('question')}`, 'a pergunta aparece depois do envio', 5000)
         const p = sent('message.send').find((x) => x.payload.conversationId === c2 && x.payload.text === typed2)?.payload
         ok(p?.mode === 'queue' && !p.restart, `o envio não foi para a fila: ${JSON.stringify(p)}`)
-        const s = await snap(c2)
+        let s = await snap(c2)
+        for (const end = Date.now() + 5000; !s.queue.some((x) => x.state === 'queued') && Date.now() < end; s = await snap(c2)) await sleep(50) // the box shows it before the engine has it
         ok(await asks(c2) && s.turn, 'o envio encerrou o turno e a pergunta')
         const row = s.queue.find((x) => x.state === 'queued')
-        ok(row, 'a mensagem não está na fila')
+        ok(row, `a mensagem não está na fila: ${JSON.stringify({ queue: s.queue, turn: s.turn?.state })}`)
         await cmd('delivery.cancel', { deliveryId: row.deliveryId })
         await click('question-option', 1)
         await until(`!${tid('question')}`, 'pergunta respondida', 10_000)
@@ -2577,6 +2751,9 @@ app.whenReady().then(async () => {
       await until(`${tid('routine-save')}.disabled && document.body.innerText.includes(${JSON.stringify(T('error.bad_schedule'))})`, 'cron inválido recusado na hora')
       await js(`${tid('routine-cron')}.select()`), await wc.insertText(FAR_CRON)
       await until(`!${tid('routine-save')}.disabled`, 'cron válido')
+      await js(`${tid('routine-check-command')}.focus()`), await wc.insertText('node verificar.cjs')
+      await click('routine-check-give')
+      await js(`${tid('routine-check')}.scrollIntoView({ block: 'center' })`)
       await shot('rotinas-form')
       await js(`${tid('routine-save')}.click(); ${tid('routine-save')}.click()`) // a double click makes one
       // A new routine opens straight in its flow editor: trigger + one agent.
@@ -2600,6 +2777,40 @@ app.whenReady().then(async () => {
       await js(`location.hash = '#/rotinas'`), await until(`${all('routine')}.some((x) => x.innerText.includes('Resumo da manhã'))`, 'cartão na lista')
       await shot('rotinas-lista')
       // Calendário: the run that just finished and the next planned ones, in this week.
+      // The check before a scheduled run: tested by hand (no AI), its answers in the list and in the history.
+      ok(r.check?.command === 'node verificar.cjs' && r.check.give, `verificação salva: ${JSON.stringify(r.check)}`)
+      const checkCwd = (await state()).conversations.find((c) => c.id === r.conversationId).cwd
+      fs.writeFileSync(path.join(checkCwd, 'verificar.cjs'), `console.log('Nenhum pedido novo desde ontem.'); process.exitCode = 1`)
+      await js(`${all('routine')}.find((x) => x.innerText.includes('Resumo da manhã')).querySelector('.rt-name').click()`)
+      await until(`!!${tid('routine-check-test')}`, 'verificação no formulário')
+      await click('routine-check-test')
+      await until(`${tid('routine-check-result')}?.innerText.includes('Nenhum pedido novo')`, 'teste da verificação', 15_000)
+      await js(`${tid('routine-check')}.scrollIntoView({ block: 'center' })`)
+      await shot('rotina-verificacao')
+      key('Escape')
+      // Checks of scheduled times, and a command that came with a restored copy, as the engine writes them.
+      const now = Date.now(), db = new (require('node:sqlite').DatabaseSync)(path.join(HOME, 'engine.db'))
+      db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(JSON.stringify({ ...r.check, off: now, log: [{ state: 'failed', why: 'exit', code: 7, n: 1, from: now + 2, at: now + 2, text: 'sem acesso' },
+        { state: 'skipped', code: 1, n: 14, from: now - 9e6, at: now + 1 }] }), `routine.check:${r.id}`)
+      db.close()
+      await cmd('routine.update', { routineId: r.id, quiet: true })
+      await until(`${tid('routine-check-last')}?.innerText.includes('7')`, 'o cartão diz por que a IA não rodou')
+      await shot('rotina-verificacao-cartao')
+      await js(`${all('routine')}.find((x) => x.innerText.includes('Resumo da manhã')).querySelector('.rt-name').click()`)
+      await until(`!!${tid('routine-check-allow')}`, 'comando de uma cópia pede a liberação')
+      await js(`${tid('routine-check')}.scrollIntoView({ block: 'center' })`)
+      await shot('rotina-verificacao-liberar')
+      nativeTheme.themeSource = 'light'
+      await sleep(400)
+      await shot('rotina-verificacao-liberar-claro')
+      nativeTheme.themeSource = 'dark'
+      await click('routine-check-allow')
+      await until(`!${tid('routine-check-allow')}`, 'comando liberado')
+      key('Escape')
+      await js(`location.hash = '#/rotinas/${encodeURIComponent(r.id)}'`)
+      await until(`${all('flow-check-chip')}.length === 2`, 'verificações no histórico')
+      await shot('rotina-verificacao-historico')
+      await js(`location.hash = '#/rotinas'`), await until(`!!${tid('routines')}`, 'lista')
       await click('rt-view-week')
       await until(`!!document.querySelector('[data-testid=rt-week] .cal-chip[data-state=done]')`, 'execução no calendário')
       await shot('rotinas-calendario')
@@ -2608,11 +2819,25 @@ app.whenReady().then(async () => {
     })
 
     await step('bots', async () => {
-      // On by default: the gallery creates a bot (an agent with a persona) and opens its conversation.
+      // On by default: with no bot the page leads to the gallery, which creates one (an agent with a persona) and shows it among the person's own.
       ok(await js(`!!document.querySelector('[data-testid=nav-bots]')`), 'bots ligados por padrão')
       await js(`localStorage.setItem('openwizard.bots', '1'); location.hash = '#/bots'`)
       await win.reload()
       await until(`!!${tid('bots')} && !!document.querySelector('[data-testid=nav-bots]')`, 'página de bots')
+      if (!(await state()).agents.some((a) => a.persona && !a.archived)) {
+        await until(`!!${tid('bots-empty')}`, 'estado vazio leva à galeria')
+        ok(!(await has('bots-search')), 'busca apareceu sem bots')
+        await shot('bots-vazio')
+        await click('bots-tab-channels')
+        await until(`!!${tid('channels-need-bots')}`, 'sem bots, a aba de canais leva à galeria')
+        ok(!(await has('channel-new')) && !(await has('channel-form')), 'dá para abrir um canal que não tem como ser criado')
+        await shot('bots-canais-sem-bots')
+        await click('bots-tab-yours')
+        await until(`!!${tid('bots-open-gallery')}`, 'de volta a Seus bots')
+        await click('bots-open-gallery')
+      } else await click('bot-new')
+      await until(`location.hash === '#/bots/galeria' && !!${tid('bot-tpl-reviewer')}`, 'galeria aberta')
+      ok(await js(`${tid('bots-tab-gallery')}.getAttribute('aria-current') === 'page' && !document.querySelector('.bot-card-own')`), 'os bots da pessoa aparecem na galeria')
       await shot('bots-galeria')
       await click('bot-tpl-reviewer')
       await until(`!!${tid('bot-form')}`, 'formulário do bot')
@@ -2636,23 +2861,31 @@ app.whenReady().then(async () => {
       block = null
       await sleep(600) // past the double-click guard
       await click('bot-create')
-      await until(`location.hash.startsWith('#/c/')`, 'conversa do bot')
+      await until(`location.hash.startsWith('#/bots/ver/') && !!document.querySelector('.bot-card-own[data-wanted] .bot-card-open:focus')`, 'o bot novo aparece em Seus bots, com o foco')
+      ok(!(await has('bot-form')), 'o formulário continuou aberto')
       ok((await state()).agents.length === botsBefore + 1, 'tentar de novo criou outro bot')
+      await shot('bots-novo-nos-seus')
+      key('Enter')
       await until(`/^#\\/c\\//.test(location.hash)`, 'conversa do bot aberta')
       await sleep(500)
       await shot('bots-conversa')
       await js(`location.hash = '#/bots'`)
-      await until(`document.querySelectorAll('[data-testid=bots] .bot-card, [data-testid=bots] [class*=mine] [class*=card]').length > 0 || !!document.querySelector('[data-testid=bots]')`, 'seus bots')
+      await until(`document.querySelectorAll('.bot-card-own').length > 0 && !${tid('bot-tpl-dev')}`, 'seus bots, sem a galeria')
       await shot('bots-seus')
       // Channel: a second bot, then a channel in a project led by the first one (hat) with the other as member.
+      await go('#/bots/galeria', 'bot-tpl-dev')
       await click('bot-tpl-dev')
       await until(`!!${tid('bot-form')}`, 'formulário do segundo bot')
       await js(`(() => { const el = document.querySelector('[data-testid=bot-ai]'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, 'claude'); el.dispatchEvent(new Event('change', { bubbles: true })) })()`)
       await click('bot-create')
+      await until(`!!document.querySelector('.bot-card-own[data-wanted]')`, 'segundo bot em Seus bots')
+      await js(`document.querySelector('.bot-card-own[data-wanted] .bot-card-open').click()`)
       await until(`location.hash.startsWith('#/c/')`, 'segundo bot aberto')
       const theoConv = decodeURIComponent((await js('location.hash')).slice(4))
       await cmd('project.create', { projectId: randomUUID(), name: 'site', conversationId: theoConv })
       await js(`location.hash = '#/bots'`)
+      await until(`!!${tid('bots-tab-channels')}`, 'aba de canais')
+      await click('bots-tab-channels')
       await until(`!!${tid('channel-new')}`, 'seção de canais')
       await click('channel-new')
       await until(`!!${tid('channel-form')}`, 'formulário do canal')
@@ -3036,6 +3269,7 @@ app.whenReady().then(async () => {
       await until(`${tid('share-new-scope-team')}.getAttribute('aria-checked') === 'true'`, 'escopo Editar a equipe ligado')
       await click('share-create')
       await until(`${all('share-card')}.length === 1 && ${tid('share-card')}.innerText.includes(${JSON.stringify(proj.name)})`, 'compartilhamento criado')
+      await until(`${tid('share-invite-btn')}.getBoundingClientRect().bottom <= innerHeight`, 'o cartão com Gerar convite aparece na tela')
       await click('share-invite-ttl')
       await until(`!!document.querySelector('.pop:popover-open [role=option]')`, 'opções de validade')
       await js(`[...document.querySelectorAll('.pop:popover-open [role=option]')].find((o) => o.innerText.includes(${JSON.stringify(T('share.ttl.1h'))}))?.click()`)
@@ -3143,7 +3377,7 @@ app.whenReady().then(async () => {
       await cmd('conversation.create', { conversationId: asks, agentId: 'claude', projectId: proj.id, title: 'Rodar echo' })
       scenario('claude-bash-echo')
       await cmd('message.send', { conversationId: asks, messageId: randomUUID(), text: 'Use a ferramenta Bash agora para executar: echo oi' })
-      allow = { http: /^403 /, console: /403/ } // her page also asks for things that are the owner's only
+      allow = { http: /^403 |^409 .*\/api\/brain\/card$/, console: /403|409/ } // her page also asks for things that are the owner's only
       const desk = wc
       const maria = await makeWindow({ label: 'convidada', prelude: PRELUDE, prefs: { partition: 'maria' } })
       const [cookieName, ...cookieValue] = cookie.split('=')
@@ -3175,7 +3409,121 @@ app.whenReady().then(async () => {
       await until(`(${tid('question-row')}?.innerText ?? '').includes(${JSON.stringify(P('tl.askOwner'))})`, 'a pergunta diz que espera o dono', 15_000)
       ok(!(await has('question')) && (await has('composer-input')), 'a convidada não tem o painel de resposta')
       await shot('pergunta-convidada')
+      // The project's Segundo Cérebro and Kanban: Maria edits a note and a card while the owner looks at them.
+      const brain = async (p, body) => { const r = await api(`/api/brain/${p}`, { method: 'POST', body: JSON.stringify({ scope: proj.id, ...body }) }); ok(r.status === 200, `${p}: ${JSON.stringify(r.body)}`); return r.body }
+      await brain('note', { path: 'plano.md', text: '# Plano\n\nPrimeira versão do dono.\n' })
+      const card = await brain('card', { title: 'Página inicial', status: 'doing', assignee: 'Ana', description: 'Banner e preços.' })
+      const idea = await brain('propose', { path: 'ideia.md', text: '# Ideia da IA\n', agentId: 'claude' })
+      const noteHash = `#/cerebro/nota/${encodeURIComponent(proj.id)}/plano.md`
+      const cardIs = (words) => `[...document.querySelectorAll('.board-card')].find((e) => e.innerText.includes(${JSON.stringify(words)}))`
+      const write = async (sel, words) => {
+        await js(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); e.focus(); e.select() })()`)
+        await wc.insertText(words)
+      }
+      const reads = `document.querySelector('.brain-read')?.innerText ?? ''`
       on({ webContents: desk })
+      await js(`location.hash = ${JSON.stringify(noteHash)}`)
+      await until(`(${reads}).includes('Primeira versão')`, 'a nota aberta no dono')
+      on(maria)
+      await js(`location.hash = ${JSON.stringify(noteHash)}`)
+      await until(`(${reads}).includes('Primeira versão') && !!${tid('brain-edit')}`, 'a convidada abre a nota e pode editar')
+      await click('brain-edit')
+      await until(`!!document.querySelector('.brain-editor')`, 'editor da convidada')
+      await write('.brain-editor', '# Plano\n\nMaria escreveu esta versão.\n')
+      await click('brain-save')
+      await until(`(${reads}).includes('Maria escreveu') && !!${tid('brain-more')}`, 'nota da convidada salva')
+      await click('brain-more')
+      await until(`!!${tid('brain-history')} && !!${tid('brain-delete-owner-only')} && !${tid('brain-delete')}`, 'menu da convidada: só o dono exclui')
+      await shot('cerebro-convidada')
+      await click('brain-history')
+      await until(`!!${tid('brain-hist')} && ${tid('brain-hist')}.innerText.includes('Maria')`, 'histórico com o nome dela')
+      // The owner saves while she types: nothing of hers is lost, nothing of the owner's is overwritten before she saw it.
+      const saved = async () => (await api(`/api/brain/note?scope=${encodeURIComponent(proj.id)}&path=plano.md`)).body
+      const ownerWrites = async (text) => brain('note', { path: 'plano.md', text, hash: (await saved()).hash })
+      const wasAllowed = allow
+      allow = { http: /^40[39] /, console: /40[39]/ } // both refusals are the point
+      const both409 = async (hers, theirs) => {
+        await click('brain-edit')
+        await until(`!!document.querySelector('.brain-editor')`, 'editor de novo')
+        await write('.brain-editor', hers)
+        await ownerWrites(theirs)
+        await click('brain-save')
+        await until(`${tid('conflict-text')}?.innerText.includes(${JSON.stringify(theirs)}) && document.querySelector('.brain-editor').value === ${JSON.stringify(hers)}`, 'nota: os dois textos na tela')
+        ok((await saved()).content === theirs, 'nota: nada gravado por cima')
+      }
+      await both409('Texto dela', 'DB_PASSWORD=hunter2Xy')
+      await shot('nota-conflito')
+      await click('brain-theirs')
+      await until(`!${tid('conflict')} && (${reads}).includes('DB_PASSWORD')`, 'nota: fica o que estava salvo')
+      await both409('Maria escreveu por escolha', 'Mais uma do dono')
+      await click('brain-overwrite')
+      await until(`!${tid('conflict')} && (${reads}).includes('por escolha')`, 'nota: a dela foi salva')
+      ok((await saved()).content === 'Maria escreveu por escolha', 'nota: gravada por escolha')
+      // The version that held a password is the owner's to read.
+      await click('brain-more')
+      await click('brain-history')
+      await until(`document.querySelectorAll('.brain-revs .brain-item').length === 5`, 'cinco versões')
+      await js(`document.querySelectorAll('.brain-revs .brain-item')[2].click()`)
+      await until(`${tid('brain-rev-hidden')}?.innerText.includes(${JSON.stringify(P('error.brain_old_secret'))}) && !${tid('brain-restore')}`, 'versão com senha não aparece para ela')
+      await shot('versao-escondida')
+      allow = wasAllowed
+      on({ webContents: desk })
+      await until(`(${reads}).includes('Maria escreveu')`, 'o dono vê a nota dela sem recarregar')
+      await click('brain-more')
+      await click('brain-history')
+      await until(`!!${tid('brain-hist')} && ${tid('brain-hist')}.innerText.includes('Maria')`, 'o dono vê quem escreveu')
+      await shot('cerebro-dono-ve')
+      await click('brain-tab-board')
+      await until(`!!${cardIs('Página inicial')}`, 'quadro do dono')
+      on(maria)
+      await click('brain-tab-board')
+      await until(`!!${cardIs('Página inicial')}`, 'quadro da convidada')
+      await js(`${cardIs('Página inicial')}.click()`)
+      await until(`!!document.querySelector('.board-dialog-title')`, 'cartão aberto')
+      await write('.board-dialog-title', 'Página inicial nova')
+      await shot('cartao-convidada')
+      ok(!(await has('board-delete')) && (await has('board-delete-owner-only')), 'convidada: excluir é do dono')
+      // Meanwhile the owner changes another field, then the same one: the first stays, the second is asked.
+      await brain('card', { path: card.path, assignee: 'Bia' })
+      await js(`document.querySelector('.board-dialog button[type=submit]').click()`)
+      await until(`!document.querySelector('.board-dialog') && !!${cardIs('Página inicial nova')}`, 'cartão da convidada salvo')
+      on({ webContents: desk })
+      await until(`!!${cardIs('Página inicial nova')}`, 'o dono vê o cartão dela sem recarregar')
+      const both = (await api(`/api/brain/board?scope=${encodeURIComponent(proj.id)}`)).body.cards.find((c) => c.path === card.path)
+      ok(both.assignee === 'Bia' && both.title === 'Página inicial nova', `as duas mudanças ficam: ${JSON.stringify(both)}`)
+      await shot('quadro-dono-ve')
+      on(maria)
+      await js(`${cardIs('Página inicial nova')}.click()`)
+      await until(`!!document.querySelector('.board-dialog-title')`, 'cartão aberto de novo')
+      await write('.board-dialog-title', 'Título da Maria')
+      await brain('card', { path: card.path, title: 'Título do dono' })
+      await js(`document.querySelector('.board-dialog button[type=submit]').click()`)
+      await until(`!!${tid('board-theirs')} && !!${tid('board-mine')}`, 'os dois mudaram o título: ela escolhe')
+      await shot('cartao-conflito')
+      await click('board-theirs')
+      await until(`document.querySelector('.board-dialog-title').value === 'Título do dono'`, 'o título do dono entra')
+      await js(`document.querySelector('.board-dialog-head .icon-btn').click()`)
+      await click('brain-tab-proposals')
+      await until(`!!${tid('brain-proposal-owner-only')} && !${tid('brain-proposal-approve')}`, 'propostas: quem decide é o dono')
+      // Only reading: the same places, with nothing to edit.
+      const share = (await api('/api/shares')).body.shares[0]
+      ok((await api(`/api/shares/${share.id}/scopes`, { method: 'POST', body: JSON.stringify({ scopes: ['view'] }) })).status === 200, 'só ver')
+      await maria.loadURL(`${BASE}/?v${noteHash}`)
+      await until(`(${reads}).includes('Maria escreveu')`, 'só ver: a nota abre')
+      ok(!(await has('brain-edit')) && !(await has('brain-new')), 'só ver: nada para editar na nota')
+      await shot('cerebro-so-ver')
+      await click('brain-tab-board')
+      await until(`!!${cardIs('Título do dono')}`, 'só ver: quadro')
+      ok(!(await js(`!!document.querySelector('.board-col-add') || !!document.querySelector('.board-card[draggable=true]')`)), 'só ver: sem criar nem arrastar')
+      await js(`${cardIs('Título do dono')}.click()`)
+      await until(`document.querySelector('.board-dialog-title')?.readOnly === true && !document.querySelector('.board-dialog button[type=submit]')`, 'só ver: cartão só de leitura')
+      await shot('quadro-so-ver')
+      ok((await api(`/api/shares/${share.id}/scopes`, { method: 'POST', body: JSON.stringify({ scopes: share.scopes }) })).status === 200, 'permissões de volta')
+      on({ webContents: desk })
+      // Later steps count notes, cards and proposals.
+      await brain('proposal/reject', { id: idea.id })
+      await brain('remove', { path: card.path })
+      await brain('remove', { path: 'plano.md' })
       maria.destroy()
       await openConv(asks)
       await until(`!!${tid('approve')}`, 'o dono tem o botão')
@@ -3273,6 +3621,40 @@ app.whenReady().then(async () => {
       await until(`!!${tid('task-status')} && document.querySelector('[data-testid=task-sheet]').innerText.includes('Revisar o deploy')`, 'ficha da tarefa')
       await sleep(300)
       await shot('tarefa')
+      // "Pronto quando" changed by someone else while it is being written here: leaving the field writes nothing, both texts stay in sight.
+      const found = async () => {
+        for (const sc of [...(await api('/api/state')).body.projects.map((p) => p.id), 'geral']) {
+          const card = (await api(`/api/brain/board?scope=${encodeURIComponent(sc)}`)).body?.cards?.find((c) => c.title === 'Revisar o deploy')
+          if (card) return { scope: sc, card }
+        }
+      }
+      const { scope: sheetScope } = await found()
+      const theyWrite = async (done) => ok((await api('/api/brain/card', { method: 'POST', body: JSON.stringify({ scope: sheetScope, path: (await found()).card.path, done }) })).status === 200, 'outra pessoa grava')
+      const doneSaved = async () => (await found()).card.done
+      allow = { http: /^409 .*\/api\/brain\/card$/, console: /409/ } // the refused save is the point
+      const typeOver = async (mine, theirs) => {
+        await click('task-done')
+        await js(`${tid('task-done-input')}.select()`)
+        await type('task-done-input', mine)
+        await theyWrite(theirs)
+        await js(`${tid('task-done-input')}.blur()`)
+        await until(`!!${tid('conflict')} && ${tid('conflict-text')}.innerText.includes(${JSON.stringify(theirs)}) && ${tid('task-done-input')}.value === ${JSON.stringify(mine)}`, 'os dois textos na tela')
+        await js(`${tid('task-done-input')}.focus(); ${tid('task-done-input')}.blur()`)
+        await sleep(300)
+        ok(await doneSaved() === theirs, 'sair do campo não grava por cima')
+      }
+      await typeOver('Texto meu', 'Texto de outra pessoa')
+      await shot('tarefa-conflito')
+      await panelOpen('notes')
+      await panelOpen('task')
+      await until(`!!${tid('conflict')} && ${tid('task-done-input')}?.value === 'Texto meu'`, 'o texto digitado volta com a ficha')
+      await click('task-done-theirs')
+      await until(`!${tid('conflict')} && ${tid('task-done')}?.innerText.includes('Texto de outra pessoa')`, 'fica o que estava salvo')
+      await typeOver('Agora o meu', 'Outra mudança')
+      await click('task-done-mine')
+      await until(`!${tid('conflict')} && ${tid('task-done')}?.innerText.includes('Agora o meu')`, 'o meu foi salvo')
+      for (let i = 0; i < 20 && await doneSaved() !== 'Agora o meu'; i++) await sleep(100)
+      ok(await doneSaved() === 'Agora o meu', 'gravado por escolha')
       // Old #/tarefas link redirects to Segundo Cérebro > Kanban, which shows the "Kanban" tab and the newly created card.
       await js(`location.hash = '#/tarefas'`)
       await until(`location.hash === '#/cerebro/quadro' && !!${tid('brain')} && ${tid('brain-tab-board')}?.innerText.trim() === 'Kanban'`, 'redireciona para Segundo Cérebro > Kanban')
@@ -3322,6 +3704,24 @@ app.whenReady().then(async () => {
       await until(`!${tid('memory-project')} && ${shows('O cliente paga às sextas.')}`, 'fato valendo em todos os projetos')
     })
 
+    await step('diario-sozinho', async () => {
+      // The project log writes itself unless the person turns that off, on the page of the AIs' memory.
+      await go('#/configuracoes/memoria', 'set-autoNotes')
+      ok(await js(`${tid('set-autoNotes')}.getAttribute('aria-checked') === 'true'`), 'anotar sozinho vem ligado')
+      await shot('diario-sozinho')
+      await click('set-autoNotes')
+      await until(`${tid('set-autoNotes')}.getAttribute('aria-checked') === 'false'`, 'desligado')
+      ok((await api('/api/state')).body.settings.prefs.autoNotes === false, 'o motor sabe que está desligado')
+      await click('reset-autoNotes')
+      await until(`${tid('set-autoNotes')}.getAttribute('aria-checked') === 'true'`, 'ligado de novo')
+      nativeTheme.themeSource = 'light'
+      await sleep(400)
+      await shot('diario-sozinho-claro')
+      await width(420)
+      await shot('diario-sozinho-claro-estreito')
+      await width(W)
+    })
+
     await step('conectores', async () => {
       // A local MCP connector (our fake stdio server): saved, then "Testar conexão" lists its tools.
       await js(`location.hash = '#/configuracoes/conectores'`)
@@ -3346,6 +3746,32 @@ app.whenReady().then(async () => {
       await until(`!!${tid('connector-detail')}`, 'detalhe do conector')
       await sleep(300)
       await shot('conector-detalhe')
+      // A service that needs something from the person says so before connecting, and a refusal is told in words.
+      await js(`document.querySelector('.conn-crumb-btn').click()`)
+      await click('connector-cat-datadog')
+      await until(`/US1/.test(${tid('connector-note')}?.innerText ?? '')`, 'aviso do serviço')
+      await sleep(300)
+      await shot('conector-aviso')
+      await js(`(() => { const real = window.fetch; window.fetch = (u, o) => String(u).endsWith('/api/connectors/signin')
+        ? (window.fetch = real, Promise.resolve(new Response(JSON.stringify({ error: 'registration_failed', text: ${JSON.stringify('O serviço não aceitou o OpenWizard (HTTP 400). Alguns só aceitam apps que eles mesmos aprovaram. Se ele oferecer uma chave de acesso, use o conector Personalizado.')} }), { status: 502 })))
+        : real(u, o) })()`)
+      await click('connector-connect')
+      await until(`/não aceitou/.test(document.querySelector('.conn-detail-err')?.innerText ?? '')`, 'recusa em palavras simples')
+      await shot('conector-recusa')
+      await js(`document.querySelector('.conn-crumb-btn').click()`)
+      await click('connector-cat-monday')
+      await until(`/monday MCP/.test(${tid('connector-note')}?.innerText ?? '')`, 'aviso do monday.com')
+      await js(`document.querySelector('.conn-crumb-btn').click()`)
+      await click('connector-cat-figma')
+      await click('connector-connect')
+      await until(`/Enable desktop MCP server/.test(document.querySelector('.conn-dialog-scroll')?.innerText ?? '')`, 'passos do Figma')
+      await sleep(300)
+      await shot('conector-figma')
+      await js(`document.querySelector('.conn-dialog-close').click()`)
+      await js(`document.querySelector('.conn-crumb-btn')?.click()`)
+      await until(`!!${tid('connector-cat-make')}`, 'lista de conectores')
+      await js(`${tid('connector-cat-make')}.scrollIntoView({ block: 'center' })`)
+      await shot('conectores-novos')
     })
 
     await step('uso', async () => {
@@ -3444,7 +3870,7 @@ app.whenReady().then(async () => {
 
     await step('estreitas', async () => {
       // The newer pages at phone-ish widths: no horizontal scroll, captures for review.
-      const pages = [['bots', '#/bots'], ['rotinas', '#/rotinas'], ['conectores', '#/configuracoes/conectores'], ['memoria', '#/configuracoes/memoria']]
+      const pages = [['bots', '#/bots'], ['bots-galeria', '#/bots/galeria'], ['bots-canais', '#/bots/canais'], ['rotinas', '#/rotinas'], ['conectores', '#/configuracoes/conectores'], ['memoria', '#/configuracoes/memoria']]
       for (const w of [560, 400]) {
         await width(w)
         for (const [name, hash] of pages) {
@@ -3518,6 +3944,68 @@ app.whenReady().then(async () => {
       await cmd('conversation.archive', { conversationId: b, archived: true })
     })
 
+    await step('nao-dormir', async () => {
+      const kind = process.platform === 'win32' ? 'prevent-display-sleep' : 'prevent-app-suspension'
+      const held = (want, what) => ok(JSON.stringify(holds()) === JSON.stringify(want), `${what}: ${JSON.stringify(holds())}`)
+      const open = async (textNow, what) => {
+        await click('awake')
+        await until(`(${tid('awake-now')}?.innerText ?? '').startsWith(${JSON.stringify(textNow)})`, what)
+      }
+      const shut = async () => {
+        key('Escape')
+        await until(`!${tid('awake-now')}`, 'menu fechado')
+      }
+      await openConv(CONV.md)
+      awake.start(powerMonitor)
+      held([], 'parado não segura nada')
+      await open('Em espera', 'diz que espera um trabalho')
+      await shot('nao-dormir-espera')
+      await shut()
+      awake.busy(true)
+      held([kind], 'com trabalho segura')
+      await until(`${tid('awake')}.classList.contains('awake-on')`, 'botão aceso')
+      powerMonitor.emit('resume')
+      powerMonitor.emit('unlock-screen')
+      held([kind], 'depois de acordar segura uma vez só')
+      await open('Ativo agora', 'diz que está ativo')
+      await shot('nao-dormir')
+      nativeTheme.themeSource = 'light'
+      await sleep(400)
+      await shot('nao-dormir-claro')
+      await width(700)
+      if (!(await has('awake-now'))) await open('Ativo agora', 'aberto na janela estreita')
+      const box = await js(`(() => { const r = ${tid('awake-now')}.closest('.pop').getBoundingClientRect(); return [r.left, r.top, innerWidth - r.right, innerHeight - r.bottom] })()`)
+      ok(box.every((v) => v >= 0), `menu fora da janela estreita: ${box}`)
+      await shot('nao-dormir-estreito')
+      await width(W)
+      nativeTheme.themeSource = 'dark'
+      if (await has('awake-now')) await shut()
+      awake.busy(false)
+      held([], 'solta quando o trabalho acaba')
+      await click('awake')
+      await until(`!!${tid('awake-always')}`, 'modos')
+      await click('awake-always')
+      await until(`${tid('awake')}.classList.contains('awake-on')`, 'sempre: aceso')
+      held([kind], 'sempre')
+      refuseAwake = true
+      powerMonitor.emit('resume')
+      held([], 'recusado')
+      await open('Não está ativo', 'conta que o sistema recusou')
+      await shot('nao-dormir-recusado')
+      refuseAwake = false
+      await click('awake-always')
+      await until(`${tid('awake')}.classList.contains('awake-on')`, 'escolher de novo tenta outra vez')
+      await click('awake')
+      await until(`!!${tid('awake-off')}`, 'modos')
+      await click('awake-off')
+      await until(`!${tid('awake')}.classList.contains('awake-on')`, 'normal: apagado')
+      held([], 'normal')
+      awake.set('always')
+      held([kind], 'sempre, antes de sair')
+      awake.quit()
+      held([], 'solta ao sair')
+    })
+
     await step('uso-na-base', async () => {
       await openConv(CONV.md)
       await until(`!!${tid('usage-pop')} && ${tid('usage-pop')}.innerText.includes('70%')`, 'uso no rodapé com 70%')
@@ -3533,7 +4021,15 @@ app.whenReady().then(async () => {
       await until(`!!${tid('usage-side')}`, 'painel lateral com todas as janelas')
       const side = await text('usage-side')
       ok(/opus/i.test(side) && /70%/.test(side) && /40%/.test(side) && /55%/.test(side), `janelas: ${side}`)
+      ok(/atualizado (agora|há)/.test(side), `sem a idade dos números depois de abrir: ${side}`)
       await shot('uso-lista')
+      await hover('usage-row', 2)
+      await until(`${tid('usage-side')}.innerText.includes('Claude + GPT')`, 'Antigravity mostra os dois grupos')
+      await shot('uso-antigravity')
+      await click('usage-refresh')
+      await until(`${tid('usage-refresh')}.disabled && ${tid('usage-refresh')}.innerText.includes('Lendo')`, 'Atualizar lê na hora e mostra que está lendo')
+      await shot('uso-lendo')
+      await until(`!${tid('usage-refresh')}.disabled`, 'leitura terminada')
       key('Escape')
       await until(`!${tid('usage-popover')}`, 'lista fechada')
       await go('#/uso', 'usage')
@@ -3562,6 +4058,71 @@ app.whenReady().then(async () => {
       await until(`!!${tid('td-side-chats')}`, 'a lateral na lista de detalhes')
       key('Escape')
       await until(`!${tid('thread-details-card')}`, 'detalhes fechados')
+    })
+
+    await step('servidor-da-ia', async () => {
+      const c = await newConv('Site da padaria')
+      scenario('claude-read-tool') // a server counts as the AI's only after it used a tool
+      fs.writeFileSync(path.join(BIN, 'dev-server'), '')
+      await openConv(c)
+      await sendText('Rode o site para eu ver.')
+      await turnDone(c)
+      fs.rmSync(path.join(BIN, 'dev-server'))
+      await js(`document.querySelector('.conversation > .top [data-testid=conv-menu]').click()`)
+      await until(`!!${tid('server-stop')} || ((${tid('servers-none')} || ${tid('local-server')}) && ${tid('servers-refresh')}.click(), false)`, 'o servidor da IA com o botão Parar no menu "..."', 30_000) // it may still be starting: looks again
+      ok(await js(`${tid('server-stop')}.closest('.td-server').innerText.includes(${JSON.stringify(T('td.serverMine'))})`), 'não diz que foi a IA deste chat')
+      await js(`${tid('server-stop')}.scrollIntoView({ block: 'center' })`)
+      await shot('servidor-da-ia')
+      nativeTheme.themeSource = 'light'
+      await sleep(300)
+      await shot('servidor-da-ia-claro')
+      nativeTheme.themeSource = 'dark'
+      await click('server-stop')
+      await until(`!!${tid('servers-refresh')} && !${tid('server-stop')} && (!!${tid('servers-none')} || !!${tid('local-server')})`, 'parou e saiu da lista', 20_000)
+      key('Escape')
+    })
+
+    await step('conector-pergunta', async () => {
+      const rec = fs.readFileSync(path.join(RECS, 'claude-approval-allow.jsonl'), 'utf8').trim().split('\n')
+      const asks = (name, request) => {
+        const file = path.join(HOME, `claude-conector-${name}.jsonl`)
+        fs.writeFileSync(file, rec.map((l) => {
+          const e = JSON.parse(l)
+          const m = e.dir === 'out' && JSON.parse(e.line)
+          if (m?.type !== 'control_request') return l
+          return JSON.stringify({ ...e, line: JSON.stringify({ ...m, request: { subtype: 'elicitation', mcp_server_name: 'agenda', ...request } }) })
+        }).join('\n') + '\n')
+        return file
+      }
+      const c = await newConv('Agenda')
+      await openConv(c)
+      const url = 'https://agenda.example/entrar?pedido=1234'
+      scenario(asks('link', { mode: 'url', message: 'Entre na sua conta para eu ver os horários.', url, elicitation_id: 'e1' }))
+      await sendText('Marque uma reunião amanhã.')
+      await until(`!!${tid('approve-link')}`, 'cartão do link', 15_000)
+      ok((await text('approval-url')).trim() === url, `endereço: ${await text('approval-url')}`)
+      await shot('conector-link')
+      nativeTheme.themeSource = 'light'
+      await sleep(300)
+      await shot('conector-link-claro')
+      await click('deny')
+      await until(`!${tid('approve-link')}`, 'link recusado')
+      const d = await newConv('Agenda nova')
+      await openConv(d)
+      scenario(asks('form', { mode: 'form', message: 'Faltam os dados da reunião.', requested_schema: { type: 'object', required: ['titulo', 'pessoas'], properties: {
+        titulo: { type: 'string', title: 'Título' }, pessoas: { type: 'integer', title: 'Quantas pessoas?' }, sala: { type: 'string', title: 'Sala', enum: ['a', 'b'], enumNames: ['Azul', 'Verde'] } } } }))
+      await sendText('Marque uma reunião amanhã.')
+      await until(`!!document.querySelector('.qa')`, 'formulário do conector', 15_000)
+      await shot('conector-formulario-claro')
+      nativeTheme.themeSource = 'dark'
+      await sleep(300)
+      await shot('conector-formulario')
+      // The recording waits for another answer: both turns end here, or the next steps meet them still running.
+      for (const id of [c, d]) {
+        const turnId = (await snap(id))?.turn?.id
+        if (turnId) await cmd('turn.stop', { turnId })
+      }
+      await settle()
     })
 
     await step('detalhes-abrir-em-e-servidores', async () => {
@@ -3932,8 +4493,7 @@ app.whenReady().then(async () => {
     await step('bot-ia-a-definir', async () => {
       // A template bot comes with no AI ("A definir"); calling it asks, inline, to choose one, and then it answers.
       const setVal = (sel, v) => js(`(() => { const el = document.querySelector('${sel}'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, ${JSON.stringify(v)}); el.dispatchEvent(new Event('change', { bubbles: true })) })()`)
-      await js(`location.hash = '#/bots'`)
-      await until(`!!${tid('bot-tpl-support')}`, 'galeria de modelos')
+      await go('#/bots/galeria', 'bot-tpl-support')
       await click('bot-tpl-support')
       await until(`!!${tid('bot-ai')}`, 'campo IA no formulário')
       ok((await js(`${tid('bot-ai')}.value`)) === '', 'modelo de bot veio com IA pré-escolhida')
@@ -3941,13 +4501,15 @@ app.whenReady().then(async () => {
       await js(`${tid('bot-ai')}.scrollIntoView({ block: 'center' })`)
       await shot('bot-ia-form-a-definir')
       await click('bot-create')
+      await until(`!!document.querySelector('.bot-card-own[data-wanted]')`, 'bot em Seus bots')
+      await js(`document.querySelector('.bot-card-own[data-wanted] .bot-card-open').click()`)
       await until(`location.hash.startsWith('#/c/')`, 'conversa do bot aberta')
       const convId = decodeURIComponent((await js('location.hash')).slice(4))
       const st = await state()
       const botId = st.conversations.find((c) => c.id === convId).agentId
       ok(st.agents.find((a) => a.id === botId).provider === '', 'bot criado com provedor')
       await js(`location.hash = '#/bots'`)
-      await until(`[...document.querySelectorAll('[data-testid=bot-ai-label]')].some((e) => e.innerText.includes('IA: A definir'))`, 'cartão mostra "IA: A definir"')
+      await until(`[...document.querySelectorAll('[data-testid=bot-ai-label]')].some((e) => e.innerText.includes('IA padrão: A definir'))`, 'cartão mostra "IA padrão: A definir"')
       await js(`[...document.querySelectorAll('[data-testid=bot-ai-label]')].find((e) => e.innerText.includes('A definir')).scrollIntoView({ block: 'center' })`)
       await shot('bot-ia-cartao-a-definir')
       await js(`location.hash = '#/c/${convId}'`)
@@ -3994,10 +4556,89 @@ app.whenReady().then(async () => {
       await shot('autor-por-turno-troca-ia')
     })
     voiceWin.destroy()
+
+    await step('bots-muitos', async () => {
+      // A hundred bots in three projects: search and project narrow the list, a link to one bot shows it, and typing stays quick. Last: it leaves them behind.
+      const roles = ['Revisor de código', 'Redatora', 'Analista de dados', 'Suporte'], names = ['Loja', 'Aplicativo', 'Site']
+      const projects = []
+      let first = null, loose = null
+      for (let i = 1; i <= 100; i++) {
+        const agentId = randomUUID(), conversationId = randomUUID(), name = `Assistente ${String(i).padStart(3, '0')}`
+        first ??= agentId
+        if (i === 100) loose = agentId
+        await cmd('agent.create', { agentId, name, provider: 'claude', persona: JSON.stringify({ template: '', avatar: { shape: (i % 9) + 1, color: (i % 8) + 1 }, expr: 'feliz', skills: i === 77 ? ['Tradução', 'Glossário', 'Revisão final'] : ['Resumos', 'Listas'], role: roles[i % 4], description: 'Bot de exemplo para uma lista longa.' }) })
+        if (i === 100) break // no chat, no project
+        await cmd('conversation.create', { conversationId, agentId, title: name, ...(projects[i % 3] && { projectId: projects[i % 3] }) })
+        if (!projects[i % 3]) await cmd('project.create', { projectId: (projects[i % 3] = randomUUID()), name: names[i % 3], conversationId })
+      }
+      const cards = () => js(`document.querySelectorAll('.bot-card-own').length`)
+      const choose = (v) => js(`(() => { const el = ${tid('bots-project')}; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, ${JSON.stringify(v)}); el.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+      const search = (v) => js(`(() => { const el = ${tid('bots-search')}; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(v)}); el.dispatchEvent(new Event('input', { bubbles: true })) })()`)
+      await go('#/bots', 'bots-search')
+      await until(`document.querySelectorAll('.bot-card-own').length >= 100`, 'cem bots na lista')
+      const total = await cards()
+      ok(await js(`[...document.querySelectorAll('.bot-card-own')].some((c) => c.innerText.includes('Theo') && c.querySelector('[data-testid^=bot-delete-]').innerText === 'Excluir')`), 'bot de dois projetos diz "Remover do projeto", mas sai de todos')
+      await shot('bots-muitos')
+      await choose(projects[0])
+      await until(`document.querySelectorAll('.bot-card-own').length === 33`, 'só os bots do projeto Loja')
+      ok(await js(`[...document.querySelectorAll('.bot-card-own .bot-card-project')].every((e) => e.textContent === 'Loja')`), 'bot de outro projeto na lista')
+      await shot('bots-muitos-projeto')
+      await choose('')
+      // The page's own frames around each keystroke; printed, not asserted (the machine decides).
+      const ms = await js(`(async () => { const el = ${tid('bots-search')}, set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set, out = []
+        for (const q of ['t', 'tr', 'tra', '', 'traducao']) { const t = performance.now(); set.call(el, q); el.dispatchEvent(new Event('input', { bubbles: true })); document.body.offsetHeight; out.push(Math.round(performance.now() - t)) } return out })()`)
+      console.log(`[ui] busca com ${total} bots, ms por tecla: ${ms.join(', ')}`)
+      await until(`document.querySelectorAll('.bot-card-own').length === 1 && ${tid('bots-shown')}.innerText.startsWith('1 de ')`, 'busca por habilidade, sem acento')
+      await shot('bots-muitos-busca')
+      await search('nada disso existe')
+      await until(`!!${tid('bots-none')}`, 'aviso de nenhum bot encontrado')
+      await shot('bots-muitos-nada')
+      // A link to a bot clears what would hide it.
+      await go(`#/bots/ver/${loose}`, 'bots-search')
+      await until(`document.querySelector('.bot-card-own[data-wanted]')?.id === 'bot-${loose}' && document.activeElement?.innerText === 'Assistente 100'`, 'o link mostra o bot e leva o foco')
+      ok(await js(`(() => { const r = document.activeElement.getBoundingClientRect(); return r.top > 0 && r.bottom < innerHeight })()`), 'o bot do link ficou fora da vista')
+      await shot('bots-muitos-link')
+      await choose('-')
+      await until(`!!document.getElementById('bot-${loose}') && !document.getElementById('bot-${first}')`, 'só os bots sem projeto')
+      await choose('')
+      for (const w of [560, 400]) {
+        await width(w)
+        await go('#/bots', 'bots-search')
+        ok((await js('document.documentElement.scrollWidth')) <= w + 1, `rolagem horizontal a ${w}px`)
+        await js(`${tid('bots')}.scrollTop = 0`)
+        await shot(`bots-muitos-${w}`)
+      }
+      await width(W)
+      nativeTheme.themeSource = 'light'
+      await sleep(400)
+      await width(W)
+      await js(`${tid('bots')}.scrollTop = 0`)
+      await shot('bots-muitos-claro')
+      await go('#/bots/galeria', 'bot-new-blank')
+      await shot('bots-galeria-claro')
+      const palette = async (label) => {
+        await js('document.activeElement?.blur()')
+        key('K', [MOD])
+        await until(`!!document.querySelector('.goto-input')`, 'paleta aberta')
+        await wc.insertText(label)
+        await until(`document.querySelector('.goto-list [role=option]')?.innerText.includes(${JSON.stringify(label)})`, `"${label}" na paleta`)
+        key('Enter')
+      }
+      await palette('Novo bot')
+      await until(`!!${tid('bot-form')}`, 'a paleta abre o bot novo')
+      await js(`document.querySelector('.bot-dialog-foot .btn.ghost').click()`)
+      await until(`!${tid('bot-form')}`, 'formulário fechado')
+      await palette('Novo canal')
+      await until(`location.hash === '#/bots/canais' && !!${tid('channel-form')}`, 'formulário do canal com muitos bots')
+      await shot('bots-canais-claro')
+      nativeTheme.themeSource = 'dark'
+      await go('#/bots', 'bots-search')
+    })
   } catch (err) {
     problems.push([current, `harness: ${err?.stack ?? err}`])
   }
 
+  if (PART && half !== 2) problems.push(['fim', `o passo ${SECOND_HALF}, onde a segunda metade começa, não existe mais`])
   if (tokens.some((t) => output.includes(t))) problems.push(['fim', 'o token da API apareceu na saída do motor'])
   fs.writeFileSync(path.join(OUT, 'report-e2.json'), JSON.stringify({ steps, problems }, null, 2))
   console.log(`\n[ui] passos: ${steps.filter((s) => s.ok).length}/${steps.length} ok`)

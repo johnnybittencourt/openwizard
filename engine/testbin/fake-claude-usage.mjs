@@ -4,6 +4,7 @@
 //   FAKE_USAGE_DELAY_MS=<ms>
 //   FAKE_USAGE_LOG=<jsonl path>
 //   FAKE_USAGE_REPLY=<json override for response.response>
+//   FAKE_USAGE_MODELS=<json override for the model list>
 import fs from 'node:fs'
 import { createInterface } from 'node:readline'
 
@@ -50,7 +51,7 @@ rl.on('line', (line) => {
   if (subtype === 'initialize') {
     send({
       type: 'control_response',
-      response: { subtype: 'success', request_id: requestId, response: { models: [
+      response: { subtype: 'success', request_id: requestId, response: { models: process.env.FAKE_USAGE_MODELS ? JSON.parse(process.env.FAKE_USAGE_MODELS) : [
           { value: 'default', displayName: 'Default (recommended)', description: 'Use the default model' },
           { value: 'sonnet', displayName: 'Sonnet', description: 'Best for everyday tasks' },
           { value: 'opus', displayName: 'Opus', description: 'Most capable' },

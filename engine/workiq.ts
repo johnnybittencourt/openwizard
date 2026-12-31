@@ -95,11 +95,6 @@ export function npxRunner(env: NodeJS.ProcessEnv = process.env, opts: { interact
   }
 }
 
-/** Non-interactive runner for Work IQ: sets non-interactive env vars and kills the process on any sign-in prompt. */
-export function silentNpxRunner(env: NodeJS.ProcessEnv = process.env): WorkiqRunner {
-  return npxRunner(env, { interactive: false })
-}
-
 /** A silent check: true when Work IQ answers with the session it already has. If it asks anyone to sign in it is stopped
  *  and counts as not yet (never opens a sign-in nobody asked for). */
 export async function workiqWorks(run: WorkiqRunner): Promise<boolean> {

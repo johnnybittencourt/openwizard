@@ -1,18 +1,18 @@
 // What a share guest's session sees and may do. A guest is shut in one share: a fixed set of reads, their share's
 // conversations only, and a few commands gated by scope. Everything else answers 403 (engine/api.ts asks these helpers).
-import { guestMustWait, guestNeed, guestRunsNow, shareCovers } from '../shared/share.js'
+import { askKind, guestMustWait, guestNeed, guestRunsNow, shareCovers } from '../shared/share.js'
 import { openingCalls } from '../shared/chat/mentions.js'
 import { guestMessageText } from '../shared/guestMessage.js'
 import { memberId, normalizeTeam } from '../shared/team.js'
-import type { AgentView, AnyEvent, ConversationView, Level, MessageView, ShareVia, Snapshot, StateView, TeamConfig, TeamMember } from '../shared/views.js'
+import type { AgentView, AnyEvent, AttentionKind, AttentionView, ConversationView, Level, MessageView, QuestionView, ShareVia, Snapshot, StateView, TeamConfig, TeamMember } from '../shared/views.js'
 import type { Db } from './db.js'
 import { hidePaths } from './redact.js'
-import { getConv, getPersonalTeam, getProject, isObj, one } from './rows.js'
-import { type Guest, guestSeesConv, shareOwnerName } from './shares.js'
+import { askedByApp, getConv, getPersonalTeam, getProject, isObj, one } from './rows.js'
+import { dismissedOf, type Guest, guestSeesConv, shareOwnerName } from './shares.js'
 import { projectBots } from './store.js'
 
 /** Never a path of this machine, nor a secret's name, in what a guest reads. */
-const plainConv = <C extends ConversationView>(c: C): C => ({ ...c, cwd: '', worktree: null })
+const plainConv = <C extends ConversationView & { asks?: AttentionView[] }>(c: C): C => ({ ...c, cwd: '', worktree: null, ...(c.asks && { asks: c.asks.map(plainAsk) }) })
 /** What an AI was handed when it took a conversation over is the owner's context (their personal memory is in it), not a message. */
 const plainMsg = (m: MessageView): MessageView => (m.kind === 'handoff' ? { ...m, text: '' } : m)
 const plainAgent = (a: AgentView): AgentView => ({ ...a, instructions: '', endpoint: null, apiKeyEnv: null, accountId: null, fallbacks: [] })
@@ -30,6 +30,17 @@ function convFolders(db: Db, conversationId: string): Record<string, string> {
     wt = c.worktree ? (JSON.parse(c.worktree) as { path?: unknown }).path : null
   } catch { /* none */ }
   return foldersOf(c.cwd, typeof wt === 'string' ? wt : null, c.project_id ? getProject(db, c.project_id)?.folder : null)
+}
+/** The link a connector asks the owner to open may sign in whoever opens it: a guest reads only which site it is. Which of the
+ *  owner's accounts a bot would bring is the owner's to read. */
+export function plainAsk(a: AttentionView): AttentionView {
+  if (a.detail?.tool === 'bring_bot') {
+    const { connectors: _theirs, ...input } = a.detail.input as Record<string, unknown>
+    return { ...a, detail: { ...a.detail, input } }
+  }
+  if (a.detail?.tool !== 'connector_link') return a
+  const input = a.detail.input as { url?: unknown }
+  return { ...a, detail: { ...a.detail, input: { ...input, url: URL.canParse(String(input.url)) ? `${new URL(String(input.url)).origin}/` : '' } } }
 }
 /** Anything a guest reads from one conversation (tool details, requests), without a path of this machine. */
 export const guestPaths = <T>(db: Db, conversationId: string, v: T): T => hidePaths(v, convFolders(db, conversationId))
@@ -50,7 +61,7 @@ export function guestState(db: Db, st: StateView, g: Guest, via: ShareVia = 'dir
   const project = g.kind === 'project' ? st.projects.find((p) => p.id === g.targetId) ?? null : null
   const team = project ? (project.team ?? st.personalTeam ?? null) : null
   const ids = new Set([...conversations.map((c) => c.agentId), ...(team?.members.map((m) => m.agentId) ?? [])])
-  const { replaced: _replaced, ...engine } = st.engine // the owner's damaged database and its copy's date: theirs to read
+  const { replaced: _replaced, lost: _lost, ...engine } = st.engine // the owner's damaged files: theirs to read
   return {
     engine,
     settings: { continueCutTurns: st.settings.continueCutTurns, lang: st.settings.lang },
@@ -63,7 +74,7 @@ export function guestState(db: Db, st: StateView, g: Guest, via: ShareVia = 'dir
     accounts: [],
     defaultSignIn: {},
     personalTeam: project && !project.team ? (st.personalTeam ?? null) : null,
-    sharing: st.sharing ? { mode: st.sharing.mode, people: st.sharing.people.filter((p) => p.shareId === g.shareId), pending: [] } : undefined,
+    sharing: st.sharing ? { mode: st.sharing.mode, people: st.sharing.people.filter((p) => p.shareId === g.shareId), pending: [], dismissed: dismissedOf(db, g.personId) } : undefined,
     caller: { role: 'member', deviceId: g.deviceId, guest: { personId: g.personId, name: g.name, shareId: g.shareId, kind: g.kind,
       targetId: g.targetId, title: g.title, scopes: g.scopes, owner: shareOwnerName(db, g.shareId), via } },
   }
@@ -71,7 +82,7 @@ export function guestState(db: Db, st: StateView, g: Guest, via: ShareVia = 'dir
 
 export function guestSnapshot(s: Snapshot): Snapshot {
   const hidden = hidePaths(s, foldersOf(s.conversation.cwd, s.conversation.worktree?.path, s.project?.folder))
-  return { ...hidden, messages: hidden.messages.map(plainMsg), conversation: plainConv(hidden.conversation), project: hidden.project ? { ...hidden.project, folder: '' } : null }
+  return { ...hidden, messages: hidden.messages.map(plainMsg), attention: hidden.attention.map(plainAsk), conversation: plainConv(hidden.conversation), project: hidden.project ? { ...hidden.project, folder: '' } : null }
 }
 
 /** One event of the stream, as a guest may see it (null: not theirs). Conversation streams of their share; from the engine
@@ -87,6 +98,7 @@ export function guestEvent(db: Db, g: Guest, seen: Map<string, boolean>, e: AnyE
       const m = e.type === 'message.created' ? e.data.message.id : e.data.id
       if (!one(db, 'SELECT 1 FROM messages WHERE id = ? AND deleted_batch IS NULL', m)) return null
     }
+    if (e.type === 'attention.changed') return guestPaths(db, id, { ...e, data: { ...e.data, attention: plainAsk(e.data.attention) } })
     return guestPaths(db, id, e.type === 'message.created' ? { ...e, data: { ...e.data, message: plainMsg(e.data.message) } } : e)
   }
   switch (e.type) {
@@ -172,8 +184,10 @@ export function checkGuestCommand(db: Db, g: Guest, raw: unknown, lang: string):
         : peerOf(db, 'SELECT t.agent_id FROM attention a JOIN turns t ON t.id = a.turn_id WHERE a.id = ?', String(p.attentionId))
     if (!guestRunsNow(g.scopes, by, g.personId)) return deny('guest_forbidden')
     if (raw.type === 'attention.answer') {
-      const a = one<{ kind: string; level: Level }>(db, 'SELECT a.kind, t.level FROM attention a JOIN turns t ON t.id = a.turn_id WHERE a.id = ?', String(p.attentionId))
-      if (guestMustWait(g, by, a?.kind, a?.level)) return deny(a?.kind === 'question' ? 'guest_owner_answers' : 'guest_owner_approves')
+      const a = one<{ kind: AttentionKind; level: Level; detail: string; provider_request_id: string }>(db, 'SELECT a.kind, a.detail, a.provider_request_id, t.level FROM attention a JOIN turns t ON t.id = a.turn_id WHERE a.id = ?', String(p.attentionId))
+      const kind = a && askKind({ kind: a.kind, questions: (JSON.parse(a.detail) as { questions?: QuestionView[] }).questions })
+      if (a && askedByApp(a)) return deny('guest_owner_approves') // whoever's turn it sits in, it is about the owner's things
+      if (guestMustWait(g, by, kind, a?.level)) return deny(kind === 'question' ? 'guest_owner_answers' : 'guest_owner_approves')
       if (Array.isArray(p.attachments) && p.attachments.length) return deny('guest_no_files')
       if (p.chat) return deny('guest_forbidden') // a guest answers this one request, never the next ones
       // The owner's AI must not take their words for the owner's: they go with their name, like a message.

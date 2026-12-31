@@ -9,7 +9,8 @@ export default defineConfig({
   root: 'ui',
   plugins: [react(), { name: 'brand', transformIndexHtml: (html) => html.replaceAll('%BRAND_NAME%', brand.name) },
     { name: 'licenses', generateBundle() { this.emitFile({ type: 'asset', fileName: 'licenses.txt', source: licensesText(import.meta.dirname) }) } }],
-  build: { outDir: '../dist/ui', emptyOutDir: true },
+  build: { outDir: '../dist/ui', emptyOutDir: true,
+    assetsInlineLimit: (f) => (/\.(?:woff2?|ttf)$/.test(f) ? false : undefined) /* a small font inside the stylesheet is blocked by our own CSP */ },
   // The office preview's engines run in module workers that code-split (fonts, WASM).
   worker: { format: 'es' },
   assetsInclude: ['**/*.wasm'],

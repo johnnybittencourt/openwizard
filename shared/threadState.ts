@@ -2,9 +2,18 @@
 // Both are derived from the entry and the environment settings, so the way back is the same everywhere: any new activity
 // (a message, a question waiting for the person, a new pull request state) brings the conversation back.
 import { pick, type Values } from './settings.js'
-import type { ConversationEntry } from './views.js'
+import type { ConversationEntry, TurnEndReason, TurnState, TurnView } from './views.js'
 
 const DAY_MS = 86_400_000
+
+/** The turn that stands for a chat where several AIs may be at work (its state, what Stop stops first): the chat's own AI's, else the first. */
+export const mainTurn = <T extends { agentId?: string }>(active: readonly T[], own: string | undefined): T | null =>
+  active.find((t) => own !== undefined && t.agentId === own) ?? active[0] ?? null
+/** Every turn at work in a loaded chat or snapshot; an older host only tells one. */
+export const turnsAtWork = (c: { turn?: TurnView | null; active?: TurnView[] }): TurnView[] => c.active ?? (c.turn ? [c.turn] : [])
+/** How a chat's last turn ended badly: with an error, or half done (the person stopped it, the app closed). */
+export const badEnd = (state: TurnState, reason: TurnEndReason | null | undefined): ConversationEntry['lastTurn'] =>
+  state === 'failed' ? 'failed' : state === 'interrupted' || reason === 'stopped' ? 'stopped' : null
 type Shell = Pick<ConversationEntry, 'snoozedUntil' | 'pendingAttention' | 'pinnedAt' | 'activeTurn' | 'lastMessageAt' | 'prs' | 'queued' | 'importedAt' | 'settledAt' | 'autoSettle'>
 
 /** A subagent worker sub-chat (channel.worker_of set). Like production, it is reached only from its parent (nested rows, agent

@@ -62,14 +62,17 @@ Com o servidor aberto no app, vá em **Configurações > Suas IAs > Contas** e c
 
 - **Claude**: abra o link de login, entre e cole no app o código que aparecer.
 - **Codex**: abra o link em qualquer aparelho e digite o código que o app mostra.
+- **Antigravity**: abra o link, entre na conta Google e cole no app o endereço da página em que o navegador parar, mesmo que ela não carregue.
 
-As IAs precisam estar instaladas no servidor:
+As outras IAs pedem o login no terminal do servidor. Quando há um comando para isso, a mesma tela mostra qual é.
+
+As IAs precisam estar instaladas no servidor. Por exemplo, Claude e Codex:
 
 ```bash
 npm install -g @anthropic-ai/claude-code @openai/codex
 ```
 
-Depois de instalar, reinicie o servidor para ele achar as CLIs novas e confira em **Provedores**. Gemini e OpenCode ainda pedem o login no terminal do servidor.
+Depois de instalar, reinicie o servidor para ele achar as IAs novas e confira em **Contas**.
 
 Num servidor seu, o navegador do painel funciona com sessões próprias: os sites em que você entrou em **Este computador** não aparecem lá. Capturas de tela, envio de arquivos daqui pelo navegador, atualizações do app e a lista de servidores ficam só em **Este computador**. Num projeto compartilhado por outra pessoa, o navegador do painel é o mesmo de uma página web comum.
 
@@ -79,15 +82,19 @@ O link de pareamento também abre direto num navegador (computador ou celular): 
 
 ### Compartilhar um projeto
 
-Para trabalhar com outra pessoa, compartilhe só o projeto: ela não vê os outros projetos, as contas nem as configurações. Em **Configurações > Pessoas e aparelhos**, escolha o projeto em **Novo compartilhamento**, gere o convite e mande o link.
+Para trabalhar com outra pessoa, compartilhe só o projeto: ela não vê os outros projetos, as contas nem as configurações. Em **Configurações > Pessoas e aparelhos > Compartilhar**, escolha o projeto em **Novo compartilhamento**, gere o convite e mande o link.
 
 - **De um servidor:** com `--public-url` num domínio seu com HTTPS, a pessoa entra de qualquer rede, a qualquer hora, pelo app ou pelo navegador. Se o endereço for do Tailscale, ela precisa ter acesso à sua rede do Tailscale. O projeto precisa estar no servidor.
 - **Do seu computador, na mesma rede ou VPN:** ligue **Permitir na minha rede** antes de gerar o convite. A pessoa precisa do app, e o seu computador precisa ficar ligado. Se o endereço dele na rede mudar, gere outro convite.
 
-### Dar acesso ao servidor inteiro
+Quem tem alguma permissão além de **Ver** também cria e edita as notas do Segundo Cérebro e os cartões do Kanban do projeto. Excluir é só com você. Quem só pode **Ver** apenas lê.
 
-Um aparelho pareado acessa todos os projetos do servidor. Use para os seus aparelhos, ou para quem você confia tudo o que está nele. Pelo terminal do servidor: `openwizard pair --role member` ou `--role owner`.
+Quando um convidado pede algo às suas IAs, mudar arquivos ou rodar comandos espera a sua aprovação. Os seus conectores ficam de fora quando a IA tem como deixá-los; algumas, como Antigravity, Cursor e Copilot, não têm, então leia o que elas pedem antes de permitir.
 
-**Dono vs. membro:** membros conversam com os agentes e usam projetos, notas e rotinas, mas não gerenciam aparelhos nem mexem em logins e segredos em **Suas IAs** e **Conectores**.
+Para encerrar, tire a pessoa ou encerre o compartilhamento na mesma tela. O acesso acaba na hora e o que ela tinha esperando é cancelado; uma resposta já em andamento termina.
 
-Para tirar o acesso de um aparelho, clique em **Revogar** ao lado dele em **Pessoas e aparelhos**: a sessão perde o acesso na hora.
+### Conectar outro aparelho seu
+
+Um aparelho pareado acessa tudo no servidor, como você: projetos, contas, conectores e configurações. Use só para os seus aparelhos; para outra pessoa, compartilhe um projeto. Para gerar o link, com o servidor aberto no app, clique em **Gerar link de pareamento** em **Pessoas e aparelhos > Compartilhar**. Ou rode no terminal do servidor: `openwizard pair`.
+
+Para tirar o acesso de um aparelho, clique em **Revogar** ao lado dele em **Pessoas e aparelhos > Compartilhar**: a sessão perde o acesso na hora.

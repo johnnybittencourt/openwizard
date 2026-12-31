@@ -4,8 +4,9 @@
 import { spawn, execFile } from 'node:child_process'
 import http from 'node:http'
 import { promisify } from 'node:util'
-import type { Route } from './api.js'
-import { cleanEnv, findCli } from './procs.js'
+import type { Route, RouteCtx } from './api.js'
+import { cleanEnv, findCli, killPidTree } from './procs.js'
+import { processes, TELL_MS, treeOf, type Proc } from './reaper.js'
 import { one } from './rows.js'
 import { say } from './git.js'
 
@@ -47,11 +48,11 @@ const hostPort = (s: string): { host: string; port: number } | null => {
   return i > 0 && Number.isInteger(port) ? { host: s.slice(0, i), port } : null
 }
 
-/** `netstat -ano -p tcp`: the LISTENING rows on this computer's own addresses. */
+/** `netstat -ano`: the listening rows (no other side yet; the word itself changes with the language of Windows) on this computer's own addresses. */
 export function parseNetstat(out: string): Listener[] {
   return out.split(/\r?\n/).flatMap((line) => {
     const c = line.trim().split(/\s+/)
-    if (c[0] !== 'TCP' || c[3] !== 'LISTENING') return []
+    if (c[0] !== 'TCP' || !c[2]?.endsWith(':0')) return []
     const a = hostPort(c[1] ?? '')
     const pid = Number(c[4])
     return a && LOCAL.has(a.host) && Number.isInteger(pid) ? [{ port: a.port, pid }] : []
@@ -71,26 +72,29 @@ export function parseLsof(out: string): Listener[] {
   })
 }
 
+/** Cut by its timeout, the system did not answer: whoever asked must not read that as "nothing there". */
+const tooSlow = (e: unknown): void => { if ((e as { killed?: boolean } | null)?.killed) throw e }
 async function listeners(): Promise<Listener[]> {
   try {
     const out = process.platform === 'win32'
-      ? (await run('netstat', ['-ano', '-p', 'tcp'], { timeout: 5_000, windowsHide: true, maxBuffer: 4 << 20 })).stdout
-      : (await run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn'], { timeout: 5_000, maxBuffer: 4 << 20 })).stdout
+      ? (await run('netstat', ['-ano'] /* `-p tcp` leaves out [::1], where dev servers often listen */, { timeout: TELL_MS, windowsHide: true, maxBuffer: 4 << 20 })).stdout
+      : (await run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn'], { timeout: TELL_MS, maxBuffer: 4 << 20 })).stdout
     return (process.platform === 'win32' ? parseNetstat : parseLsof)(out)
-  } catch {
+  } catch (e) {
+    tooSlow(e)
     return []
   }
 }
-/** Windows: pid -> program name for every process (one call; independent of netstat, so both run in parallel). */
+/** Windows without Script Host, where processes() is empty: pid -> program name. */
 async function winNames(): Promise<Map<number, string>> {
   const m = new Map<number, string>()
   try {
-    const { stdout } = await run('tasklist', ['/FO', 'CSV', '/NH'], { timeout: 5_000, windowsHide: true, maxBuffer: 8 << 20 })
+    const { stdout } = await run('tasklist', ['/FO', 'CSV', '/NH'], { timeout: TELL_MS, windowsHide: true, maxBuffer: 8 << 20 })
     for (const line of stdout.split(/\r?\n/)) {
       const c = /^"([^"]+)","(\d+)"/.exec(line)
       if (c) m.set(Number(c[2]), c[1]!.replace(/\.exe$/i, ''))
     }
-  } catch { /* names are a nicety */ }
+  } catch (e) { tooSlow(e) }
   return m
 }
 /** Unix: pid -> program name for the listening pids (one call). */
@@ -98,17 +102,17 @@ async function unixNames(pids: number[]): Promise<Map<number, string>> {
   const m = new Map<number, string>()
   if (!pids.length) return m
   try {
-    const { stdout } = await run('ps', ['-o', 'pid=,comm=', '-p', pids.join(',')], { timeout: 5_000, maxBuffer: 4 << 20 })
+    const { stdout } = await run('ps', ['-o', 'pid=,comm=', '-p', pids.join(',')], { timeout: TELL_MS, maxBuffer: 4 << 20 })
     for (const line of stdout.split('\n')) {
       const c = /^\s*(\d+)\s+(.+)$/.exec(line)
       if (c) m.set(Number(c[1]), c[2]!.split('/').pop()!)
     }
-  } catch { /* names are a nicety */ }
+  } catch (e) { tooSlow(e) }
   return m
 }
 /** Does something on this port speak HTTP? Any status counts; 400 ms is all it gets. */
 const speaksHttp = (port: number): Promise<boolean> => new Promise((ok) => {
-  const req = http.get({ host: '127.0.0.1', port, path: '/', timeout: 400, agent: false, headers: { accept: 'text/html', connection: 'close' } }, (res) => {
+  const req = http.get({ host: 'localhost', port, path: '/', timeout: 400, agent: false, headers: { accept: 'text/html', connection: 'close' } }, (res) => {
     res.resume()
     ok(true)
   })
@@ -116,46 +120,83 @@ const speaksHttp = (port: number): Promise<boolean> => new Promise((ok) => {
   req.on('error', () => ok(false))
 })
 
-/** Programs a dev server runs as. ponytail: a name list stands in for tracking which process the agent started; a server run by
- *  some other program is not listed. */
+/** Programs a dev server runs as. ponytail: a name list; a server run by some other program is not listed. */
 const DEV = /^(node|nodejs|bun|deno|python[\d.]*|pythonw|ruby|php|java|dotnet|go|cargo|uvicorn|gunicorn|hugo|jekyll|caddy|vite|next|npm|pnpm|yarn)$/i
 export const isDevServer = (name: string | null): boolean => !!name && DEV.test(name)
 
-export type ServerView = { port: number; url: string; name: string | null }
+/** `by`: the chat whose AI started it. */
+export type ServerView = { port: number; url: string; name: string | null; by?: { conversationId: string; title: string } }
+type Found = { port: number; url: string; name: string | null; owner?: string }
 const CACHE_MS = 2_000
-let serversCache: { at: number; list: ServerView[] } | null = null
-let serversPending: Promise<ServerView[]> | null = null
+let serversCache: { at: number; list: Found[] } | null = null
+let serversPending: Promise<Found[]> | null = null
 
 /** Where a scan gets its listeners and program names; tests pass fakes so they never wait on the OS tools. */
-export type ScanSources = { listeners: () => Promise<Listener[]>; names: (pids: number[]) => Promise<Map<number, string>> }
-const OS_SOURCES: ScanSources = { listeners, names: (pids) => (process.platform === 'win32' ? winNames() : unixNames(pids)) }
+export type ScanSources = { listeners: () => Promise<Listener[]>; names: (pids: number[]) => Promise<Map<number, string>>; procs: () => Promise<Proc[]> }
+/** Whoever asks while an answer is on its way gets that one: chats that go idle together cost one look at the computer, not one each. */
+export const joined = <T>(ask: () => Promise<T>): (() => Promise<T>) => {
+  let going: Promise<T> | null = null
+  return () => (going ??= ask().finally(() => { going = null }))
+}
+const OS_SOURCES: ScanSources = { listeners: joined(listeners), names: (pids) => (process.platform === 'win32' ? winNames() : unixNames(pids)), procs: joined(processes) }
 
-export async function scanLocalServers(src: ScanSources = OS_SOURCES): Promise<ServerView[]> {
-  const winPair = src === OS_SOURCES && process.platform === 'win32'
-  const [raw, winMap] = winPair ? await Promise.all([src.listeners(), winNames()]) : [await src.listeners(), null]
+type Dev = Listener & { name: string | null }
+async function devPorts(src: ScanSources): Promise<{ dev: Dev[]; procs: Proc[] }> {
+  const [raw, procs] = await Promise.all([src.listeners(), src.procs()])
   const seen = new Map<number, number>()
   for (const l of raw) if (l.port >= 1024 && !seen.has(l.port)) seen.set(l.port, l.pid)
-  const who = winMap ?? await src.names([...new Set(seen.values())])
-  const devPorts = [...seen.entries()]
-    .filter(([, pid]) => isDevServer(who.get(pid) ?? null))
-    .map(([port]) => port)
-    .sort((a, b) => a - b)
+  const known = new Map(procs.flatMap((p) => (p.name ? [[p.pid, p.name] as const] : [])))
+  const who = known.size ? known : await src.names([...new Set(seen.values())])
+  const dev = [...seen].map(([port, pid]) => ({ port, pid, name: who.get(pid) ?? null }))
+    .filter((d) => isDevServer(d.name))
+    .sort((a, b) => a.port - b.port)
     .slice(0, 40)
-  const web = (await Promise.all(devPorts.map(async (p) => ((await speaksHttp(p)) ? p : 0)))).filter(Boolean)
-  return web.map((port) => ({ port, url: `http://localhost:${port}/`, name: who.get(seen.get(port)!) ?? null }))
+  return { dev, procs }
 }
 
-/** Local web servers: listeners above the system ports that answer HTTP and run as a dev program, minus this engine's own port. */
-export async function localServers(own: number[]): Promise<ServerView[]> {
+/** An AI's open process and when its AI first used a tool: what runs since before that (its connectors, which a CLI starts on its own
+ *  a while after it opens) is not a server of the chat. */
+export type CliRoot = { id: string; pid: number; since: number }
+/** Which of these an open AI started, answering or not (it may still be building). A process two chats share counts for the first. */
+function startedBy(dev: Dev[], roots: readonly CliRoot[], procs: Proc[]): Map<number, string> {
+  const by = new Map<number, string>()
+  if (!dev.length || !roots.length) return by
+  const born = new Map(procs.map((p) => [p.pid, p.at]))
+  for (const r of roots) {
+    const at = born.get(r.pid)
+    if (at === undefined || at > r.since) continue // gone, or its number is another program's now
+    // The whole tree: the AI may run below a starter of its own (npm's), older than `since`. Same 1 s slack as treeOf.
+    for (const pid of treeOf(new Map([[r.pid, at]]), procs)) if (pid !== r.pid && born.get(pid)! >= r.since - 1000 && !by.has(pid)) by.set(pid, r.id)
+  }
+  return by
+}
+export async function aiServers(roots: readonly CliRoot[], src: ScanSources = OS_SOURCES): Promise<Listener[]> {
+  const { dev, procs } = await devPorts(src)
+  const by = startedBy(dev, roots, procs)
+  return dev.filter((d) => by.has(d.pid)).map(({ port, pid }) => ({ port, pid }))
+}
+export const stopServers = (list: readonly Listener[]): void => { for (const pid of new Set(list.map((x) => x.pid))) killPidTree(pid) }
+
+export async function scanLocalServers(roots: readonly CliRoot[] = [], src: ScanSources = OS_SOURCES): Promise<Found[]> {
+  const { dev, procs } = await devPorts(src)
+  const by = startedBy(dev, roots, procs)
+  const shown = await Promise.all(dev.map(async (d) => by.has(d.pid) || speaksHttp(d.port)))
+  return dev.filter((_, i) => shown[i]).map((d) => ({ port: d.port, url: `http://localhost:${d.port}/`, name: d.name, ...(by.has(d.pid) && { owner: by.get(d.pid)! }) }))
+}
+
+/** Local web servers: listeners above the system ports that run as a dev program and answer HTTP (or an open AI started them), minus
+ *  this engine's own port. */
+async function localServers(own: number[], roots: readonly CliRoot[]): Promise<Found[]> {
   if (serversCache && Date.now() - serversCache.at < CACHE_MS) {
     return serversCache.list.filter((s) => !own.includes(s.port))
   }
   if (!serversPending) {
-    serversPending = scanLocalServers()
+    serversPending = scanLocalServers(roots)
       .then((list) => {
         serversCache = { at: Date.now(), list }
         return list
       })
+      .catch(() => serversCache?.list ?? []) // too slow to tell: what was last seen
       .finally(() => { serversPending = null })
   }
   const list = await serversPending
@@ -167,12 +208,30 @@ const local = (req: http.IncomingMessage): boolean => {
   return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(a) && !req.headers['x-forwarded-for']
 }
 
+const rootsOf = (c: RouteCtx): CliRoot[] => [...(c.engine.live ?? [])].flatMap(([id, l]) => (l.session?.pid && l.toolAt ? [{ id, pid: l.session.pid, since: l.toolAt }] : []))
+
 export const localToolRoutes: Route[] = [
   { method: 'GET', path: /^\/api\/editors$/, async run(_c, req) {
     return local(req) ? say(200, { editors: editorsHere() }) : say(200, { editors: [] })
   } },
-  { method: 'GET', path: /^\/api\/servers$/, async run(_c, req) {
-    return local(req) ? say(200, { servers: await localServers([req.socket.localPort ?? 0]) }) : say(200, { servers: [] })
+  { method: 'GET', path: /^\/api\/servers$/, async run(c, req) {
+    if (!local(req)) return say(200, { servers: [] })
+    const servers: ServerView[] = (await localServers([req.socket.localPort ?? 0], rootsOf(c))).map(({ owner, ...s }) => {
+      const by = owner && one<{ conversationId: string; title: string }>(c.db, `SELECT c.id conversationId, c.title FROM sessions s JOIN conversations c ON c.id = s.conversation_id WHERE s.id = ?`, owner)
+      return by ? { ...s, by } : s
+    })
+    return say(200, { servers })
+  } },
+  // Only what an open AI started, looked up again now: no other program of the computer can be stopped from here.
+  { method: 'POST', path: /^\/api\/servers\/stop$/, async run(c, req, _url, _m, body) {
+    if (!local(req)) return say(403, { error: 'local_only' })
+    const port = (body as { port?: unknown } | null)?.port
+    const mine = (await aiServers(rootsOf(c)).catch(() => [])).filter((s) => s.port === port)
+    stopServers(mine)
+    // Its AI has nothing left to stay open for: looked at again once the server had time to end.
+    for (const l of c.engine.live?.values() ?? []) if (l.kept) l.kept = Math.min(l.kept, c.engine.clock!.now() + 2_000)
+    serversCache = null
+    return mine.length ? say(200, { ok: true }) : say(404, { error: 'server_gone' })
   } },
   { method: 'POST', path: /^\/api\/conversations\/([^/]+)\/open$/, async run(c, req, _url, m, body) {
     if (!local(req)) return say(403, { error: 'local_only' })

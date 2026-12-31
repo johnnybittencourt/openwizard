@@ -2,7 +2,7 @@
 // leaves the list, and stepping between chats.
 import type { Values } from './settings.js'
 import { effectiveSettled, effectiveSnoozed, isWorker } from './threadState.js'
-import type { ConversationEntry } from './views.js'
+import type { ConversationEntry, ProjectView } from './views.js'
 
 type Ordered = Pick<ConversationEntry, 'pinnedAt' | 'lastMessageAt'>
 
@@ -126,7 +126,31 @@ export function filterConvsByTitle<T extends Pick<ConversationEntry, 'title'>>(c
   return convs.filter((c) => { const t = fold(c.title ?? ''); return words.every((w) => t.includes(w)) })
 }
 
+/** The projects each bot is in, the one it talked in last first: those of its chats, then those whose team has it. */
+export function botProjects(
+  convs: readonly Pick<ConversationEntry, 'agentId' | 'projectId' | 'archived' | 'lastMessageAt'>[],
+  projects: readonly Pick<ProjectView, 'id' | 'team'>[],
+): Map<string, string[]> {
+  const known = new Set(projects.map((p) => p.id))
+  const out = new Map<string, string[]>()
+  const add = (agentId: string, projectId: string) => {
+    const ids = out.get(agentId)
+    if (!ids) out.set(agentId, [projectId])
+    else if (!ids.includes(projectId)) ids.push(projectId)
+  }
+  for (const c of convs.filter((c) => !c.archived && c.projectId && known.has(c.projectId)).sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0))) add(c.agentId, c.projectId!)
+  for (const p of projects) for (const m of p.team?.members ?? []) add(m.agentId, p.id)
+  return out
+}
+
 /** Where a new chat lands: the open chat's project (else the sidebar scope), carrying the open chat's AI. */
 export function newThreadTarget(active: Pick<ConversationEntry, 'projectId' | 'agentId'> | undefined, scope: string | null): { projectId: string | null; agentId: string | null } {
   return active ? { projectId: active.projectId, agentId: active.agentId } : { projectId: scope, agentId: null }
+}
+
+/** A bot's chats with the tasks they handed out (and theirs), whichever AI does them; tasks: by the chat that asked. */
+export function withTasks<T extends { id: string }>(convs: readonly T[], tasks: ReadonlyMap<string, readonly T[]>): T[] {
+  const all = new Map(convs.map((c) => [c.id, c]))
+  for (const c of all.values()) for (const x of tasks.get(c.id) ?? []) all.set(x.id, x) // a Map also visits what is added on the way
+  return [...all.values()]
 }

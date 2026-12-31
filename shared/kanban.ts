@@ -1,5 +1,8 @@
 // The Kanban card format, shared by the Board tab and the agent tools. A card is one note, `kanban/<id>.md`: frontmatter holds the
 // fields, the body is the description. The note's mtime is the updated time.
+import { isWorker } from "./threadState.js";
+import type { ConversationEntry, StateView } from "./views.js";
+
 export const BOARD_FOLDER = "kanban";
 export const COLUMNS = [
   { status: "backlog", label: "Backlog" },
@@ -189,4 +192,96 @@ export function movedCardText(
 /** Splits note text into its frontmatter-free description. */
 export function descriptionOf(content: string): string {
   return content.replace(/^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "");
+}
+
+/** How the chat linked to a card is, with the tasks it handed out. `at`: since when (working, stuck) or until when (resting). */
+export interface CardLive {
+  readonly state?: "waiting" | "failed" | "stuck" | "stopped" | "resting" | "queued" | "working" | "ready";
+  readonly at?: number;
+  readonly sameFile?: NonNullable<ConversationEntry["sameFile"]>;
+}
+type Lives = Readonly<Record<string, CardLive>>;
+
+/** The live state of each linked chat, read from the list of chats the app already keeps. A chat that is gone has none. */
+export function chatLives(
+  threadIds: Iterable<string>,
+  s: Pick<StateView, "conversations" | "agents" | "providers">,
+  now: number,
+): Record<string, CardLive> {
+  const byId = new Map(s.conversations.map((c) => [c.id, c]));
+  const tasks = new Map<string, ConversationEntry[]>();
+  for (const c of s.conversations) {
+    if (c.archived || !isWorker(c)) continue;
+    const of = (JSON.parse(c.channel!) as { worker_of: string }).worker_of;
+    tasks.set(of, [...(tasks.get(of) ?? []), c]);
+  }
+  const out: Record<string, CardLive> = {};
+  for (const id of new Set(threadIds)) {
+    const own = byId.get(id);
+    if (!own) continue;
+    if (own.archived) {
+      out[id] = {};
+      continue;
+    }
+    const all = new Set([own]); // a Set also visits what is added on the way
+    for (const c of all) for (const x of tasks.get(c.id) ?? []) all.add(x);
+    out[id] = { ...stateOf(own, [...all], s, now), ...(own.sameFile && { sameFile: own.sameFile }) };
+  }
+  return out;
+}
+
+function stateOf(
+  own: ConversationEntry,
+  all: readonly ConversationEntry[],
+  s: Pick<StateView, "agents" | "providers">,
+  now: number,
+): CardLive {
+  if (all.some((c) => c.pendingAttention > 0)) return { state: "waiting" };
+  const busy = all.filter((c) => c.activeTurn);
+  if (busy.length) {
+    const quiet = busy.map((c) => c.activeTurn!.quietSince);
+    if (quiet.every((q) => q != null)) return { state: "stuck", at: Math.max(...quiet) };
+    const since = busy.flatMap((c) => c.turnStartedAt ?? []);
+    return { state: "working", ...(since.length && { at: Math.min(...since) }) };
+  }
+  // Only a chat a limit stopped is resting; one that finished before it is not.
+  const held = all.filter((c) => c.queued > 0 || (c === own && c.lastTurn === "failed"));
+  const until = held.flatMap((c) => {
+    const agent = s.agents.find((a) => a.id === c.agentId);
+    const account = c.accountId ?? agent?.accountId ?? null;
+    return (s.providers.find((p) => p.id === (c.provider ?? agent?.provider))?.rests ?? [])
+      .filter((r) => r.until > now && (r.accountId ?? null) === account && ["limit", "billing", "rate"].includes(r.reason))
+      .map((r) => r.until);
+  });
+  if (until.length) return { state: "resting", at: Math.min(...until) };
+  if (held.some((c) => c.queued > 0)) return { state: "queued" };
+  if (own.lastTurn) return { state: own.lastTurn };
+  return own.previewAuthor === "agent" ? { state: "ready" } : {};
+}
+
+/** What of it a card in this column says: a finished one no longer waits for a review, one not started delivered nothing. */
+export function shownLive(status: CardStatus, live: CardLive | undefined): CardLive {
+  if (!live) return {};
+  if (status === "done") return live.state === "waiting" || live.state === "working" ? { state: live.state, ...(live.at && { at: live.at }) } : {};
+  if (status !== "backlog" || live.state !== "ready") return live;
+  return live.sameFile ? { sameFile: live.sameFile } : {};
+}
+
+const NEEDS: ReadonlyArray<CardLive["state"]> = ["waiting", "failed", "stuck", "stopped"];
+/** A column's cards as shown: those that need the person first, the rest by their order; finished ones newest first. */
+export function columnView<T extends Card>(sorted: ReadonlyArray<T>, status: CardStatus, lives: Lives): T[] {
+  if (status === "done") return [...sorted].reverse();
+  const rank = (c: T) => {
+    const live = lives[c.threadId];
+    const at = NEEDS.indexOf(live?.state);
+    return at >= 0 ? at : live?.sameFile ? NEEDS.length : NEEDS.length + 1;
+  };
+  return [...sorted].sort((a, b) => rank(a) - rank(b));
+}
+
+/** The card a drop goes before in the saved order, for one let go above `before` on screen: finished ones are shown upside down. */
+export function dropBefore(shown: ReadonlyArray<Card>, status: CardStatus, moving: string, before: string | null): string | null {
+  if (status !== "done" || before === null) return before;
+  const rest = shown.filter((c) => c.path !== moving);
+  return rest[rest.findIndex((c) => c.path === before) - 1]?.path ?? null;
 }

@@ -33,7 +33,7 @@ const until = async (ok: () => boolean, ms = 10_000) => {
 /** fetch for the window's address: a browser takes any *.localhost to this computer, Node asks the DNS. */
 const page = (url: string, init: RequestInit = {}): Promise<Response> => new Promise((ok, no) => {
   const u = new URL(url)
-  http.request({ host: '127.0.0.1', port: u.port, path: u.pathname + u.search, method: init.method ?? 'GET', headers: { host: u.host, ...(init.headers as Record<string, string>) } }, (r) => {
+  http.request({ agent: false, host: '127.0.0.1', port: u.port, path: u.pathname + u.search, method: init.method ?? 'GET', headers: { host: u.host, ...(init.headers as Record<string, string>) } }, (r) => {
     const parts: Buffer[] = []
     r.on('data', (d: Buffer) => parts.push(d))
     r.on('end', () => ok(new Response(Buffer.concat(parts), { status: r.statusCode ?? 0 })))
@@ -468,3 +468,46 @@ test('a guest that stops reading is let go, and a refused connection left open d
   await raw('') // refused (no key), and it never hangs up
   await Promise.race([hub.close(), new Promise((_, no) => setTimeout(() => no(new Error('still closing')), 3000).unref())])
 })
+
+test('the host notices a relay that went silent: one that pings, or after a long sleep; its own on the network never pings', async (t) => {
+  const s = await setup(t)
+  await s.invite('p1')
+  const real = globalThis.WebSocket
+  t.after(() => void (globalThis.WebSocket = real))
+  let socks: Fake[] = []
+  class Fake extends EventTarget {
+    static OPEN = 1
+    readyState = 1
+    constructor() { super(); socks.push(this) }
+    send() {}
+    close() { this.readyState = 3 }
+    say(data: string) { this.dispatchEvent(new MessageEvent('message', { data })) }
+  }
+  globalThis.WebSocket = Fake as unknown as typeof WebSocket
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const minutes = (n: number) => { for (let i = 0; i < n; i++) now += 60_000, t.mock.timers.tick(60_000) }
+  const on = (lan: boolean) => {
+    socks = []
+    const relay = createRelay({ db: s.db, clock: s.clock, url: () => 'ws://127.0.0.1:1', target: () => 'http://127.0.0.1:1', ...(lan && { lan: () => true }) })
+    t.after(() => relay.close())
+    return relay
+  }
+  const relay = on(false)
+  relay.host.sync()
+  await until0(() => socks.length === 1)
+  socks[0]!.say('{"t":"ready"}')
+  minutes(30)
+  assert.equal(socks.length, 1, 'a relay never heard pinging: silence means nothing')
+  for (let i = 0; i < 6; i++) socks[0]!.say('ping'), minutes(5)
+  assert.deepEqual([socks.length, relay.host.state()], [1, 'online'])
+  minutes(6)
+  assert.deepEqual([socks.length, socks[0]!.readyState], [2, 3], 'two pings missed: another connection, at once')
+  socks[1]!.say('{"t":"ready"}')
+  assert.equal(relay.host.state(), 'online')
+  now += 3_600_000 // the computer slept an hour
+  t.mock.timers.tick(60_000)
+  assert.equal(socks.length, 3)
+})
+const until0 = async (ok: () => boolean) => { for (let i = 0; i < 100 && !ok(); i++) await new Promise((r) => setImmediate(r)); assert.ok(ok()) }

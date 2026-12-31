@@ -30,7 +30,7 @@ import { systemClock } from './clock.js'
 import { onCommit, tx } from './db.js'
 import { DEFAULT_SETTINGS, MS, KV, type Attention, type Level, type Settings } from './model.js'
 import { redact } from './redact.js'
-import { attentionView, callerTurn, conv, emit, getAgent, getConv, insert, isObj, kvGet, one, settingsView, within } from './rows.js'
+import { askingTurn, attentionView, callerTurn, conv, emit, getAgent, getConv, insert, isObj, kvGet, one, settingsView, within } from './rows.js'
 
 export type BrowserBridge = {
   invoke(req: BrowserActionRequest, timeoutMs?: number): Promise<BrowserActionResult>
@@ -175,11 +175,7 @@ export async function requestBrowserApproval(
     return { ok: true }
   }
 
-  const turnId = active?.id ?? one<{ id: string }>(
-    c.db,
-    'SELECT id FROM turns WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1',
-    conversationId,
-  )?.id
+  const turnId = askingTurn(c.db, c.caller, conversationId)?.id
   if (!turnId) return { ok: false, error: 'approval_unavailable' }
 
   const ttlMs = typeof savedSettings?.attentionTtlMs === 'number' && savedSettings.attentionTtlMs > 0

@@ -53,15 +53,19 @@ async function sha512Of(file) {
  */
 function guardUpdater(updater, { keys, current, platform = process.platform, refused }) {
   updater.autoDownload = false // the library would start it before anyone looked at the signature
-  // Adds up over the session: a downloaded update stays installable while a newer one is on its way.
   const trusted = new Set()
+  // A good update waits for the restart. The library keeps one file: starting on a newer one deletes it, and that download may fail.
+  // The newer one is found again after the restart.
+  let ready = false
   const fileOk = async (file, version) => {
     const ok = !!file && trusted.has(await sha512Of(file).catch(() => ''))
+    ready = ok
     if (!ok) refused('bad_file', version)
     return ok
   }
   return {
     available(info) {
+      if (ready) return false
       try {
         for (const sha of checkRelease(info, current, keys, platform)) trusted.add(sha)
         return true

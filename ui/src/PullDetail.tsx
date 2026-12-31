@@ -13,6 +13,7 @@ import { AlertIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, CommentIcon, C
 import { Alert, errKey, LabelChip, openExternal, Person, PullDetailSkeleton, ReviewMark, ServiceProvider, Spinner, StateGlyph, useAgo, useConfirm, usePullT as useT } from './PullBits.js'
 import { ReactionBar, StackMenu } from './PullExtras.js'
 import { PullCode } from './PullCode.js'
+import { PrWake } from './PrWake.js'
 import { PullGuide, useGuide } from './PullGuide.js'
 import { hasTyped, usePending, usePull, useTyped, write, type Failure, type Ref } from './pullsApi.js'
 import { Switch } from './Settings.js'
@@ -210,6 +211,7 @@ function Header({ d, convId, busy, at, stale, onRefresh }: { d: Detail; convId: 
         </Pop>
         </span>
       </div>
+      {linked && d.state === 'open' && <PrWake convId={mine!.id} prs={mine!.prs} />}
     </header>
   )
 }

@@ -7,7 +7,9 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import type http from 'node:http'
 import path from 'node:path'
-import { parseRelayBase } from '../shared/relay.js'
+import { isRelayBase, parseRelayBase } from '../shared/relay.js'
+import { onSilence } from '../shared/silence.js'
+import { askKind } from '../shared/share.js'
 import { PROVIDERS, type Caps, type PeerLinkView, type ProviderId, type QuestionView, type ToolKind, type Usage } from '../shared/views.js'
 import type { Clock } from './clock.js'
 import { type Db, tx } from './db.js'
@@ -38,7 +40,8 @@ export const peerOffline = (name: string): Failure => ({ class: 'no_start', code
 
 export type PeerHub = {
   online(personId: string): boolean
-  /** GET /api/peer/stream: the guest's app holds it; jobs go down it. Replaces an older link of the same person. */
+  /** GET /api/peer/stream: the guest's app holds it; jobs go down it. Replaces an older link of the same person. While the owner
+   *  has chat off it answers 202 and only waits: closing it (drop) is how their app knows to ask again. */
   attach(token: string, res: http.ServerResponse): boolean
   /** POST /api/peer/reply: job answers and provider events. */
   reply(token: string, body: unknown): boolean
@@ -46,8 +49,8 @@ export type PeerHub = {
   agents(token: string, body: unknown): string[] | null
   /** The adapter for a guest's AI; undefined for this machine's own agents. */
   adapterFor(agentId: string): ProviderAdapter | undefined
-  /** A person left or a share ended: their link closes now. */
-  drop(personId: string): void
+  /** A person left, a share ended or takes AIs again: what they hold closes now (`waiting`: only a link that waits). */
+  drop(personId: string, waiting?: boolean): void
   close(): void
 }
 
@@ -56,6 +59,7 @@ type Link = { res: http.ServerResponse; name: string; jobs: Map<string, { ok(): 
 
 export function createPeerHub(o: { db: Db; clock: Clock; caps(p: ProviderId): Caps | undefined }): PeerHub {
   const links = new Map<string, Link>()
+  const waits = new Map<string, () => void>() // people whose link waits for the owner to turn chat back on: how to close it
   let n = 0
 
   const job = (personId: string, j: Omit<Job, 'id'>, ms: number): Promise<void> => {
@@ -136,11 +140,25 @@ export function createPeerHub(o: { db: Db; clock: Clock; caps(p: ProviderId): Ca
     online: (personId) => links.has(personId),
     attach(token, res) {
       const who = personOfPeerToken(o.db, token)
-      if (!who) return false
-      const prev = links.get(who.personId)
-      if (prev) detach(who.personId, prev)
-      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' })
+      const off = who ? null : personOfPeerToken(o.db, token, true)
+      if (!who && !off) return false
+      const { personId } = (who ?? off)!
+      const prev = links.get(personId)
+      if (prev) detach(personId, prev)
+      waits.get(personId)?.()
+      res.writeHead(who ? 200 : 202, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' })
       res.write('retry: 5000\n\n')
+      if (!who) {
+        const ping = setInterval(() => res.write(': ping\n\n'), MS.ssePing)
+        const end = () => {
+          if (waits.get(personId) === end) waits.delete(personId)
+          clearInterval(ping)
+          if (!res.destroyed) res.end()
+        }
+        waits.set(personId, end)
+        res.on('close', end)
+        return true
+      }
       // ponytail: the same keep-alive the UI's event stream has; a dead TCP link is noticed at the next ping.
       const link: Link = { res, name: who.name, jobs: new Map(), sessions: new Map(), ping: setInterval(() => res.write(': ping\n\n'), MS.ssePing) }
       links.set(who.personId, link)
@@ -182,11 +200,13 @@ export function createPeerHub(o: { db: Db; clock: Clock; caps(p: ProviderId): Ca
       const prefix = `peer:${a.peer_person_id}:`
       return adapter(a.peer_person_id, agentId.startsWith(prefix) ? agentId.slice(prefix.length) : agentId, a.provider)
     },
-    drop(personId) {
+    drop(personId, waiting = false) {
+      waits.get(personId)?.()
       const link = links.get(personId)
-      if (link) detach(personId, link)
+      if (link && !waiting) detach(personId, link)
     },
     close() {
+      for (const end of [...waits.values()]) end()
       for (const [id, link] of [...links]) detach(id, link)
     },
   }
@@ -270,7 +290,8 @@ const plainInput = (i: TurnInput): boolean => typeof i.text === 'string' && plai
 // --- their side -------------------------------------------------------------------------------------------
 
 export type PeerClient = {
-  list(): PeerLinkView[]
+  /** `held`: the owner has chat off, and the link waits for it. */
+  list(): (PeerLinkView & { held?: true })[]
   /** Pastes the link the host's guest page gave (`<base>/peer#<code>`): trades it for a token and connects. */
   add(url: string): Promise<{ ok: true; id: string } | { ok: false; error: string }>
   remove(id: string): boolean
@@ -280,7 +301,7 @@ export type PeerClient = {
 }
 
 type PeerLinkRow = { id: string; base: string; token: string; title: string; person_name: string; created_at: number }
-type ClientLink = { row: PeerLinkRow; state: PeerLinkView['state']; ac: AbortController | null; tries: number; refused?: boolean; retry?: NodeJS.Timeout
+type ClientLink = { row: PeerLinkRow; state: PeerLinkView['state']; ac: AbortController | null; tries: number; refused?: boolean; held?: boolean; retry?: NodeJS.Timeout
   sessions: Map<string, { s: ProviderSession; questions: Set<string> }>; out: { jobs: JobReply[]; events: { sid: string; e: ProviderEvent }[] }; flushing: boolean }
 
 export type PeerClientOpts = { db: Db; clock: Clock; dataDir: string; adapters: Partial<Record<ProviderId, ProviderAdapter>>
@@ -332,8 +353,11 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
         // Their turns answer and discuss, nothing else: no tools (lent), in a folder of their own. An approval that still comes up is
         // refused here and the host never hears of it: whoever drives the session must not be the one who allows it.
         const questions = new Set<string>()
+        const { ac } = l
+        const gone = () => !ac || ac.signal.aborted || l.ac !== ac
         const onEvent = (e: ProviderEvent) => {
-          if (e.t === 'request' && e.kind === 'approval')
+          if (gone()) return
+          if (e.t === 'request' && askKind(e) === 'approval')
             return void setImmediate(() => void opening.then((s) => s.answer(e.id, { allow: false })).catch(() => undefined))
           if (e.t === 'request') questions.add(e.id)
           queue(l, { event: { sid: j.sid, e: hidePaths(e, { [cwd]: '.' }) } }) // without this machine's folders or user name
@@ -346,6 +370,7 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
           ...(a.endpoint && { api: { base: a.endpoint, ...(a.api_key_env && { keyEnv: a.api_key_env }), ...(o.key(a.id) && { key: o.key(a.id) }) } }) }
         const opening = adapter.open(opts, onEvent)
         const s = await opening
+        if (gone()) return void s.close().catch(() => undefined) // the link it was for ended while it opened: nobody would close it
         l.sessions.set(j.sid, { s, questions })
         return reply(true)
       }
@@ -381,19 +406,27 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
     const ac = new AbortController()
     l.ac = ac
     let opened = false
+    const quiet = onSilence(() => ac.abort()) // the host pings: silence is a dead connection
     try {
       const r = await doFetch(`${l.row.base}/api/peer/stream`, { redirect: 'error', headers: { [PEER_HEADER]: l.row.token }, signal: ac.signal })
       l.refused = r.status === 401 || r.status === 403 // revoked: no point retrying
       if (r.ok && r.body) {
         opened = true
-        l.state = 'online'
+        quiet.heard()
+        if (isRelayBase(l.row.base)) quiet.stop() // the tunnel watches itself: there a big file may hold the pings back
         l.tries = 0
+        // 202: the owner has chat off, and the host ends this answer when it is back on. The link stays 'connecting' until then.
+        l.held = r.status === 202
+        if (!l.held) l.state = 'online'
         changed()
-        void doFetch(`${l.row.base}/api/peer/agents`, { redirect: 'error', method: 'POST', headers: { 'content-type': 'application/json', [PEER_HEADER]: l.row.token },
-          body: JSON.stringify({ agents: offered() }) }).catch(() => undefined)
+        if (!l.held) {
+          void doFetch(`${l.row.base}/api/peer/agents`, { redirect: 'error', method: 'POST', headers: { 'content-type': 'application/json', [PEER_HEADER]: l.row.token },
+            body: JSON.stringify({ agents: offered() }) }).catch(() => undefined)
+        }
         const reader = r.body.pipeThrough(new TextDecoderStream()).getReader()
         let buf = ''
         for (let c = await reader.read(); !c.done; c = await reader.read()) {
+          quiet.heard()
           buf += c.value
           for (let i = buf.indexOf('\n\n'); i >= 0; i = buf.indexOf('\n\n')) {
             const frame = buf.slice(0, i)
@@ -408,7 +441,9 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
         }
       }
     } catch { /* host away or aborted */ }
+    quiet.stop()
     l.ac = null
+    l.held = false
     l.out = { jobs: [], events: [] }
     closeSessions(l)
     l.state = 'offline'
@@ -431,7 +466,7 @@ export function createPeerClient(o: PeerClientOpts): PeerClient {
 
   return {
     list: () => [...links.values()].map((l) => ({ id: l.row.id, base: l.row.base, title: l.row.title, personName: l.row.person_name,
-      state: l.state, createdAt: l.row.created_at })),
+      state: l.state, createdAt: l.row.created_at, ...(l.held && { held: true as const }) })),
     async add(url) {
       // A host behind the relay (engine/relay.ts) has no address: its link is the relay base the join kept, then /peer#code.
       const relayed = /^(owrelay:\/\/[^#]+)\/peer#([\w-]+)$/.exec(url.trim())

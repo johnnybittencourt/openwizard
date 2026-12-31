@@ -25,7 +25,7 @@ export * from '../shared/views.js'
 import type { AttentionKind, AttentionState, DeliveryKind, DeliveryReason, DeliveryState, Failure, HoldReason, Level, MessageAuthor,
   MessageKind, MessageStatus, Notice, ProviderId, RestReason, SessionRetiredReason, ToolKind, TurnEndReason, TurnKind, TurnState,
   Usage, Caps, StateView, Snapshot, UsageReport, ToolState, ToolVerb, TodoView, QuestionView, AnswerView, ActionView,
-  RewindState, LimitWindow, FlowStep, FlowLayout, StepState, RunView, ModelPrefs, TeamConfig, ProviderModelView } from '../shared/views.js'
+  RewindState, LimitWindow, FlowStep, FlowLayout, StepState, RunView, ModelPrefs, TeamConfig, ProviderModelView, RoutineCheckResult } from '../shared/views.js'
 
 export const OUTWARD: ReadonlySet<ToolKind> = new Set<ToolKind>(['command', 'file_change', 'mcp', 'subagent', 'other'])
 export type EffectKind = 'startTurn' | 'steer' | 'interrupt' | 'answer' // all bound to the process: run at most once
@@ -98,6 +98,7 @@ export interface ProviderSession {
   // cancelled: the person stopped or steered with the request open; not a refusal (allow is false: nothing runs)
   answer(requestId: string, d: { allow: boolean; note?: string; answers?: AnswerView[]; cancelled?: true }): Promise<void>
   compact?(i: TurnInput): Promise<void> // caps.compact === 'native'; resolves like send()
+  usage?(): Promise<unknown> // the plan's numbers as the CLI tells them, asked on this same process, also in the middle of a turn; null = no answer
   busy?(): boolean // something it started still runs after the turn (a dev server): closing it would kill that
   close(): Promise<void> // polite (stdin EOF / DELETE), killTree after CLOSE_GRACE; idempotent
 }
@@ -115,7 +116,7 @@ export type AgentInput = { agentId: string; name: string; instructions?: string;
   endpoint?: string; apiKeyEnv?: string; color?: number /* 1-8; create: least used */; persona?: string /* bots: JSON; '' clears */
   accountId?: string | null /* null = the provider's default login */ }
 export type Command = { id: string } & (
-  | { type: 'agent.create'; payload: AgentInput }
+  | { type: 'agent.create'; payload: AgentInput & { conversationId?: string /* writes a botCreated notice there */ } }
   | { type: 'agent.update'; payload: { agentId: string } & Partial<Omit<AgentInput, 'agentId'>> }
   | { type: 'agent.archive'; payload: { agentId: string; archived: boolean /* deleted for good in the UI; false = undo */ } }
   | { type: 'conversation.create'; payload: { conversationId: string; agentId: string; title?: string; cwd?: string; projectId?: string
@@ -175,12 +176,14 @@ export type Command = { id: string } & (
   | { type: 'settings.update'; payload: Partial<Pick<Settings, 'continueCutTurns' | 'lang' | 'worktreePrefix' | 'prefs'>> }
   // prompt alone = a one-agent flow; steps = the whole flow (prompt then mirrors its first agent step).
   | { type: 'routine.create'; payload: { routineId: string; name: string; agentId: string; prompt?: string; steps?: FlowStep[]; schedule: string
-      quiet?: boolean; projectId?: string; layout?: FlowLayout } }
+      quiet?: boolean; projectId?: string; layout?: FlowLayout; reportTo?: string /* the chat each result is also posted in */ } }
   | { type: 'routine.update'; payload: { routineId: string; name?: string; agentId?: string; prompt?: string; steps?: FlowStep[]; schedule?: string; quiet?: boolean
       enabled?: boolean; layout?: FlowLayout; notify?: string; webhook?: 'on' | 'off' | 'rotate' } }
+  // The person's own command before each scheduled run ('' = none). Never through an agent's token, a guest or an import.
+  | { type: 'routine.check'; payload: { routineId: string; command: string; give?: boolean } }
   | { type: 'routine.delete'; payload: { routineId: string } } // its conversation is archived, history kept
   // A run: by the person ("Rodar agora"), by a webhook, or by the engine when due (runId derived from routine + due time: never twice).
-  | { type: 'routine.run'; payload: { routineId: string; runId: string; webhookBody?: string } }
+  | { type: 'routine.run'; payload: { routineId: string; runId: string; webhookBody?: string; checkOutput?: string } }
   | { type: 'routine.decide'; payload: { runId: string; allow: boolean } } // the approval step the run waits on
   | { type: 'routine.stop'; payload: { runId: string } }
   | { type: 'account.create'; payload: { accountId: string; provider: ProviderId; label: string } }
@@ -192,7 +195,7 @@ export type Command = { id: string } & (
 export type Routine = { id: string; name: string; conversation_id: string; prompt: string; schedule: string; quiet: number; enabled: number
   next_at: number | null; last_at: number | null; skipped: number; steps: string; layout: string; created_at: number; notify: string | null
   webhook_token: string | null }
-export type RunStep = { state: StepState; result?: string; at?: number; messageId?: string }
+export type RunStep = { state: StepState; result?: string; at?: number; messageId?: string; given?: string /* what the check printed, for this step's AI */ }
 export type RoutineRun = { id: string; routine_id: string; state: RunView['state']; step: number; steps: string; started_at: number
   ended_at: number | null; webhook_body: string | null }
 export type CommandType = Command['type']
@@ -297,6 +300,7 @@ export interface Facts { // each call = one transaction
   acked(turnId: string, providerTurnId?: string): void
   sessionId(sessionRowId: string, nativeId: string): void // also started = 1
   text(turnId: string, chunk: string): void // one coalesced flush; the first creates the agent message
+  passExpired?(attentionId: string): void // nobody answered whether a bot may call another: a no, and whoever asked goes on
   retract?(turnId: string, text: string): void // removes an abandoned streamed draft suffix before a retried reply
   tool(turnId: string, e: Extract<ProviderEvent, { t: 'tool' }>): void
   request(turnId: string, e: Extract<ProviderEvent, { t: 'request' }>): string // attention id
@@ -335,13 +339,15 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = { continueCutTurns: true, id
   handoffBudget: 16_000, lang: 'pt-BR', worktreePrefix: `${BRAND.id}/`, prefs: {} }
 export type Lease = { runId: string; pid: number; heartbeatAt: number; clean: boolean } // kv 'engine.lease'
 export type LoginPrefs = { login: string; enabled: number; color: string | null; weight: number }
-export const KV = { lease: 'engine.lease', settings: 'settings', personalTeam: 'personal.team', folderTrust: 'folder.trust' } as const
+export const KV = { lease: 'engine.lease', settings: 'settings', personalTeam: 'personal.team', folderTrust: 'folder.trust', keysRemoved: 'keys.removed',
+  autoNotes: 'notes.pending' /* turns that ended and were not looked at for the project log yet (autoNotes.ts) */ } as const
 
 export const PROMPTS = 'prompts' // <dataDir>/prompts: system prompts of the CLIs running now (OpenOpts.promptDir)
 
 export const MS = {
   ready: 60_000, // claude: write -> first stdout line; others: spawn -> banner/initialize. Else no_start
   rpc: 30_000, // per JSON-RPC request -> protocol failure
+  usageAsk: 10_000, // the plan's numbers asked of a CLI that is at work
   ack: 300_000, // after written_at without ack -> killTree, interrupted(uncertain), never resent
   firstReply: 20_000, // after ack -> turn.slow once
   quiet: 90_000, // no provider frame, no open tool, no pending attention -> turn.quiet (a notice, never an end)
@@ -351,10 +357,12 @@ export const MS = {
   compact: 120_000,
   retryingWindow: 120_000, // provider 'retrying' (non-quota): 3 attempts or this long
   closeGrace: 3_000, // polite close -> killTree
+  renewWait: 1_000, // a Claude CLI renewing its sign-in is not killed for this long
   shutdownCap: 5_000,
   drain: 10_000, // opencode: self-abort without session.idle -> retire session
   leaseBeat: 5_000,
   leaseStale: 15_000,
+  prSync: 60_000, // the linked pull requests that are due are read again
   flush: 100, // delta coalescing
   ssePing: 15_000,
   toolWait: 65 * 60_000, // the longest one of our tools may take: a person's approval, another chat's answer (production's number)
@@ -364,13 +372,16 @@ export const MS = {
   tick: 1_000,
   editHold: 600_000, // a queued message being edited holds its lane at most this long
   serverIdle: 60_000, // idle CLIs that are a whole server each (about 200 MB, 1 s to start) close sooner than idleCloseMs
+  keptRetry: 5_000, // the same look, when the system took too long to tell (it had TELL_MS already)
+  keptCheck: 600_000, // an idle CLI kept for a server its AI started: is it still there?
   idlePin: 4 * 3_600_000, // an idle CLI with something still running stays open at most this long
   warm: 300_000, // an AI opened while the person typed, never used
 } as const
 // --- the engine ----------------------------------------------------------------------------------
 
 export type LiveSession = { state: 'opening' | 'idle' | 'busy' | 'closing'; provider: ProviderId; lane: string
-  session?: ProviderSession; turnId?: string; account?: string | null }
+  session?: ProviderSession; turnId?: string; account?: string | null; stale?: boolean /* its login changed: the next turn opens it again */; toolAt?: number /* computer time its AI first used a tool: no server of its own before that */
+  kept?: number /* idle, open only for a server its AI started: when to look at it again */ }
 export type EngineOpts = { dataDir: string; clock?: Clock; env?: NodeJS.ProcessEnv
   bins?: Partial<Record<ProviderId | 'git' | 'gh' | 'glab', Bin>> /* tests inject; git absent = findCli; gh and glab absent (with bins) = none */
   sleepGapMs?: number /* default 30_000 */; settings?: Partial<Settings>
@@ -398,8 +409,11 @@ export interface Engine {
   setKey(agentId: string, key: string | null): void
   /** Reloads sealed keys and re-checks provider CLIs and accounts (e.g. after importing production data). */
   refreshProviders?(): Promise<void>
+  refreshUsage?(): Promise<void> // the plan numbers only
   /** Sends a 'test' notice to a routine's saved destination; null when the routine does not exist. */
   notifyTest(routineId: string): Promise<{ ok: boolean; detail?: string } | null>
+  /** Runs a routine's saved check now and says how it ended; nothing is recorded and no AI runs. null when there is none. */
+  checkTest(routineId: string): Promise<RoutineCheckResult | null>
   state(): StateView
   snapshot(conversationId: string, before?: number): Snapshot | null
   usage(q: { days: number; tzOffsetMin: number; hourly?: boolean }): UsageReport

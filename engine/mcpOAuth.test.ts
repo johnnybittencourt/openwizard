@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { makeApi } from './api.js'
@@ -10,9 +11,10 @@ import {
   connectorSecretsFile,
   connectorsFile,
   connectorsForProject,
+  createConnectorOAuthStore,
   type ConnectorView,
 } from './connectors.js'
-import { assertSafeOAuthUrl, createOAuthManager, discoverOAuth, OAuthError, type OAuthTokens } from './mcpOAuth.js'
+import { assertSafeOAuthUrl, createOAuthManager, discoverOAuth, OAuthError, returnAddress, type OAuthTokens } from './mcpOAuth.js'
 import { startServer } from './server.js'
 import { openTestEngine } from './testkit.js'
 
@@ -31,6 +33,8 @@ interface FakeServers {
     nextAccessSeq: number
     issuedCodes: Map<string, { challenge: string; redirectUri: string; clientId: string; resource: string }>
     tokenOrigin?: string
+    protocols: unknown[]
+    refuseAll?: boolean
   }
   close(): Promise<void>
 }
@@ -47,6 +51,7 @@ async function startFakeOAuthServers(): Promise<FakeServers> {
     refreshMode: 'ok',
     nextAccessSeq: 0,
     issuedCodes: new Map(),
+    protocols: [],
   }
 
   let asOrigin = ''
@@ -201,7 +206,8 @@ async function startFakeOAuthServers(): Promise<FakeServers> {
         const auth = String(req.headers.authorization ?? '')
         state.mcpAuthHeaders.push(auth)
         const m = /^Bearer (.+)$/.exec(auth)
-        if (!m?.[1] || !state.validTokens.has(m[1])) {
+        state.protocols.push(req.headers['mcp-protocol-version'])
+        if (!m?.[1] || state.refuseAll || !state.validTokens.has(m[1])) {
           res.writeHead(401, {
             'www-authenticate': `Bearer resource_metadata="${resOrigin}/.well-known/oauth-protected-resource/mcp", scope="read write"`,
             'content-type': 'application/json',
@@ -425,6 +431,15 @@ test('MCP OAuth: discovery, dynamic registration, PKCE exchange, refresh, invali
     assert.equal(listedAfterRefresh.includes('oauth-access-refreshed-4'), false)
     assert.equal(listedAfterRefresh.includes('oauth-refresh-rotated-4'), false)
 
+    // The service ended a login before its time: renewed once and tested again; still refused, a new sign-in is asked for.
+    fake.state.validTokens.clear()
+    assert.equal((await apiReq<{ ok: boolean }>('POST', '/api/connectors/test', { id: connId })).body.ok, true)
+    assert.deepEqual(fake.state.protocols.slice(-3), [undefined, '2025-06-18', '2025-06-18'], 'the agreed version goes with every later request')
+    fake.state.refuseAll = true
+    assert.equal((await apiReq<{ ok: boolean }>('POST', '/api/connectors/test', { id: connId })).body.ok, false)
+    fake.state.refuseAll = false
+    assert.equal((await apiReq<{ connectors: ConnectorView[] }>('GET', '/api/connectors')).body.connectors.find((c) => c.id === connId)?.needsSignIn, true)
+
     // 4. invalid_grant drops tokens and marks needsSignIn: true.
     fake.state.nextExpiresIn = 20
     await completeBrowserSignIn(connId)
@@ -533,4 +548,238 @@ test('MCP OAuth security: rejects non-https and private/loopback OAuth endpoints
     () => assertSafeOAuthUrl('https://169.254.169.254/latest/meta-data', true),
     (e: unknown) => e instanceof OAuthError && e.code === 'unsafe_url',
   )
+})
+
+test('MCP OAuth: a short login, or one whose service does not say how long it lasts, is not renewed every second', async (t) => {
+  const { fake, kept, oauth } = await managerFor(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  /** How many renewals start by themselves in `s` seconds (the forced call only joins one, to wait for its end). */
+  const renewals = async (s: number) => {
+    let n = 0
+    for (let i = 0; i < s; i++) {
+      const before = kept.reads
+      t.mock.timers.tick(1_000)
+      if (kept.reads > before) n++, await oauth.refreshIfNeeded('x', { force: true })
+    }
+    return n
+  }
+  for (const [life, most] of [[60, 1], [1, 3], [undefined, 0]] as const) {
+    fake.state.nextExpiresIn = life as number
+    await oauth.refreshIfNeeded('x', { force: true })
+    const n = await renewals(31)
+    assert.ok(n <= most && (n > 0) === (most > 0), `${life}: ${n}`)
+  }
+})
+
+/** One service with the habits seen in real ones: which client it registers, which resource it names, what it refuses. */
+async function pickyService(t: test.TestContext, habits: {
+  methods?: string[]
+  secret?: 'client_secret_basic' | 'client_secret_post'
+  resource?: string
+  noResourceMetadata?: boolean
+  scopes?: string[]
+  serverScopes?: string[]
+  grants?: string[]
+  document?: boolean
+  grantedScope?: string
+  refuse?: (body: Record<string, unknown>) => string | undefined
+  refuseStatus?: number
+  tokenError?: string
+}) {
+  const seen = { registered: [] as Array<Record<string, unknown>>, token: [] as URLSearchParams[], revoked: 0 }
+  let origin = ''
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const at = new URL(req.url ?? '/', origin).pathname
+      const send = (status: number, body?: unknown) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(body === undefined ? '' : JSON.stringify(body))
+      }
+      const knowsUs = () => {
+        const form = new URLSearchParams(raw)
+        if (!habits.secret) return form.get('client_id') !== null
+        return habits.secret === 'client_secret_basic'
+          ? req.headers.authorization === `Basic ${Buffer.from('id:s3cret-value').toString('base64')}` && !form.has('client_secret')
+          : form.get('client_secret') === 's3cret-value' && form.get('client_id') === 'id'
+      }
+      if (at === '/mcp') return send(401)
+      if (at === '/.well-known/oauth-protected-resource/mcp' && !habits.noResourceMetadata) {
+        return send(200, { resource: habits.resource?.replace('ORIGIN', origin) ?? `${origin}/mcp`, authorization_servers: [origin], scopes_supported: habits.scopes })
+      }
+      if (at === '/.well-known/oauth-authorization-server') {
+        return send(200, {
+          issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`,
+          registration_endpoint: `${origin}/register`, revocation_endpoint: `${origin}/revoke`,
+          code_challenge_methods_supported: ['S256'], scopes_supported: habits.serverScopes,
+          token_endpoint_auth_methods_supported: habits.methods, grant_types_supported: habits.grants,
+          client_id_metadata_document_supported: habits.document,
+        })
+      }
+      if (at === '/register') {
+        const body = JSON.parse(raw) as Record<string, unknown>
+        seen.registered.push(body)
+        const why = habits.refuse?.(body)
+        if (why) return send(habits.refuseStatus ?? 400, { error: 'invalid_client_metadata', errors: { name: [why] } })
+        return send(201, {
+          client_id: 'id',
+          ...(habits.secret && { client_secret: 's3cret-value', token_endpoint_auth_method: habits.secret }),
+          ...(habits.grantedScope !== undefined && { scope: habits.grantedScope }),
+        })
+      }
+      if (at === '/token') {
+        seen.token.push(new URLSearchParams(raw))
+        if (!knowsUs()) return send(401, { error: 'invalid_client' })
+        if (habits.tokenError) return send(400, { error: habits.tokenError })
+        return send(200, { access_token: `access-${seen.token.length}`, refresh_token: `refresh-${seen.token.length}`, token_type: 'Bearer', expires_in: '3600' })
+      }
+      if (at === '/revoke') {
+        if (knowsUs()) seen.revoked++
+        return send(200)
+      }
+      send(404)
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ow-oauth-'))
+  let tokens: OAuthTokens | null = null
+  const oauth = createOAuthManager({ dataDir, security: { allowInsecureLoopback: true }, store: {
+    getConnectorUrl: () => `${origin}/mcp`,
+    readTokens: () => tokens,
+    writeTokens: (_id, next) => void (tokens = next),
+    clearTokens: () => { const prev = tokens; tokens = null; return prev },
+    listTokenEntries: () => [],
+  } })
+  t.after(async () => {
+    oauth.close()
+    server.closeAllConnections()
+    await new Promise((r) => server.close(r))
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  })
+  const start = async () => {
+    const s = await oauth.startSignIn('x', 'http://127.0.0.1:7000/oauth/callback')
+    return { ...s, asked: new URL(s.url).searchParams }
+  }
+  const answer = (asked: URLSearchParams, q: string) => oauth.handleCallback(new URL(`http://127.0.0.1:7000/oauth/callback?${q}&state=${asked.get('state')}`))
+  return { origin, dataDir, seen, oauth, start, answer, tokens: () => tokens }
+}
+
+test('MCP OAuth: a service that hands out a client secret gets it back at sign-in, renewal and sign-out', async (t) => {
+  for (const secret of ['client_secret_basic', 'client_secret_post'] as const) {
+    const s = await pickyService(t, { methods: [secret], secret })
+    const { flowId, asked } = await s.start()
+    assert.notEqual(s.seen.registered[0]?.token_endpoint_auth_method, 'none')
+    await s.answer(asked, 'code=c')
+    assert.deepEqual(s.oauth.getFlowStatus(flowId), { phase: 'done' }, secret)
+    const file = createConnectorOAuthStore(s.dataDir)
+    file.writeTokens('x', s.tokens()!)
+    assert.deepEqual(file.readTokens('x'), s.tokens(), 'the secret survives a restart')
+    assert.ok(s.tokens()!.expiresAt! > Date.now() + 3_500_000, 'a lifetime sent as text counts')
+    assert.equal((await s.oauth.refreshIfNeeded('x', { force: true })).refreshed, true)
+    await s.oauth.revokeAndClear('x', true)
+    assert.equal(s.seen.revoked, 2)
+    assert.ok(!fs.existsSync(path.join(s.dataDir, 'connector-oauth-clients.json')), 'the secret never rests in an unsealed file')
+  }
+})
+
+test('MCP OAuth: the resource is the one the service names, only when it covers this address', async (t) => {
+  for (const [named, sent] of [['ORIGIN/', '/'], ['ORIGIN', ''], ['ORIGIN/mcp', '/mcp'], ['ORIGIN/other', '/mcp'], ['https://bank.example/mcp', '/mcp']] as const) {
+    const s = await pickyService(t, { resource: named })
+    const { asked } = await s.start()
+    assert.equal(asked.get('resource'), s.origin + sent, named)
+    await s.answer(asked, 'code=c')
+    assert.equal(s.seen.token[0]?.get('resource'), s.origin + sent, named)
+  }
+})
+
+test('MCP OAuth: which permissions are asked for', async (t) => {
+  const cases: Array<[string, Parameters<typeof pickyService>[1], string | null, unknown]> = [
+    ['a lasting login where the service offers it', { scopes: ['read'], serverScopes: ['read', 'offline_access'] }, 'read offline_access', 'read offline_access'],
+    ['every permission the login server has is never asked for', { serverScopes: ['read', 'admin'] }, null, undefined],
+    ['only what the registration was given', { scopes: ['read', 'write'], grantedScope: 'read' }, 'read', 'read write'],
+    ['a service with a page to choose permissions is not tied to a list', { scopes: ['read'], document: true }, 'read', undefined],
+  ]
+  for (const [name, habits, asked, registered] of cases) {
+    const s = await pickyService(t, habits)
+    assert.equal((await s.start()).asked.get('scope'), asked, name)
+    assert.equal(s.seen.registered[0]?.scope, registered, name)
+  }
+})
+
+test('MCP OAuth: a refused registration is tried in simpler forms, and the last refusal says why', async (t) => {
+  const grants = await pickyService(t, { grants: ['authorization_code'], refuse: (b) => (b.grant_types as string[]).includes('refresh_token') ? 'grant' : undefined })
+  await grants.start()
+  assert.deepEqual(grants.seen.registered.map((b) => (b.grant_types as string[]).length), [2, 1])
+
+  const scope = await pickyService(t, { scopes: ['read'], refuse: (b) => b.scope ? 'scope' : undefined })
+  await scope.start()
+  assert.deepEqual(scope.seen.registered.map((b) => b.scope), ['read', undefined])
+
+  const listed = await pickyService(t, { refuse: () => 'unknown application' })
+  await assert.rejects(listed.start(), (e: unknown) => e instanceof OAuthError && e.code === 'registration_failed' && /unknown application/.test(e.message))
+  assert.equal(listed.seen.registered.length, 1, 'the same form is not sent twice')
+})
+
+test('MCP OAuth: a sign-in the service lost or refused starts over with a new registration', async (t) => {
+  const s = await pickyService(t, {})
+  await s.start()
+  const second = await s.start()
+  assert.equal(s.seen.registered.length, 1, 'kept while nothing is wrong')
+  s.oauth.cancelFlow(second.flowId) // its page said "unknown app" and never came back
+  await s.start()
+  assert.equal(s.seen.registered.length, 2)
+
+  const lost = await pickyService(t, { tokenError: 'unauthorized_client' })
+  const first = await lost.start()
+  await lost.answer(first.asked, 'code=c')
+  const status = lost.oauth.getFlowStatus(first.flowId)
+  assert.equal(status?.phase, 'failed')
+  assert.match(status?.error ?? '', /recusou.*unauthorized_client/)
+  await lost.start()
+  assert.equal(lost.seen.registered.length, 2)
+})
+
+test('MCP OAuth: saying no on the service page is told in plain words', async (t) => {
+  const s = await pickyService(t, {})
+  const { flowId, asked } = await s.start()
+  await s.answer(asked, 'error=access_denied&error_description=The+user+denied')
+  assert.deepEqual(s.oauth.getFlowStatus(flowId), { phase: 'failed', error: 'access_denied' })
+})
+
+test('MCP OAuth: a server that asks for a login without saying where is tried at its own address', async (t) => {
+  const s = await pickyService(t, { noResourceMetadata: true })
+  assert.equal(new URL((await s.start()).url).origin, s.origin)
+})
+
+test('MCP OAuth: Typeform blocks 127.0.0.1 on its login page, so it gets localhost; nobody else does', () => {
+  const ours = 'http://127.0.0.1:4420/oauth/callback'
+  assert.equal(returnAddress('https://api.typeform.com/oauth/authorize', ours), 'http://localhost:4420/oauth/callback')
+  assert.equal(returnAddress('https://typeform.com.example/oauth/authorize', ours), ours)
+})
+
+test('MCP OAuth: a registration saved before secrets were kept is not used where the service needs one', async (t) => {
+  const s = await pickyService(t, { methods: ['client_secret_post'], secret: 'client_secret_post' })
+  fs.writeFileSync(path.join(s.dataDir, 'connector-oauth-clients.json'), JSON.stringify({
+    [s.origin]: { clientId: 'id', redirectUri: 'http://127.0.0.1:7000/oauth/callback', registeredAt: 1 },
+  }))
+  const { flowId, asked } = await s.start()
+  await s.answer(asked, 'code=c')
+  assert.deepEqual(s.oauth.getFlowStatus(flowId), { phase: 'done' })
+})
+
+test('MCP OAuth: a login page that refuses the app registers it again next time; the person saying no does not', async (t) => {
+  for (const [error, registrations] of [['unauthorized_client', 2], ['access_denied', 1]] as const) {
+    const s = await pickyService(t, {})
+    await s.answer((await s.start()).asked, `error=${error}`)
+    await s.start()
+    assert.equal(s.seen.registered.length, registrations, error)
+  }
+})
+
+test('MCP OAuth: a service that is down is not told as one that refuses the app', async (t) => {
+  const s = await pickyService(t, { refuse: () => 'busy', refuseStatus: 503 })
+  await assert.rejects(s.start(), (e: unknown) => e instanceof OAuthError && /mais tarde/.test(e.message) && !/aprovaram/.test(e.message))
 })

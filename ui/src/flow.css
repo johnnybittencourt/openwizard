@@ -353,6 +353,10 @@
 .flow-run-chip[data-state="stopped"] svg {
   color: var(--danger-text);
 }
+.flow-run-chip[data-check] {
+  border-style: dashed;
+  color: var(--text-3);
+}
 .flow-run-chip[data-state="waiting"] svg {
   color: var(--warning);
 }

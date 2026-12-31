@@ -23,6 +23,7 @@ const RECORDINGS = fileURLToPath(new URL('../../engine/providers/recordings/', i
 const FAKE = fileURLToPath(new URL('./providers/fake-cli.js', import.meta.url))
 const FAKE_GH = fileURLToPath(new URL('../../engine/testbin/fake-gh.mjs', import.meta.url))
 const FAKE_GLAB = fileURLToPath(new URL('../../engine/testbin/fake-glab.mjs', import.meta.url))
+const FAKE_USAGE = fileURLToPath(new URL('../../engine/testbin/fake-claude-usage.mjs', import.meta.url))
 const KNOB = `${BRAND.envPrefix}_FAKE_`
 // Loaded on use: every fake CLI spawn runs this file as its launcher and must start fast.
 const openEngine: OpenEngine = async (o) => (await import('./engine.js')).openEngine(o)
@@ -397,6 +398,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === HERE) {
   if (process.argv[2] === 'login') { // `codex login status`: never takes a queued recording
     console.log('Logged in using ChatGPT')
     process.exit(0)
+  }
+  if (process.argv.includes('{"disableAllHooks":true}')) { // only claude's plan usage read has it (usageProbe.ts): not a turn either
+    process.env.FAKE_USAGE_MODE = 'unavailable'
+    process.env.FAKE_USAGE_MODELS = '[]'
+    await import(pathToFileURL(FAKE_USAGE).href)
+    await new Promise(() => {}) // it leaves when its stdin closes
   }
   let taken: string | undefined
   for (const f of fs.existsSync(q) ? fs.readdirSync(q).filter((f) => f.endsWith('.json')).sort() : []) {

@@ -5,7 +5,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import test from 'node:test'
-import { catalogEntryById } from '../shared/connectorCatalog.js'
 import { readJson, type ApiEngine, type RouteCtx } from './api.js'
 import { connectorRoutes, connectorsFile, connectorsForProject, listConnectors, setConnectorM365, setConnectorNeedsSignIn, upsertConnector } from './connectors.js'
 import { openDb } from './db.js'
@@ -33,11 +32,6 @@ function fakeRunner(script: Record<string, Script>, hold?: string) {
   return { run, calls, release: () => release(), killed: () => killed }
 }
 const settle = () => new Promise((ok) => setTimeout(ok, 10))
-
-test('the catalog runs the same Work IQ server the engine signs in with', () => {
-  const entry = catalogEntryById('microsoft365')
-  assert.deepEqual(entry?.connect, { kind: 'app', command: WORKIQ_MCP.command, args: [...WORKIQ_MCP.args] })
-})
 
 test('errors: no Copilot access and consent the account cannot give are plain codes; anything else is the CLI\'s own last lines', () => {
   assert.equal(workiqError('Error: the user does not have a Microsoft 365 Copilot license.', 1), 'no_copilot')

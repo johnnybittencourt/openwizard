@@ -6,11 +6,11 @@ import type { Checkpoints } from './checkpoint.js'
 import { fixedClock } from './clock.js'
 import { openDb, tx, type Db } from './db.js'
 import { checkInvariants } from './invariants.js'
-import { armFailpoint, crashed, DEFAULT_SETTINGS, MS, type Caps, type Delivery, type Facts, type OpenOpts,
+import { armFailpoint, crashed, DEFAULT_SETTINGS, MAX, MS, type Caps, type Delivery, type Facts, type OpenOpts,
   type ProviderAdapter, type ProviderEvent, type ProviderSession, type Turn, type TurnInput } from './model.js'
 import { onLost, type LostCtx } from './recovery.js'
 import { knownSecrets } from './redact.js'
-import { Coalescer, createRuntime, type Runtime } from './runtime.js'
+import { Coalescer, createRuntime, type Runtime, type RuntimeDeps } from './runtime.js'
 import { accepted, CAPS as TK_CAPS, chat, lastTurn, openTestEngine, rows, scripted, tempDir, type ScriptedSession } from './testkit.js'
 
 const START = Date.UTC(2026, 0, 1)
@@ -31,7 +31,7 @@ afterEach(async () => {
 type FakeSession = ProviderSession & { emit(e: ProviderEvent): void; sent: TurnInput[]; interrupts: number
   answers: [string, { allow: boolean }][]; closed: boolean }
 
-function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delegates?: boolean; cwd?: string; peer?: boolean } = {}) {
+function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delegates?: boolean; cwd?: string; peer?: boolean; servers?: RuntimeDeps['servers'] } = {}) {
   const dir = tempDir()
   const db = openDb(path.join(dir, 'engine.db'))
   const clock = fixedClock(START)
@@ -40,7 +40,7 @@ function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delega
     INSERT INTO sessions (id, conversation_id, agent_id, provider, provider_session_id, started, system_prompt, instructions_seen, created_at)
       VALUES ('s1', 'c1', 'a1', 'claude', 'u1', 1, '', '', ${START});`)
   const ctx: LostCtx = { clock, settings: DEFAULT_SETTINGS, caps: () => CAPS }
-  const calls: string[] = []
+  const calls: string[] = [], work: string[] = []
   const run = (sql: string, ...a: (string | number | null)[]) => db.prepare(sql).run(...a)
   // Just enough of the store's Facts for the runtime to drive real rows.
   const login: { account?: string } = {}, extra: Partial<OpenOpts> = {}
@@ -108,8 +108,8 @@ function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delega
       sessions.push(s)
       return s
     } }
-  const rt = createRuntime({ db, clock, facts, settings: () => DEFAULT_SETTINGS, sleepGapMs: o.sleepGapMs ?? Infinity, cp: o.cp, delegates: () => o.delegates === true,
-    bins: { claude: { command: 'fake', args: [] } }, adapters: { claude: adapter },
+  const rt = createRuntime({ db, clock, facts, settings: () => DEFAULT_SETTINGS, sleepGapMs: o.sleepGapMs ?? Infinity, cp: o.cp, servers: o.servers, delegates: () => o.delegates === true,
+    bins: { claude: { command: 'fake', args: [] } }, adapters: { claude: adapter }, onWork: (p, account, on) => void work.push(`${p}:${account}:${on}`),
     adapterFor: () => (o.peer ? { ...adapter } : undefined) })
   open.push({ dir, db, rt })
   let n = 0
@@ -141,7 +141,7 @@ function harness(o: { sleepGapMs?: number; caps?: Caps; cp?: Checkpoints; delega
   const dl = (id: string) => db.prepare('SELECT * FROM deliveries WHERE id = ?').get(id) as Delivery
   const advance = (ms: number) => (clock.advance(ms), rt.tick(), check())
   const check = () => assert.deepEqual(checkInvariants(db, rt.live), [])
-  return { login, extra, facts, db, clock, rt, calls, opens, sessions, send, settled, effect, turn, dl, advance, check }
+  return { login, extra, facts, db, clock, rt, calls, work, opens, sessions, send, settled, effect, turn, dl, advance, check }
 }
 
 test('Coalescer: one flush per 100 ms window, at once at 8 KiB, nothing after cancel', () => {
@@ -320,6 +320,7 @@ test('a turn: open with our bin and secrets, markSent before the write, coalesce
   a.s.emit({ t: 'limitInfo', status: 'ok', windows: [{ mins: 300, usedPercent: 42, resetsAt: null }] })
   a.s.emit({ t: 'end', outcome: 'completed' })
   assert.deepEqual(h.calls, ['markSent', 'session:u1', 'text:ok', 'usage', 'limits:claude:42', 'ended:completed'])
+  assert.deepEqual(h.work, ['claude:null:true', 'claude:null:false'], 'the usage bar hears when to read again')
   assert.equal(h.rt.live.get('s1')?.state, 'idle')
   h.check()
   const b = await h.send('de novo')
@@ -628,6 +629,127 @@ test('an idle session with something still running stays open until it ends, or 
   const y = await idle()
   y.h.advance(MS.idlePin)
   assert.deepEqual([y.h.rt.live.size, y.a.s.closed], [0, true])
+})
+
+test('an AI that used no tool has no server of its own: its idle session closes without a look', async () => {
+  let looks = 0
+  const h = harness({ servers: { of: async () => (looks++, [{ port: 3334, pid: 7 }]), stop: () => {} } }) // a connector that listens
+  const a = await h.send()
+  a.s.emit({ t: 'ack' })
+  a.s.emit({ t: 'end', outcome: 'completed' })
+  h.advance(DEFAULT_SETTINGS.idleCloseMs)
+  await settle()
+  assert.deepEqual([looks, h.rt.live.size, a.s.closed], [0, 0, true])
+})
+
+test('an idle session whose AI left a server running stays while it runs: looked at only when it would close, every 10 min', async () => {
+  let found = [{ port: 5173, pid: 7 }], looks = 0
+  const stopped: number[] = []
+  const h = harness({ servers: { of: async (r) => (assert.equal(r.pid, 1), looks++, found), stop: (l) => void stopped.push(...l.map((x) => x.pid)) } })
+  const a = await h.send()
+  a.s.emit({ t: 'ack' })
+  a.s.emit({ t: 'tool', phase: 'start', id: 'u1', name: 'Bash', kind: 'command' })
+  a.s.emit({ t: 'tool', phase: 'end', id: 'u1', name: 'Bash', kind: 'command', ok: true })
+  a.s.emit({ t: 'end', outcome: 'completed' })
+  h.advance(DEFAULT_SETTINGS.idleCloseMs - 1)
+  await settle()
+  assert.equal(looks, 0)
+  h.advance(1)
+  await settle()
+  h.advance(MS.keptCheck - 1)
+  await settle()
+  assert.deepEqual([looks, h.rt.live.size, a.s.closed], [1, 1, false])
+  // The next message goes to the same process, and the idle time counts again from its end.
+  const b = await h.send()
+  assert.equal(h.opens.length, 1)
+  b.s.emit({ t: 'ack' })
+  b.s.emit({ t: 'end', outcome: 'completed' })
+  h.advance(DEFAULT_SETTINGS.idleCloseMs)
+  await settle()
+  assert.deepEqual([looks, h.rt.live.size], [2, 1])
+  found = []
+  h.advance(MS.keptCheck)
+  await settle()
+  assert.deepEqual([looks, h.rt.live.size, a.s.closed, stopped], [3, 0, true, []])
+})
+
+test('a computer too busy to tell whether a server runs: the session is not closed on a guess, it is looked at again soon', async () => {
+  let looks = 0
+  const h = harness({ servers: { of: async () => { if (++looks === 1) throw new Error('timed out'); return [] }, stop: () => {} } })
+  const a = await h.send()
+  a.s.emit({ t: 'ack' })
+  a.s.emit({ t: 'tool', phase: 'start', id: 'u1', name: 'Bash', kind: 'command' })
+  a.s.emit({ t: 'tool', phase: 'end', id: 'u1', name: 'Bash', kind: 'command', ok: true })
+  a.s.emit({ t: 'end', outcome: 'completed' })
+  h.advance(DEFAULT_SETTINGS.idleCloseMs)
+  await settle()
+  assert.deepEqual([looks, h.rt.live.size, a.s.closed], [1, 1, false])
+  h.advance(MS.keptRetry)
+  await settle()
+  assert.deepEqual([looks, h.rt.live.size, a.s.closed], [2, 0, true])
+})
+
+test('a message that arrives during the look keeps its process', async () => {
+  let tell = (_: never[]) => {}
+  const h = harness({ servers: { of: () => new Promise((ok) => (tell = ok)), stop: () => {} } })
+  const a = await h.send()
+  a.s.emit({ t: 'ack' })
+  a.s.emit({ t: 'tool', phase: 'start', id: 'u1', name: 'Bash', kind: 'command' })
+  a.s.emit({ t: 'tool', phase: 'end', id: 'u1', name: 'Bash', kind: 'command', ok: true })
+  a.s.emit({ t: 'end', outcome: 'completed' })
+  h.advance(DEFAULT_SETTINGS.idleCloseMs)
+  const b = await h.send()
+  tell([])
+  await settle()
+  assert.deepEqual([b.s.closed, h.rt.live.size, h.opens.length], [false, 1, 1])
+})
+
+test('a kept session goes with its server when the chat is deleted or archived, or when five newer ones are kept', async () => {
+  const kept = async () => {
+    const stopped: number[] = []
+    const h = harness({ servers: { of: async (r) => [{ port: 5173, pid: r.id === 's1' ? 7 : 8 }], stop: (l) => void stopped.push(...l.map((x) => x.pid)) } })
+    const a = await h.send()
+    a.s.emit({ t: 'ack' })
+    a.s.emit({ t: 'tool', phase: 'start', id: 'u1', name: 'Bash', kind: 'command' })
+    a.s.emit({ t: 'tool', phase: 'end', id: 'u1', name: 'Bash', kind: 'command', ok: true })
+    a.s.emit({ t: 'end', outcome: 'completed' })
+    h.advance(DEFAULT_SETTINGS.idleCloseMs)
+    await settle()
+    assert.equal(h.rt.live.size, 1)
+    return { h, a, stopped }
+  }
+  for (const col of ['deleted_at', 'archived_at']) {
+    const x = await kept()
+    x.h.db.prepare(`UPDATE conversations SET ${col} = 1`).run()
+    x.h.advance(1)
+    await settle()
+    assert.deepEqual([x.h.rt.live.size, x.a.s.closed, x.stopped], [0, true, [7]], col)
+  }
+  // A server that is a background task of the AI: deleting the chat ends it now, archiving lets the task finish.
+  for (const [col, left] of [['archived_at', 1], ['deleted_at', 0]] as const) {
+    const stopped: number[] = []
+    const h = harness({ servers: { of: async () => [{ port: 5173, pid: 7 }], stop: (l) => void stopped.push(...l.map((x) => x.pid)) } })
+    const a = await h.send()
+    a.s.emit({ t: 'ack' })
+    a.s.emit({ t: 'tool', phase: 'start', id: 'u1', name: 'Bash', kind: 'command' })
+    a.s.emit({ t: 'tool', phase: 'end', id: 'u1', name: 'Bash', kind: 'command', ok: true })
+    a.s.emit({ t: 'end', outcome: 'completed' })
+    a.s.busy = () => true
+    h.db.prepare(`UPDATE conversations SET ${col} = 1`).run()
+    h.advance(1)
+    await settle()
+    assert.deepEqual([h.rt.live.size, stopped], [left, left ? [] : [7]], col)
+  }
+  const y = await kept()
+  const live = y.h.rt.live as Map<string, any>
+  const mine = live.get('s1')
+  for (let i = 1; i <= MAX.keptServers; i++) live.set(`x${i}`, { ...mine, sid: `x${i}`, kept: i < MAX.keptServers ? mine.kept : undefined,
+    lastActivity: mine.lastActivity + (i < MAX.keptServers ? i : 0), session: { ...mine.session, pid: 100 + i } })
+  live.get(`x${MAX.keptServers}`).lastActivity = mine.lastActivity
+  mine.lastActivity -= 1 // the one longest without a message
+  y.h.rt.tick()
+  await settle()
+  assert.deepEqual([[...live.keys()], y.stopped], [['x1', 'x2', 'x3', 'x4', 'x5'], [7]])
 })
 
 test('an idle session stays for a queued message, also one whose rest is over; a running rest lets it close', async () => {

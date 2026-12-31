@@ -24,7 +24,18 @@ export type AcpSpec = { id: ProviderId; caps: Caps; args(o: Pick<OpenOpts, 'mode
   // No level flag of its own: the adapter answers permission requests by level (ask: the person; edits: reads and
   // edits in the chat's folder; full: everything). The provider's own prompts still come first.
   levelByAdapter?: true
+  // What leaves the connectors of the owner's own config out of a share guest's request. Absent: the CLI has no such switch; it answers
+  // guests all the same, at the level that asks the owner before acting.
+  guest?(own: string[]): string[]
   failLine?: RegExp /* a whole message that is the agent's own failure notice: it answers end_turn after it */ }
+/** Antigravity's own helper AI: a plain call named after the tool. Shown as the other AIs' helpers, by its name. */
+const HELPER = /^(?:run(?:ning)? )?(?:invoke|browser)_subagent$/i
+function helperInput(raw: any): Record<string, unknown> {
+  const list = (Array.isArray(raw.Subagents) ? raw.Subagents : [raw]).filter((x: unknown) => x && typeof x === 'object')
+  const names = list.map((x: any) => String(x.Role || x.TaskName || x.TypeName || '').trim()).filter(Boolean).join(', ')
+  const prompt = list.map((x: any) => String(x.Prompt || x.Task || '').trim()).filter(Boolean).join('\n\n')
+  return names || prompt ? { description: (names || prompt).slice(0, 200), ...(prompt && { prompt }) } : raw
+}
 const READ_KINDS = new Set(['read', 'search', 'fetch', 'think'])
 /** What the "edits" level answers by itself: reading and changing files inside the chat's folder. Another path, a settings file or a change
  *  that does not say where (a move must name both ends) is the person's to answer. */
@@ -319,12 +330,14 @@ export function acp(spec: AcpSpec): ProviderAdapter {
         // Antigravity's task list comes as a tool call.
         const plan = /^(run(ning)? )?update_(steps|plan)$/i.test(String(tools.get(u.toolCallId)?.name ?? u.title))
         if (plan && Array.isArray(u.rawInput?.steps)) out({ t: 'todos', items: todoViews(u.rawInput.steps) })
-        const extra = { ...(u.title ? { summary: String(u.title) } : {}), ...(u.rawInput != null ? { input: u.rawInput } : {}) }
+        const helper = tools.get(u.toolCallId)?.kind === 'subagent' || HELPER.test(String(u.title))
+        const extra = { ...(u.title ? { summary: String(u.title) } : {}), ...(u.rawInput != null ? { input: helper ? helperInput(u.rawInput) : u.rawInput } : {}) }
         if (u.sessionUpdate === 'tool_call') {
           active.sep = false
           // Antigravity runs a connector's tool (ours too) as a command: named as every other AI names it.
           const { ServerName: server, ToolName: tool } = (u.rawInput ?? {}) as { ServerName?: unknown; ToolName?: unknown }
           const t: { name: string; kind: ToolKind } = typeof server === 'string' && typeof tool === 'string' && server && tool ? { name: `mcp__${server}__${tool}`.slice(0, 200), kind: 'mcp' }
+            : HELPER.test(String(u.title)) ? { name: 'subAgent', kind: 'subagent' }
             : { name: plan ? 'update_plan' : String(u.title ?? u.kind ?? 'tool'), kind: KINDS[u.kind] ?? 'other' }
           tools.set(u.toolCallId, t)
           return out({ t: 'tool', phase: 'start', id: String(u.toolCallId), ...t, ...extra })
@@ -373,7 +386,7 @@ export function acp(spec: AcpSpec): ProviderAdapter {
         })
       }
 
-      const peer = stdioPeer(spec.env ? { ...o, env: { ...(o.env ?? cleanEnv()), ...spec.env } } : o, spec.args(o), { notify, request }, out)
+      const peer = stdioPeer(spec.env ? { ...o, env: { ...(o.env ?? cleanEnv()), ...spec.env } } : o, [...spec.args(o), ...(o.guest && spec.guest ? spec.guest((o.mcp ?? []).map((m) => m.name)) : [])], { notify, request }, out)
       const rpc = peer.rpc
       const setModel = async (id: string): Promise<boolean> => {
         try {
@@ -509,6 +522,8 @@ export function acp(spec: AcpSpec): ProviderAdapter {
   }
 }
 
+/** Gemini and Qwen: only the servers named here, and no extension. An empty list would allow every server. */
+const ONLY_OURS = (own: string[]): string[] => ['--allowed-mcp-server-names', ...(own.length ? own : ['none']), '--extensions', 'none']
 const GEMINI_MODE: Record<Level, string> = { ask: 'default', edits: 'auto_edit', full: 'yolo' }
 export const geminiArgs = (o: Pick<OpenOpts, 'model' | 'level' | 'untrusted'>): string[] =>
   // An untrusted folder silently drops auto_edit/yolo back to default: trust it for this session when the level needs it,
@@ -516,7 +531,7 @@ export const geminiArgs = (o: Pick<OpenOpts, 'model' | 'level' | 'untrusted'>): 
   ['--acp', ...(o.model ? ['-m', o.model] : []), '--approval-mode', GEMINI_MODE[o.level], ...(o.level === 'ask' || o.untrusted ? [] : ['--skip-trust'])]
 
 // Verified on 04/11 with real recordings (gemini-acp-turn, -load, -cancel, -permission); resume follows loadSession at open.
-export const gemini = acp({ id: 'gemini', args: geminiArgs, caps: { verified: true, resume: true, steer: 'restart',
+export const gemini = acp({ id: 'gemini', args: geminiArgs, guest: ONLY_OURS, caps: { verified: true, resume: true, steer: 'restart',
   interruptAck: false, approvals: true, compact: 'handoff', usage: 'per_turn', effort: true, process: 'per_lane', respawnOn: ['model', 'level', 'untrusted'],
   plan: false, questions: false } })
 
@@ -530,7 +545,7 @@ export const copilot = acp({ id: 'copilot', caps: UNVERIFIED, args: () => ['--ac
 export const grok = acp({ id: 'grok', caps: UNVERIFIED, auth: ['cached_token'], modelByRpc: true,
   args: (o) => ['agent', ...(o.level === 'full' ? ['--always-approve'] : []), 'stdio'], levelByAdapter: true })
 export const kiro = acp({ id: 'kiro', caps: UNVERIFIED, args: () => ['acp', '--agent-engine', 'v3', '--auth-method', 'cli'], modelByRpc: true,
-  levelByAdapter: true })
+  levelByAdapter: true, guest: () => ['--workspace-trust=untrusted'] }) // from 3.12 on
 // agy has no middle mode: full access is its own skip-permissions flag, only ever from the person's "Acesso total".
 // Verified 25/11 with real recordings on a Google sign-in (antigravity-acp-turn, -load, -cancel, -permission).
 export const antigravity = acp({
@@ -546,7 +561,8 @@ export const antigravity = acp({
   levelByAdapter: true,
   failLine: /^\s*⚠ (?:UNAUTHENTICATED \(code 401\)|agent executor error): /,
 })
-export const qwen = acp({ id: 'qwen', caps: UNVERIFIED, args: () => ['--acp'], modelByRpc: true, levelByAdapter: true })
+export const qwen = acp({ id: 'qwen', caps: UNVERIFIED, args: () => ['--acp'], modelByRpc: true, levelByAdapter: true,
+  guest: ONLY_OURS })
 export const goose = acp({ id: 'goose', caps: UNVERIFIED, args: () => ['acp'], modelByRpc: true, levelByAdapter: true })
 export const auggie = acp({ id: 'auggie', caps: UNVERIFIED, args: () => ['--acp'], modelByRpc: true, levelByAdapter: true })
 export const droid = acp({ id: 'droid', caps: UNVERIFIED, args: () => ['exec', '--output-format', 'acp'], modelByRpc: true, levelByAdapter: true,

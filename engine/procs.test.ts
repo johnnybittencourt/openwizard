@@ -6,8 +6,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
-import { ANTIGRAVITY_AUTH_BROWSER_MARKER, ARGV_CAP, cleanEnv, cliVersion, detectProviders, findAntigravityManaged, findCli, cliAt, formatAntigravityTier, formatClaudePlan, formatCodexPlan, freePort, killTree, lines, loginOf, parseAntigravityAuth,
-  noBrowserEnv, parseAntigravityCliStatus, parseClaudeAuth, parseCodexLogin, parseOpencodeAuth, readOpencodeAuthEmail, spawnCli, stderrTail, toBin, useReaper } from './procs.js'
+import { execBin } from './git.js'
+import { ANTIGRAVITY_AUTH_BROWSER_MARKER, ARGV_CAP, cleanEnv, cliVersion, detectProviders, findAntigravityManaged, findCli, cliAt, formatAntigravityTier, formatClaudePlan, formatCodexPlan, freePort, killTree, killTreeSafely, lines, loginOf, parseAntigravityAuth, signInsSaved,
+  noBrowserEnv, parseAntigravityCliStatus, parseClaudeAuth, parseCodexLogin, parseOpencodeAuth, readOpencodeAuthEmail, spawnCli, stderrTail, toBin, useReaper, type Login } from './procs.js'
 
 test('login parsers: plan + e-mail, never tokens; unknown when the output is not understood', () => {
   const claude = JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: 'a@b.c', orgName: 'Org', subscriptionType: 'team' })
@@ -113,6 +114,50 @@ test('killTree never touches a child that already exited', async () => {
   killTree(p) // must not throw nor taskkill a reused pid
 })
 
+test('killTreeSafely waits while Claude renews the sign-in of its own account, never long, and not for a lock left behind', async (t) => {
+  const d = tmp()
+  t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
+  const lock = path.join(d, '.oauth_refresh.lock')
+  const start = (claude: boolean, dir = d) => spawnCli({ command: process.execPath, args: ['-e', 'setTimeout(()=>{},60000)'] }, [], { cwd: d, env: { ...process.env, CLAUDE_CONFIG_DIR: dir }, ...(claude && { claude: true }) })
+  const state = (p: Promise<void>) => Promise.race([p.then(() => 'killed'), new Promise((r) => setTimeout(r, 150)).then(() => 'waiting')])
+
+  fs.mkdirSync(lock)
+  const p = start(true)
+  const end = killTreeSafely(p.pid!)
+  assert.equal(await state(end), 'waiting')
+  assert.ok(alive(p.pid!), 'renewing: left alone')
+  fs.rmdirSync(lock)
+  await end
+  assert.ok(await gone(p.pid!), 'saved: now it goes')
+
+  fs.mkdirSync(lock)
+  const stuck = start(true)
+  await killTreeSafely(stuck)
+  assert.ok(await gone(stuck.pid!), 'a renewal that never ends holds nothing up')
+
+  // A helper text at its time limit, and what is still open when the app quits.
+  fs.utimesSync(lock, new Date(), new Date())
+  const helper = execBin({ command: process.execPath, args: ['-e', "console.log(process.pid);setTimeout(()=>{},60000)"] }, [], { cwd: d, env: { CLAUDE_CONFIG_DIR: d }, timeoutMs: 500, claude: true })
+  await new Promise((r) => setTimeout(r, 700))
+  assert.equal(await state(signInsSaved()), 'waiting')
+  assert.equal(await state(helper.then(() => {})), 'waiting', 'over its time, but renewing')
+  fs.rmdirSync(lock)
+  await signInsSaved()
+  assert.equal((await helper).code, -1)
+  fs.mkdirSync(lock)
+
+  const own = path.join(d, 'other')
+  fs.mkdirSync(own)
+  for (const [what, q] of [['another program', start(false)], ["another account's Claude", start(true, own)]] as const) {
+    assert.equal(await state(killTreeSafely(q)), 'killed', what)
+    assert.ok(await gone(q.pid!), what)
+  }
+  fs.utimesSync(lock, new Date(Date.now() - 120_000), new Date(Date.now() - 120_000))
+  const old = start(true)
+  assert.equal(await state(killTreeSafely(old)), 'killed', 'an old lock')
+  assert.ok(await gone(old.pid!))
+})
+
 test('lines strips CR and flushes the last line; stderrTail keeps the last bytes, redacted', async () => {
   const s = new PassThrough()
   const got: string[] = []
@@ -212,6 +257,32 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, a + '\\n'); console.lo
     cli('1.10.10')
     assert.deepEqual(await asked(true), ['1.10.10', 'unknown', '--version', 'auth list'], 'an update')
     assert.deepEqual(await asked(false), ['1.10.10', 'unknown', '--version', 'auth list'])
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('no check, by itself or by the button, asks a Claude login while a turn uses it', async () => {
+  const d = tmp()
+  try {
+    const log = path.join(d, 'asked.log'), script = path.join(d, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js')
+    fs.mkdirSync(path.dirname(script), { recursive: true })
+    fs.writeFileSync(script, `#!/usr/bin/env node\nconst a = process.argv.slice(2).join(' ')
+require('node:fs').appendFileSync(${JSON.stringify(log)}, a + '\\n'); console.log(a === '--version' ? '2.1.0' : JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max' }))\n`)
+    if (WIN) fs.writeFileSync(path.join(d, 'claude.cmd'), '"%_prog%"  "%DP0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n')
+    else fs.chmodSync(script, 0o755), fs.symlinkSync(script, path.join(d, 'claude'))
+    const env = { PATH: WIN ? d : `${d}:${path.dirname(process.execPath)}`, OW_ONLY_FAKE_CLIS: '1' }
+    const asked = async (held?: Login, timed = true) => {
+      fs.writeFileSync(log, '')
+      const row = (await detectProviders(true, { env, timed, held: (id) => (id === 'claude' ? held : undefined) })).find((r) => r.id === 'claude')
+      return [row?.login, fs.readFileSync(log, 'utf8').includes('auth status')]
+    }
+    const known: Login = { login: 'ok', account: 'Max' }
+    for (const timed of [false, true]) {
+      assert.deepEqual(await asked(undefined, timed), ['ok', true])
+      assert.deepEqual(await asked(known, timed), ['ok', false], 'what it said before stands')
+      assert.deepEqual(await asked({ login: 'unknown', account: null }, timed), ['unknown', false], 'never asked before: it waits for the next check')
+    }
   } finally {
     fs.rmSync(d, { recursive: true, force: true })
   }
@@ -441,18 +512,18 @@ test('account e-mail parsers extract e-mail for Claude, Codex, Antigravity, Open
       parseClaudeAuth(JSON.stringify({
         loggedIn: true,
         authMethod: 'claude.ai',
-        email: 'dev@empresa.com',
+        email: 'dev@example.com',
         orgName: 'Empresa',
         subscriptionType: 'claude_team_subscription',
         accessToken: 'sk-ant-oat01-secret-token',
       })),
-      { login: 'ok', account: 'Team', email: 'dev@empresa.com' },
+      { login: 'ok', account: 'Team', email: 'dev@example.com' },
     )
 
     // Codex: `codex login status` plain output with e-mail
     assert.deepEqual(
-      parseCodexLogin({ code: 0, out: 'Logged in using ChatGPT (codex@empresa.com)\n' }),
-      { login: 'ok', account: 'ChatGPT', email: 'codex@empresa.com' },
+      parseCodexLogin({ code: 0, out: 'Logged in using ChatGPT (codex@example.com)\n' }),
+      { login: 'ok', account: 'ChatGPT', email: 'codex@example.com' },
     )
 
     // Codex: `CODEX_HOME/auth.json` JWT id_token with e-mail and plan
@@ -460,7 +531,7 @@ test('account e-mail parsers extract e-mail for Claude, Codex, Antigravity, Open
     fs.mkdirSync(codexHome, { recursive: true })
     const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url')
     const payload = Buffer.from(JSON.stringify({
-      email: 'plus@empresa.com',
+      email: 'plus@example.com',
       'https://api.openai.com/auth': { chatgpt_plan_type: 'plus' },
     })).toString('base64url')
     fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({
@@ -470,52 +541,52 @@ test('account e-mail parsers extract e-mail for Claude, Codex, Antigravity, Open
     fs.writeFileSync(codexScript, 'console.log("Logged in using ChatGPT")')
     assert.deepEqual(
       await loginOf('codex', { command: process.execPath, args: [codexScript] }, { CODEX_HOME: codexHome }),
-      { login: 'ok', account: 'ChatGPT Plus', email: 'plus@empresa.com' },
+      { login: 'ok', account: 'ChatGPT Plus', email: 'plus@example.com' },
     )
 
     // Antigravity: `agy auth status` JSON and plain text
     assert.deepEqual(
-      parseAntigravityCliStatus({ code: 0, out: JSON.stringify({ loggedIn: true, email: 'agy@empresa.com', tier: 'google_ai_pro', token: 'ya29.secret' }) }),
-      { login: 'ok', account: 'Google AI Pro', email: 'agy@empresa.com' },
+      parseAntigravityCliStatus({ code: 0, out: JSON.stringify({ loggedIn: true, email: 'agy@example.com', tier: 'google_ai_pro', token: 'ya29.secret' }) }),
+      { login: 'ok', account: 'Google AI Pro', email: 'agy@example.com' },
     )
     assert.deepEqual(
-      parseAntigravityCliStatus({ code: 0, out: 'Authenticated as agy-text@empresa.com (Google AI Ultra)\n' }),
-      { login: 'ok', account: 'Google AI Ultra', email: 'agy-text@empresa.com' },
+      parseAntigravityCliStatus({ code: 0, out: 'Authenticated as agy-text@example.com (Google AI Ultra)\n' }),
+      { login: 'ok', account: 'Google AI Ultra', email: 'agy-text@example.com' },
     )
 
     // Antigravity: token file + google_accounts.json fallback
     const agyHome = path.join(d, 'agy-email')
     fs.mkdirSync(path.join(agyHome, 'antigravity-acp'), { recursive: true })
     fs.writeFileSync(path.join(agyHome, 'antigravity-acp', 'acp_token.json'), JSON.stringify({ access_token: 'ya29.secret', tier: 'google_ai_pro' }))
-    fs.writeFileSync(path.join(agyHome, 'google_accounts.json'), JSON.stringify({ active: 'agy-file@empresa.com' }))
-    assert.deepEqual(parseAntigravityAuth({ GEMINI_HOME: agyHome }, d), { login: 'ok', account: 'Google AI Pro', email: 'agy-file@empresa.com' })
+    fs.writeFileSync(path.join(agyHome, 'google_accounts.json'), JSON.stringify({ active: 'agy-file@example.com' }))
+    assert.deepEqual(parseAntigravityAuth({ GEMINI_HOME: agyHome }, d), { login: 'ok', account: 'Google AI Pro', email: 'agy-file@example.com' })
 
     // OpenCode: `opencode auth list` + XDG_DATA_HOME/opencode/auth.json
     assert.deepEqual(
-      parseOpencodeAuth('┌  Credentials ~/.local/share/opencode/auth.json\n│  ● openai (oauth · oc@empresa.com)\n└  1 credential'),
-      { login: 'ok', account: null, email: 'oc@empresa.com' },
+      parseOpencodeAuth('┌  Credentials ~/.local/share/opencode/auth.json\n│  ● openai (oauth · oc@example.com)\n└  1 credential'),
+      { login: 'ok', account: null, email: 'oc@example.com' },
     )
     const xdgHome = path.join(d, 'xdg-data')
     fs.mkdirSync(path.join(xdgHome, 'opencode'), { recursive: true })
     fs.writeFileSync(path.join(xdgHome, 'opencode', 'auth.json'), JSON.stringify({
-      openai: { type: 'oauth', access: 'sk-secret-token', email: 'oc-file@empresa.com' },
+      openai: { type: 'oauth', access: 'sk-secret-token', email: 'oc-file@example.com' },
     }))
-    assert.equal(readOpencodeAuthEmail({ XDG_DATA_HOME: xdgHome }, d), 'oc-file@empresa.com')
+    assert.equal(readOpencodeAuthEmail({ XDG_DATA_HOME: xdgHome }, d), 'oc-file@example.com')
     const ocScript = path.join(d, 'fake-oc.mjs')
     fs.writeFileSync(ocScript, 'console.log("┌  Credentials\\n└  1 credential")')
     assert.deepEqual(
       await loginOf('opencode', { command: process.execPath, args: [ocScript] }, { XDG_DATA_HOME: xdgHome }),
-      { login: 'ok', account: null, email: 'oc-file@empresa.com' },
+      { login: 'ok', account: null, email: 'oc-file@example.com' },
     )
 
     // Gemini: oauth_creds.json + google_accounts.json
     const gemHome = path.join(d, 'gem-email')
     fs.mkdirSync(path.join(gemHome, '.gemini'), { recursive: true })
     fs.writeFileSync(path.join(gemHome, '.gemini', 'oauth_creds.json'), JSON.stringify({ access_token: 'ya29.secret' }))
-    fs.writeFileSync(path.join(gemHome, '.gemini', 'google_accounts.json'), JSON.stringify({ active: 'gem@empresa.com' }))
+    fs.writeFileSync(path.join(gemHome, '.gemini', 'google_accounts.json'), JSON.stringify({ active: 'gem@example.com' }))
     assert.deepEqual(
       await loginOf('gemini', { command: process.execPath, args: ['-e', ''] }, { GEMINI_CLI_HOME: gemHome }),
-      { login: 'ok', account: 'Google', email: 'gem@empresa.com' },
+      { login: 'ok', account: 'Google', email: 'gem@example.com' },
     )
   } finally {
     fs.rmSync(d, { recursive: true, force: true })

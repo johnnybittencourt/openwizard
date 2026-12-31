@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import { createRequire } from 'node:module'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
-import { createAwake, isAwakeMode, wantsAwake, type AwakeHolder } from './awake.js'
+import { isAwakeMode, wantsAwake, type AwakeState } from './awake.js'
+
+const { keepAwake } = createRequire(import.meta.url)(path.join(import.meta.dirname, '..', '..', 'desktop', 'awake.cjs'))
 
 test('wantsAwake follows the mode, work and quitting', () => {
   assert.equal(wantsAwake('always', false, false), true)
@@ -12,62 +19,72 @@ test('wantsAwake follows the mode, work and quitting', () => {
   assert.equal(isAwakeMode('sempre'), false)
 })
 
-function fakeHolder() {
-  const reports: Array<(held: boolean) => void> = []
-  let starts = 0
-  let releases = 0
-  const holder: AwakeHolder = (report) => {
-    starts++
-    reports.push(report)
-    return () => void releases++
+function setup(t: test.TestContext, platform = 'win32') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'awake-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const held = new Map<number, string>(), said: AwakeState[] = [], power = new EventEmitter()
+  const system = { refuses: false, starts: 0 }
+  const blocker = {
+    start: (kind: string) => {
+      const id = system.starts++ // Electron's first id is 0
+      if (!system.refuses) held.set(id, kind)
+      return id
+    },
+    stop: (id: number) => held.delete(id),
+    isStarted: (id: number) => held.has(id),
   }
-  return { holder, reports, counts: () => ({ starts, releases }) }
+  const awake = keepAwake({ blocker, file: path.join(dir, 'awake.json'), tell: (s: AwakeState) => said.push(s), platform })
+  return { awake, power, said, system, held: () => [...held.values()], lose: () => held.clear() }
 }
 
-test('active only once the OS confirmed the hold, and off when released', () => {
-  const f = fakeHolder()
-  const seen: boolean[] = []
-  const a = createAwake(f.holder, (v) => seen.push(v))
-  a.want(true)
-  assert.equal(a.wanted, true)
-  assert.equal(a.active, false, 'asked for is not held')
-  f.reports[0]?.(true)
-  assert.equal(a.active, true)
-  a.want(true)
-  assert.equal(f.counts().starts, 1, 'wanting again does not start a second hold')
-  f.reports[0]?.(false)
-  assert.equal(a.active, false, 'a lost hold shows inactive')
-  f.reports[0]?.(true)
-  a.want(false)
-  assert.equal(a.active, false)
-  assert.deepEqual(f.counts(), { starts: 1, releases: 1 })
-  assert.deepEqual(seen, [true, false, true, false])
+test('the hold follows the mode and the work, one at a time, and goes when the app quits', (t) => {
+  const { awake, power, said, held } = setup(t)
+  awake.busy(true)
+  assert.deepEqual(held(), [], 'nothing before the app is ready')
+  awake.start(power)
+  assert.deepEqual(held(), ['prevent-display-sleep'])
+  assert.deepEqual(said.at(-1), { mode: 'work', wanted: true, active: true, screen: true })
+  awake.busy(true)
+  awake.set('always')
+  awake.busy(false)
+  assert.deepEqual(held(), ['prevent-display-sleep'])
+  awake.set('work')
+  assert.deepEqual(held(), [], 'the work ended')
+  assert.deepEqual(said.at(-1), { mode: 'work', wanted: false, active: false, screen: true })
+  awake.set('always')
+  awake.set('off')
+  assert.deepEqual(held(), [])
+  awake.set('always')
+  awake.quit()
+  assert.deepEqual(held(), [])
 })
 
-test('a late report from a released hold is ignored', () => {
-  const f = fakeHolder()
-  const a = createAwake(f.holder, () => {})
-  a.want(true)
-  a.want(false)
-  f.reports[0]?.(true)
-  assert.equal(a.active, false)
-  a.want(true)
-  f.reports[0]?.(true)
-  assert.equal(a.active, false, 'the first hold still cannot speak for the second')
-  f.reports[1]?.(true)
-  assert.equal(a.active, true)
+test('asked again after a sleep or an unlock; a refusal is told and choosing the mode retries', (t) => {
+  const { awake, power, said, system, held, lose } = setup(t)
+  awake.set('always')
+  awake.start(power)
+  for (const e of ['resume', 'unlock-screen']) {
+    lose()
+    assert.equal(awake.state().active, false, 'never says held when it is not')
+    power.emit(e)
+    assert.deepEqual(held(), ['prevent-display-sleep'])
+  }
+  const starts = system.starts
+  power.emit('resume')
+  assert.equal(system.starts, starts + 1, 'renewed even when it looks held')
+  assert.equal(held().length, 1)
+  system.refuses = true
+  power.emit('resume')
+  assert.deepEqual(said.at(-1), { mode: 'always', wanted: true, active: false, screen: true })
+  system.refuses = false
+  awake.set('always')
+  assert.equal(said.at(-1)!.active, true)
 })
 
-test('a holder that throws leaves it inactive; a synchronous report counts', () => {
-  const broken = createAwake(() => {
-    throw new Error('no')
-  }, () => {})
-  broken.want(true)
-  assert.equal(broken.active, false)
-  const sync = createAwake((report) => {
-    report(true)
-    return () => {}
-  }, () => {})
-  sync.want(true)
-  assert.equal(sync.active, true)
+test('other systems keep the computer awake and let the screen turn off', (t) => {
+  const { awake, power, held } = setup(t, 'darwin')
+  awake.set('always')
+  awake.start(power)
+  assert.deepEqual(held(), ['prevent-app-suspension'])
+  assert.equal(awake.state().screen, false)
 })

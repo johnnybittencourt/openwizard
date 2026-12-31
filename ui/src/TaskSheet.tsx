@@ -2,9 +2,11 @@
 // like a ticket, with status, "Pronto quando", linked sub-chats, metadata, and note revision activity.
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { COLUMNS, type Card, type CardStatus } from '../../shared/kanban.js'
+import { brainWriteAllowed } from '../../shared/share.js'
 import type { AgentView, ConversationEntry } from '../../shared/views.js'
 import { Avatar } from './Avatar.js'
 import { BotAvatar, parseChannel, parsePersona } from './BotAvatar.js'
+import { Conflict } from './Conflict.js'
 import { EmptyState } from './EmptyState.js'
 import { enc, getJson, postBrain as post } from './engine.js'
 import { useT } from './i18n.js'
@@ -13,7 +15,11 @@ import { usePrefs } from './prefs.js'
 import { ago } from './Sidebar.js'
 import { errorKey } from './status.js'
 import { onBrainChanged, useEngineState } from './store.js'
+import { keptTexts } from './unsaved.js'
 import './task.css'
+
+/** "Pronto quando" typed and not saved yet, by card; rev = what the card said when it was opened. */
+const typed = keptTexts('done')
 
 type FullCard = Card & { description: string }
 type RevisionAction = 'import' | 'create' | 'edit' | 'rename' | 'delete' | 'rollback'
@@ -21,7 +27,7 @@ type Revision = {
   rev: number
   hash: string | null
   action: RevisionAction
-  author: { kind: 'user' | 'agent' | 'external' | 'unknown'; agentId?: string }
+  author: { kind: 'user' | 'agent' | 'external' | 'unknown'; name?: string; agentId?: string }
   createdAt: number
 }
 type WorkerStatus = 'waiting' | 'working' | 'failed' | 'resting' | 'done' | 'idle'
@@ -68,6 +74,8 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
   const { lang } = usePrefs()
   const s = useEngineState()
   const agents = s?.agents ?? []
+  const guest = s?.caller?.guest ?? null
+  const canWrite = !guest || brainWriteAllowed(guest.scopes)
   const scope = entry.projectId ?? 'geral'
   const ch = parseChannel(entry.channel)
   const parentId = ch?.worker_of || null
@@ -82,9 +90,10 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
   const [newDone, setNewDone] = useState('')
   const [saving, setSaving] = useState(false)
 
-  const [editingDone, setEditingDone] = useState(false)
-  const [draftDone, setDraftDone] = useState('')
+  // `was`: what the editor opened with. `theirs`: what someone else saved meanwhile; nothing is written until the person picks one.
+  const [edit, setEdit] = useState<{ path: string; text: string; was: string; theirs?: string; back?: true /* not opened by a click: takes no focus */ } | null>(null)
   const doneCommittedRef = useRef(false)
+  const shown = useRef<string | null>(null) // the card on screen when an answer arrives
 
   useEffect(() => onBrainChanged((sc) => sc === scope && reload((x) => x + 1)), [scope])
 
@@ -117,7 +126,7 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
   const createTask = async (e: FormEvent) => {
     e.preventDefault()
     const title = newTitle.trim()
-    if (!title || saving) return
+    if (!canWrite || !title || saving) return
     setSaving(true)
     const r = await post('/api/brain/card', { scope, title, done: newDone.trim(), thread: entry.id, status: 'doing' })
     setSaving(false)
@@ -133,9 +142,9 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
   }
 
   const moveStatus = async (status: CardStatus) => {
-    if (!card || card.status === status) return
+    if (!canWrite || !card || card.status === status) return
     setCards((cs) => cs?.map((c) => (c.path === card.path ? { ...c, status } : c)) ?? cs)
-    const r = await post('/api/brain/card/move', { scope, path: card.path, status, before: null })
+    const r = await post('/api/brain/card/move', { scope, path: card.path, status, before: null, was: { status: card.status } })
     if (!r.ok) {
       setErr(r.error ?? 'error')
       reload((x) => x + 1)
@@ -144,38 +153,53 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
     setErr(null)
     reload((x) => x + 1)
   }
+
+  const keyOf = (path: string) => `${scope}\0${path}`
+  shown.current = cardPath
+  // Text typed on this card that was never saved comes back with it.
+  useEffect(() => {
+    const d = cardPath ? typed.get(keyOf(cardPath)) : undefined
+    const now = (card?.done ?? '').trim(), was = d?.rev ?? ''
+    doneCommittedRef.current = false
+    setEdit(d && cardPath ? { path: cardPath, text: d.text, was, back: true, ...(now !== was && now !== d.text.trim() && { theirs: now }) } : null)
+  }, [scope, cardPath])
 
   const startEditDone = () => {
-    if (!card) return
+    if (!canWrite || !card) return
     doneCommittedRef.current = false
-    setDraftDone(card.done ?? '')
-    setEditingDone(true)
+    setEdit({ path: card.path, text: card.done ?? '', was: (card.done ?? '').trim() })
   }
 
-  const saveDone = async () => {
-    if (doneCommittedRef.current || !card) return
+  const closeDone = () => {
     doneCommittedRef.current = true
-    const next = draftDone.trim()
-    const prev = (card.done ?? '').trim()
-    setEditingDone(false)
-    if (next === prev) return
-    setCards((cs) => cs?.map((c) => (c.path === card.path ? { ...c, done: next || undefined } : c)) ?? cs)
-    const r = await post('/api/brain/card', { scope, path: card.path, done: next })
-    if (!r.ok) {
-      setErr(r.error ?? 'error')
-      reload((x) => x + 1)
-      return
-    }
+    if (edit) typed.delete(keyOf(edit.path))
+    setEdit(null)
+  }
+
+  const saveDone = async (over = false) => {
+    if (!canWrite || doneCommittedRef.current || !card || edit?.path !== card.path || (edit.theirs !== undefined && !over)) return
+    const { path, text } = edit
+    const next = text.trim(), was = edit.theirs ?? edit.was
     setErr(null)
+    if (next === was) return closeDone()
+    doneCommittedRef.current = true
+    typed.set(keyOf(path), { text, rev: was })
+    setEdit(null)
+    setCards((cs) => cs?.map((c) => (c.path === path ? { ...c, done: next || undefined } : c)) ?? cs)
+    const r = await post<{ card?: Card }>('/api/brain/card', { scope, path, done: next, was: { done: was } })
     reload((x) => x + 1)
+    if (r.ok) return typed.delete(keyOf(path))
+    if (shown.current !== path) return // it waits for them on its own card
+    doneCommittedRef.current = false
+    setErr(r.card ? null : r.error ?? 'error')
+    setEdit((e) => e ?? { path, text, was, back: true, ...(r.card && { theirs: (r.card.done ?? '').trim() }) })
   }
 
   const onDoneKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Escape') {
       e.preventDefault()
       e.stopPropagation()
-      doneCommittedRef.current = true
-      setEditingDone(false)
+      closeDone()
     } else if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       void saveDone()
@@ -231,7 +255,7 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
               compact
               icon={<ListChecksIcon size={16} />}
               title={t('task.empty')}
-              action={
+              action={canWrite ? (
                 <button
                   type="button"
                   className="btn"
@@ -240,7 +264,7 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
                 >
                   {t('task.create')}
                 </button>
-              }
+              ) : undefined}
             />
           </div>
         )}
@@ -281,6 +305,7 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
             data-testid="task-status"
             aria-label={t('board.status')}
             value={card.status}
+            disabled={!canWrite}
             onChange={(e) => void moveStatus(e.target.value as CardStatus)}
           >
             {COLUMNS.map((col) => (
@@ -331,20 +356,20 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
         <div className="task-kv-row task-kv-done">
           <dt className="task-kv-label">{t('task.done')}</dt>
           <dd className="task-kv-value">
-            {editingDone ? (
+            {edit?.path === card.path && canWrite ? (
               <textarea
-                autoFocus
+                autoFocus={!edit.back}
                 rows={2}
                 className="task-textarea task-done-edit"
                 data-testid="task-done-input"
                 aria-label={t('task.done')}
                 placeholder={t('task.donePh')}
-                value={draftDone}
-                onChange={(e) => setDraftDone(e.target.value)}
+                value={edit.text}
+                onChange={(e) => (typed.set(keyOf(edit.path), { text: e.target.value, rev: edit.was }), setEdit({ ...edit, text: e.target.value }))}
                 onKeyDown={onDoneKeyDown}
                 onBlur={() => void saveDone()}
               />
-            ) : (
+            ) : canWrite ? (
               <button
                 type="button"
                 className="task-done-btn"
@@ -354,6 +379,10 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
               >
                 {card.done || t('task.doneEmpty')}
               </button>
+            ) : (
+              <span className="task-done-btn" data-testid="task-done" data-empty={!card.done || undefined}>
+                {card.done || t('task.doneEmpty')}
+              </span>
             )}
           </dd>
         </div>
@@ -364,6 +393,9 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
           </dd>
         </div>
       </dl>
+      {edit?.path === card.path && edit.theirs !== undefined && canWrite && (
+        <Conflict theirs={edit.theirs} testids={['task-done-theirs', 'task-done-mine']} onTheirs={closeDone} onMine={() => void saveDone(true)} />
+      )}
 
       <section className="task-section task-activity">
         <h3 className="task-section-label">{t('task.activity')}</h3>
@@ -374,7 +406,11 @@ export function TaskSheet({ entry }: { entry: ConversationEntry }) {
             {revs.map((r) => {
               const authorName = r.author.kind === 'agent'
                 ? (agents.find((a) => a.id === r.author.agentId)?.name ?? r.author.agentId ?? t('task.you'))
-                : t('task.you')
+                : r.author.kind === 'user' && r.author.name
+                  ? r.author.name
+                  : r.author.kind === 'user' && guest
+                    ? (guest.owner || t('share.owner'))
+                    : t('task.you')
               return (
                 <li key={r.rev} className="task-act-row">
                   <span className="task-act-dot" data-action={r.action} aria-hidden="true" />

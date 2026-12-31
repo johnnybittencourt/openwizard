@@ -7,8 +7,9 @@ import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { connectorsForProject, listConnectors, m365ForProject, readGraphTokens, setConnectorNeedsSignIn, upsertConnector } from './connectors.js'
+import { connectorsForProject, listConnectors, m365ForProject, readGraphTokens, setConnectorNeedsSignIn, upsertConnector, writeGraphTokens } from './connectors.js'
 import { createM365 } from './m365Auth.js'
+import { knownSecrets, redact } from './redact.js'
 import { WORKIQ_MCP, type WorkiqRunner } from './workiq.js'
 
 const OIDC = ['openid', 'profile', 'offline_access']
@@ -210,4 +211,99 @@ test('silent recheck never calls an interactive runner and never triggers Graph 
   assert.equal(deviceCodes, 1, 'expired Graph recheck never opens device code flow')
   assert.equal(listConnectors(root)[0]?.needsSignIn, true)
   assert.equal(listConnectors(root)[0]?.signedIn, false)
+})
+
+test('two calls at once renew the login once, and signing out while Microsoft answers stays signed out', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ow-m365-'))
+  let live = 'rt-0' // Microsoft here takes each refresh token once: a second use reads as a login that ended
+  let n = 0
+  let hold: Promise<void> | null = null
+  const wq = fakeWorkiq()
+  const m = createM365({ dataDir: root, clientId: () => 'our-public-app', run: wq.run, runSilent: wq.run, fetch: async (url, init) => {
+    if (!String(url).endsWith('/token')) return new Response('{}', { status: (init?.headers as Record<string, string>).authorization === `Bearer at-${n}` ? 200 : 401, headers: { 'content-type': 'application/json' } })
+    const used = new URLSearchParams(String(init?.body))
+    const ok = used.get('refresh_token') === live
+    if (ok) live = `rt-${++n}`
+    const answer = ok ? { access_token: `at-${n}`, refresh_token: live, expires_in: 3600, scope: used.get('scope') } : { error: 'invalid_grant', error_description: 'AADSTS70008: expired' }
+    await (hold ?? new Promise((r) => setTimeout(r, 20)))
+    return new Response(JSON.stringify(answer), { status: ok ? 200 : 400 })
+  } })
+  t.after(() => {
+    m.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const c = upsertConnector(root, { name: 'Microsoft 365', kind: 'local', command: 'npx', args: [...WORKIQ_MCP.args], auth: 'app',
+    catalogId: 'microsoft365', brand: 'microsoft365', projects: null, agents: null })
+  const stored = (access: string, expiresAt: number) => writeGraphTokens(root, c.id, { access, refresh: live, expiresAt, scopes: ['User.Read'] })
+  const two = async (what: string) => {
+    const before = n
+    assert.deepEqual((await Promise.all([m.graph(c.id, '/me'), m.graph(c.id, '/me')])).map((r) => r.status), [200, 200], what)
+    assert.deepEqual([n - before, readGraphTokens(root, c.id)?.refresh], [1, live], what)
+  }
+  stored('at-old', 0)
+  await two('near its end')
+  stored('at-refused', Date.now() + 3_600_000)
+  await two('both refused')
+  // "Verificar de novo" renews for each capability still off, while a tool needs the login too.
+  stored('at-old', Date.now() + 3_600_000)
+  await Promise.all([m.recheck(c.id), m.graph(c.id, '/me')])
+  assert.equal(readGraphTokens(root, c.id)?.refresh, live)
+
+  for (const work of [() => m.graph(c.id, '/me'), () => m.recheck(c.id)]) {
+    stored('at-old', Date.now() + 3_600_000)
+    let answer = () => {}
+    hold = new Promise((ok) => (answer = ok))
+    const late = work()
+    await new Promise((r) => setTimeout(r, 20))
+    writeGraphTokens(root, c.id, null)
+    answer()
+    hold = null
+    await late
+    assert.equal(readGraphTokens(root, c.id), null, 'signed out stays signed out')
+  }
+})
+
+test('a login refused while "check again" runs is renewed all the same, and the check is not skipped by a renewal', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ow-m365-'))
+  let n = 0
+  const asked: string[] = []
+  const wq = fakeWorkiq()
+  const m = createM365({ dataDir: root, clientId: () => 'our-public-app', run: wq.run, runSilent: wq.run, fetch: async (url, init) => {
+    if (!String(url).endsWith('/token')) return new Response('{}', { status: (init?.headers as Record<string, string>).authorization === `Bearer at-${n}` ? 200 : 401, headers: { 'content-type': 'application/json' } })
+    const scope = new URLSearchParams(String(init?.body)).get('scope') ?? ''
+    asked.push(scope)
+    await new Promise((r) => setTimeout(r, 20))
+    if (/Mail|Calendars|Chat|Files|Sites|Channel/.test(scope)) return new Response(JSON.stringify({ error: 'invalid_grant', error_description: 'AADSTS65001: consent' }), { status: 400 })
+    return new Response(JSON.stringify({ access_token: `at-${++n}`, refresh_token: `rt-${n}`, expires_in: 3600, scope }))
+  } })
+  t.after(() => {
+    m.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const c = upsertConnector(root, { name: 'Microsoft 365', kind: 'local', command: 'npx', args: [...WORKIQ_MCP.args], auth: 'app',
+    catalogId: 'microsoft365', brand: 'microsoft365', projects: null, agents: null })
+  const stored = () => writeGraphTokens(root, c.id, { access: 'at-refused', refresh: 'rt-0', expiresAt: Date.now() + 3_600_000, scopes: ['User.Read'] })
+  stored()
+  const check = m.recheck(c.id)
+  assert.equal((await m.graph(c.id, '/me')).status, 200)
+  await check
+
+  stored()
+  asked.length = 0
+  const call = m.graph(c.id, '/me')
+  await until(() => asked.length === 1, 'the renewal')
+  await Promise.all([m.recheck(c.id), call])
+  assert.ok(asked.some((x) => x.includes('Mail.Read')), 'asked for what is still off')
+  assert.equal(readGraphTokens(root, c.id)?.access, `at-${n}`)
+})
+
+test('the saved login is hidden from texts from the start on, before it is ever renewed', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ow-m365-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const c = upsertConnector(root, { name: 'Microsoft 365', kind: 'local', command: 'npx', args: [...WORKIQ_MCP.args], auth: 'app',
+    catalogId: 'microsoft365', brand: 'microsoft365', projects: null, agents: null })
+  writeGraphTokens(root, c.id, { access: 'acesso-falso-1', refresh: 'renova-falso-1', expiresAt: 0, scopes: [] })
+  for (const k of ['acesso-falso-1', 'Bearer acesso-falso-1', 'renova-falso-1']) knownSecrets.delete(k) // a new start knows none
+  listConnectors(root)
+  assert.equal(redact('acesso-falso-1 renova-falso-1'), '<redacted> <redacted>')
 })

@@ -6,7 +6,10 @@ import { after, test } from 'node:test'
 import type { Bin, OpenOpts, ProviderEvent, ProviderSession, Usage } from '../model.js'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { accepted, chat, fakeBins, lastTurn, readInlog, recordingPath, row, rows, run, spawns, tempDir, until, type FakeSpawn } from '../testkit.js'
+import { accountHome } from '../store.js'
+import { accepted, alive, chat, fakeBins, lastTurn, readInlog, recordingPath, row, rows, run, spawns, tempDir, until, type FakeSpawn } from '../testkit.js'
+import { elicitCard } from './elicit.js'
+import { redact } from '../redact.js'
 import { CANCEL_NOTE, claude, claudeArgs, claudeRateLimitWindows, claudeWindows, CLAUDE_PROMPT_FLAGS, refusedWith } from './claude.js'
 
 test('claudeWindows: 0..1 utilization becomes percent; unknown windows and out-of-range values are dropped', () => {
@@ -187,6 +190,59 @@ test('an answer that comes after the CLI withdrew the request, or a second one, 
   const exit = (await until((e) => e.t === 'exit')) as Extract<ProviderEvent, { t: 'exit' }>
   const said = exit.stderrTail.trim().split('\n').map((l) => JSON.parse(l).response)
   assert.deepEqual(said.map((r) => [r.request_id, r.response.behavior, r.response.updatedInput]), [['q2', 'deny', undefined], ['7', 'allow', { command: 'pwd' }]])
+})
+
+test("a connector's own question reaches the person and goes back as the MCP answer: a yes, a form, a link; what cannot be shown is cancelled", async () => {
+  const ask = (request_id: string, more: object) => ({ type: 'control_request', request_id, request: { subtype: 'elicitation', mcp_server_name: 'agenda', message: 'Apagar a reunião?', ...more } })
+  const schema = { type: 'object', required: ['titulo', 'dia'], properties: {
+    titulo: { type: 'string', title: 'Título', default: 'Reunião' }, dia: { type: 'integer' }, avisar: { type: 'boolean' },
+    cor: { type: 'string', enum: ['a', 'b'], enumNames: ['Azul', 'Bege'] }, quem: { type: 'array', items: { anyOf: [{ const: '1', title: 'Ana' }, { const: '2', title: 'Beto' }] } } } }
+  const link = `https://agenda.example/entrar?state=eyJ${'a'.repeat(12)}.${'b'.repeat(12)}.${'c'.repeat(12)}` // redaction hides such a code anywhere else
+  const asks = [ask('ok', { mode: 'form', requested_schema: { type: 'object', properties: {} } }), ask('no', {}), ask('stop', {}), ask('form', { mode: 'form', requested_schema: schema }),
+    ask('url', { mode: 'url', url: link, elicitation_id: 'e1' }), ask('js', { mode: 'url', url: 'javascript:alert(1)' }), ask('who', { mode: 'url', url: 'https://banco.example@mau.example/' }),
+    ask('odd', { requested_schema: { type: 'object', properties: { x: { type: 'object' } } } }), ask('gone', {}), { type: 'control_cancel_request', request_id: 'gone' }, ask('last', {})]
+  const cli = (level: 'ask' | 'full') => openOn({ command: process.execPath, args: ['-e', `let n = 0
+    require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => {
+      if (JSON.parse(l).type === 'control_response') console.error(l)
+      else if (n++) process.exit(1)
+      else for (const m of ${JSON.stringify(asks)}) console.log(JSON.stringify(m))
+    })`, '--'] }, { level })
+  const said = async (c: Awaited<ReturnType<typeof cli>>) => {
+    await c.s.steer!(turn('fim'))
+    const exit = (await c.until((e) => e.t === 'exit')) as Extract<ProviderEvent, { t: 'exit' }>
+    return Object.fromEntries(exit.stderrTail.trim().split('\n').map((l) => JSON.parse(l).response).map((r) => [r.request_id, r.response]))
+  }
+  const c = await cli('ask')
+  await c.s.send(turn('oi'))
+  await c.until((e) => e.t === 'request' && e.id === 'last')
+  const reqs = new Map(c.events.flatMap((e) => (e.t === 'request' ? [[e.id, e] as const] : [])))
+  assert.deepEqual([...reqs].map(([id, e]) => `${id}:${e.kind}`), ['ok:approval', 'no:approval', 'stop:approval', 'form:question', 'url:approval', 'gone:approval', 'last:approval'])
+  assert.deepEqual(reqs.get('url')!.detail, { tool: 'connector_link', input: { serverName: 'agenda', message: 'Apagar a reunião?', url: link } })
+  assert.deepEqual(reqs.get('form')!.questions!.map((q) => [q.field, q.required, q.multi, q.options.map((o) => o.label)]), [['text', true, false, ['Reunião (Recommended)']],
+    ['integer', true, false, []], ['boolean', undefined, false, ['true', 'false']], ['choice', undefined, false, ['Azul', 'Bege']], ['choice', undefined, true, ['Ana', 'Beto']]])
+  assert.match(reqs.get('form')!.questions![0]!.text, /^Apagar a reunião\?\n\nTítulo$/)
+  await c.s.answer('ok', { allow: true })
+  await c.s.answer('no', { allow: false })
+  await c.s.answer('stop', { allow: false, cancelled: true })
+  await c.s.answer('form', { allow: true, answers: [{ id: '0', choices: ['Reunião (Recommended)'] }, { id: '1', choices: [], text: ' 7 ' }, { id: '2', choices: ['false'] }, { id: '4', choices: ['Beto'] }] })
+  await c.s.answer('url', { allow: true })
+  await c.s.answer('gone', { allow: true })
+  assert.deepEqual(await said(c), { js: { action: 'cancel' }, who: { action: 'cancel' }, odd: { action: 'cancel' }, ok: { action: 'accept', content: {} }, no: { action: 'decline' },
+    stop: { action: 'cancel' }, form: { action: 'accept', content: { titulo: 'Reunião', dia: 7, avisar: false, quem: ['2'] } }, url: { action: 'accept' } })
+  // Full access answers a plain yes, like every other approval; what only the person can give is still asked.
+  const f = await cli('full')
+  await f.s.send(turn('oi'))
+  await f.until((e) => e.t === 'request' && e.id === 'url')
+  assert.deepEqual(f.events.flatMap((e) => (e.t === 'request' ? [e.id] : [])), ['form', 'url'])
+  assert.deepEqual((await said(f)).no, { action: 'accept', content: {} })
+})
+
+test("a form's option that looks like a key is hidden on the card, and choosing it still sends its value", () => {
+  const key = 'ghp_' + 'a'.repeat(36)
+  const card = elicitCard({ server: 'x', message: 'Qual?', schema: { type: 'object', properties: { k: { type: 'string', enum: ['outra', key] } } } })!
+  const shown = redact(card.questions!)[0]!.options.map((o) => o.label)
+  assert.deepEqual(shown, ['outra', '<redacted>'])
+  assert.deepEqual(card.reply({ allow: true, answers: [{ id: '0', choices: [shown[1]!] }] }), { action: 'accept', content: { k: key } })
 })
 
 test('a cancelled request (stop or steer with the card open) is a deny that says it was no refusal; the tool is not reported denied', async () => {
@@ -453,6 +509,46 @@ test('close is polite (stdin EOF), idempotent', async () => {
   await Promise.all([session.close(), session.close()])
 })
 
+test('closing the app while Claude renews the sign-in of the account at work waits for it, then ends it', async () => {
+  await run({ recordings: { claude: ['claude-turn', 'claude-approval-allow'] } }, async (te) => {
+    accepted(te.cmd('account.create', { accountId: 'work', provider: 'claude', label: 'Trabalho' }))
+    await until(() => spawns(te).length === 1, 'the look at its sign-in, which takes the first recording')
+    await chat(te, { agent: { accountId: 'work' } })
+    accepted(te.cmd('message.send', { conversationId: 'c1', messageId: 'm1', text: 'Rode: mkdir teste-oi' }))
+    await until(() => rows(te, `SELECT id FROM attention WHERE state = 'pending'`).length === 1, 'the approval')
+    const pid = [...te.engine.live.values()][0]!.session!.pid!
+    const lock = path.join(accountHome({ chatsDir: path.join(te.dir, 'chats') }, 'work'), '.oauth_refresh.lock')
+    fs.mkdirSync(lock)
+    const closed = te.engine.close()
+    await new Promise((r) => setTimeout(r, 250))
+    assert.ok(alive(pid), 'renewing: left alone')
+    fs.rmdirSync(lock)
+    await closed
+    await until(() => !alive(pid), 'claude gone', 3_000)
+  })
+})
+
+test('the check button never asks an account its turn is using; a sign-in that just ended is checked all the same', async () => {
+  await run({ recordings: { claude: ['claude-turn', 'claude-approval-allow'] } }, async (te) => {
+    accepted(te.cmd('account.create', { accountId: 'work', provider: 'claude', label: 'Trabalho' }))
+    await until(() => spawns(te, 'status').length === 1, 'the look at its sign-in')
+    await chat(te, { agent: { accountId: 'work' } })
+    accepted(te.cmd('message.send', { conversationId: 'c1', messageId: 'm1', text: 'Rode: mkdir teste-oi' }))
+    await until(() => rows(te, `SELECT id FROM attention WHERE state = 'pending'`).length === 1, 'the approval')
+    const signed = path.join(te.dir, 'signed.jsonl') // a CLI that ends well at once
+    fs.writeFileSync(signed, fs.readFileSync(recordingPath('claude-turn'), 'utf8').trim().split('\n').filter((_, i, all) => i === 0 || i === all.length - 1).join('\n'))
+    te.push('claude', signed, signed, signed)
+    await te.engine.refreshProviders!()
+    assert.equal(spawns(te, 'status').length, 1)
+    assert.deepEqual(await te.engine.signIn!('claude', 'work'), { ok: true })
+    await until(() => spawns(te, 'login').length === 1, 'the sign-in')
+    await until(() => spawns(te, 'status').length === 2, 'the check after it')
+    // Never confirmed as signed in, it was only "not checked" during the turn: once that is over it is asked.
+    accepted(te.cmd('attention.answer', { attentionId: (rows(te, `SELECT id FROM attention WHERE state = 'pending'`)[0] as { id: string }).id, decision: 'allow' }))
+    await until(() => spawns(te, 'status').length === 3, 'the check the turn held back')
+  })
+})
+
 test('model change via agent.update respawns claude with the new --model on the next turn', async () => {
   await run({ recordings: { claude: ['claude-turn', 'claude-resume'] } }, async (te) => {
     await chat(te, { agent: { model: 'haiku' } })
@@ -519,4 +615,20 @@ test('a non-streaming Claude reply that arrives whole in result is emitted inste
   const texts2 = r2.events.filter((e) => e.t === 'text').map((e) => (e as Extract<ProviderEvent, { t: 'text' }>).delta).join('')
   assert.equal(texts2, 'I will look.\n\nDone.')
   await r2.s.close()
+})
+
+test('the plan numbers are asked on the same process in the middle of a turn, which goes on', async () => {
+  const cli: Bin = { command: process.execPath, args: ['-e', `let id
+    require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => { const m = JSON.parse(l), out = (o) => console.log(JSON.stringify(o))
+      if (m.type === 'user') { id = m.uuid; return out({ type: 'command_lifecycle', command_uuid: id, state: 'started' }) }
+      out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { asked: m.request } } })
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'done', usage: {} }) })`, '--'] }
+  const { s, events, until, ended } = await openOn(cli)
+  await s.send(turn('go'))
+  await until((e) => e.t === 'ack')
+  assert.deepEqual(await s.usage!(), { asked: { subtype: 'get_usage', skip_behaviors: true } })
+  await ended()
+  assert.deepEqual(short(events), ['ack', 'text:done', 'usage', 'end:completed'])
+  await s.close()
+  assert.equal(await s.usage!(), null, 'gone: no answer, no error')
 })

@@ -13,7 +13,7 @@ import { Pop } from './App.js'
 import { SelectMenu, type SelectOption } from './SelectMenu.js'
 import { nextSlot, posOf, W } from './flowLayout.js'
 import { Resizer } from './side.js'
-import { describe, fromCron, ScheduleField, toCron, type Plan } from './Routines.js'
+import { checkText, describe, fromCron, ScheduleField, toCron, type Plan } from './Routines.js'
 import { Switch } from './Settings.js'
 import { errorKey, useTime } from './status.js'
 import { PROVIDER_NAMES, runRoutine, shown, useEngineState } from './store.js'
@@ -36,6 +36,7 @@ export function FlowEditor({ routineId }: { routineId: string }) {
 
 function Editor({ r, s }: { r: RoutineView; s: StateView }) {
   const t = useT()
+  const time = useTime()
   const [d, setD] = useState<Draft>(() => draftOf(r))
   const [sel, setSel] = useState<string | null>(null) // the node being edited; none: the canvas takes the whole width
   const [runId, setRunId] = useState<string | null>(null) // null: follow the newest run
@@ -133,8 +134,12 @@ function Editor({ r, s }: { r: RoutineView; s: StateView }) {
       )}
       <footer className="flow-runs" aria-label={t('flow.runs')}>
         <span className="flow-side-title">{t('flow.runs')}</span>
-        {(r.runs ?? []).map((x) => <RunChip key={x.id} x={x} on={run?.id === x.id} onPick={() => setRunId(x.id === r.runs?.[0]?.id ? null : x.id)} />)}
-        {!r.runs?.length && <span className="muted">{t('flow.noRuns')}</span>}
+        {[...(r.runs ?? []).map((x) => ({ at: x.startedAt, chip: <RunChip key={x.id} x={x} on={run?.id === x.id} onPick={() => setRunId(x.id === r.runs?.[0]?.id ? null : x.id)} /> })),
+          ...(r.check?.log ?? []).map((x) => ({ at: x.at, chip: (
+            <span key={`check-${x.from}`} className="flow-run-chip" data-check="" data-state={x.state} title={x.text} data-testid="flow-check-chip">
+              {x.state === 'failed' && <XIcon size={12} />}{time(x.at)} · {checkText(x, t)}
+            </span>) }))].sort((a, b) => b.at - a.at).map((x) => x.chip)}
+        {!r.runs?.length && !r.check?.log.length && <span className="muted">{t('flow.noRuns')}</span>}
       </footer>
     </div>
   )

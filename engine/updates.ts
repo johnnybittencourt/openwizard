@@ -13,7 +13,6 @@ import { cleanEnv, cliName, findCli, killTree, spawnCli } from './procs.js'
 import { redact } from './redact.js'
 
 export { NPM_PACKAGE, type UpdatePlan }
-export const updateCommand = (p: ProviderId, install: InstallKind = 'npm'): string | null => updatePlan(p, install)?.command ?? null
 
 const parts = (v: string): number[] => (/\d+(\.\d+)*/.exec(v)?.[0] ?? '').split('.').map(Number)
 /** Whether `latest` is a newer release than `installed` (numbers only: 1.10.0 > 1.9.3; a pre-release tag is ignored). */
@@ -106,13 +105,6 @@ export async function runPlannedUpdate(p: ProviderId, plan: UpdatePlan, cwd: str
   if (!bin) return { ok: false, message: `${tool} was not found on this computer.` }
   const r = await execBin(bin, plan.argv.slice(1), { cwd, timeoutMs: 15 * 60_000, maxOut: 65_536 })
   return r.code === 0 ? { ok: true, message: null } : { ok: false, message: tail(r.err || r.out) || `${tool} exited with ${r.code}` }
-}
-
-/** `npm install -g <package>@latest` for a CLI that ships on npm, in the data folder; the tail of its output when it fails. */
-export async function npmUpdate(p: ProviderId, cwd: string): Promise<UpdateRun> {
-  const plan = updatePlan(p, 'npm')
-  if (!plan) return { ok: false, message: 'No npm package is configured for this provider.' }
-  return runPlannedUpdate(p, plan, cwd)
 }
 
 // --- first install: the vendors' own installers, as their setup pages give them (no Node needed) ---

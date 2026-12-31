@@ -8,7 +8,7 @@ import path from 'node:path'
 import type { Readable } from 'node:stream'
 import { BRAND } from '../shared/brand.js'
 import { detectInstall, NPM_PACKAGE } from '../shared/providerUpdates.js'
-import { MAX, type Bin, type Failure, type InstallKind, type ProviderId } from './model.js'
+import { MAX, MS, type Bin, type Failure, type InstallKind, type ProviderId } from './model.js'
 import { redact } from './redact.js'
 
 const WIN = process.platform === 'win32'
@@ -368,7 +368,7 @@ export const opencodeAuthStamp = (env: NodeJS.ProcessEnv = {}) => stampOf(openco
 export function detectProviders(
   fresh = false,
   o: { dataDir?: string; env?: NodeJS.ProcessEnv; envFor?: (id: ProviderId) => NodeJS.ProcessEnv; isEnabled?: (id: ProviderId) => boolean
-    binaryPath?: (id: ProviderId) => string; timed?: boolean /* the check that runs by itself: what did not change is not asked again */ } = {},
+    binaryPath?: (id: ProviderId) => string; held?: (id: ProviderId) => Login | undefined /* see loginOf, for its default login */; timed?: boolean /* the check that runs by itself: what did not change is not asked again */ } = {},
 ): Promise<Detected[]> {
   if (!detected || fresh)
     detected = (async () => {
@@ -393,7 +393,7 @@ export function detectProviders(
         const [asked, auth] = bin
           ? await Promise.all([
               bin.version || same?.version !== undefined ? { version: bin.version ?? same?.version ?? null, sure: true } : askVersion(bin, env),
-              !enabled ? NO_LOGIN : id === 'opencode' && same?.login ? same.login : loginOf(id, bin, env),
+              !enabled ? NO_LOGIN : id === 'opencode' && same?.login ? same.login : loginOf(id, bin, env, () => o.held?.(id)),
             ])
           : [{ version: null, sure: false }, NO_LOGIN]
         const { version } = asked
@@ -598,6 +598,17 @@ function opencodeAuthFiles(env: NodeJS.ProcessEnv, home: string = envHome(env)):
   ]
 }
 
+/** The key of an OpenCode Go plan, as `opencode auth login` saved it; an extra account's own file only. */
+export function opencodeGoKey(env: NodeJS.ProcessEnv = {}): string | null {
+  for (const file of opencodeAuthFiles(env).slice(0, env.XDG_DATA_HOME?.trim() ? 1 : undefined)) {
+    try {
+      const go = (JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, { type?: unknown; key?: unknown } | undefined>)['opencode-go']
+      if (go?.type === 'api' && typeof go.key === 'string' && go.key.trim()) return go.key.trim()
+    } catch { /* absent, or not JSON */ }
+  }
+  return null
+}
+
 export function readOpencodeAuthEmail(env: NodeJS.ProcessEnv = {}, home: string = envHome(env)): string | null {
   for (const file of opencodeAuthFiles(env, home)) {
     try {
@@ -617,9 +628,19 @@ export function readOpencodeAuthEmail(env: NodeJS.ProcessEnv = {}, home: string 
   return null
 }
 
-/** Each CLI's own sign-in check, parsed down to signed-in + plan + e-mail; tokens are never returned. */
-export async function loginOf(id: ProviderId, bin: Bin, env: NodeJS.ProcessEnv = {}): Promise<Login> {
-  if (id === 'claude') return parseClaudeAuth((await cliRun(bin, ['auth', 'status'], 15_000, env)).out)
+/** One process at a time on a Claude login: also `auth status` may renew it, and two renewing at once can sign the account out. */
+const claudeLines = new Map<string, Promise<unknown>>()
+export function aloneOnClaude<T>(env: NodeJS.ProcessEnv, run: () => Promise<T>): Promise<T> {
+  const key = env.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR ?? ''
+  const mine = (claudeLines.get(key) ?? Promise.resolve()).then(run)
+  claudeLines.set(key, mine.catch(() => {}))
+  return mine
+}
+
+/** Each CLI's own sign-in check, parsed down to signed-in + plan + e-mail; tokens are never returned.
+ *  held: what to say, without asking, of a Claude login a turn is using: that turn's process may be renewing it (see aloneOnClaude). */
+export async function loginOf(id: ProviderId, bin: Bin, env: NodeJS.ProcessEnv = {}, held?: () => Login | undefined): Promise<Login> {
+  if (id === 'claude') return aloneOnClaude(env, async () => held?.() ?? parseClaudeAuth((await cliRun(bin, ['auth', 'status'], 15_000, env)).out))
   if (id === 'codex') {
     const base = parseCodexLogin(await cliRun(bin, ['login', 'status'], 15_000, env))
     if (base.login === 'ok') {
@@ -853,7 +874,7 @@ const noStart = (message: string): Failure => ({ class: 'no_start', message, sou
 /** Lines written to each live CLI's stdin: tests compare it with what the fake read, so "idle" never guesses by time. */
 export const sentLines = new Map<number, number>()
 
-export type SpawnOpts = { cwd: string; env?: NodeJS.ProcessEnv; stdio?: ['pipe' | 'ignore', 'pipe' | 'ignore', 'pipe' | 'ignore'] }
+export type SpawnOpts = { cwd: string; env?: NodeJS.ProcessEnv; claude?: true /* killTreeSafely minds its sign-in */; stdio?: ['pipe' | 'ignore', 'pipe' | 'ignore', 'pipe' | 'ignore'] }
 /** Spawns without a shell: env = cleanEnv(o.env) + bin.env, the binary's folder first in PATH, hidden window,
  *  own process group on POSIX (killTree reaches grandchildren). Throws a no_start Failure on a too-long argv. */
 export function spawnCli(bin: Bin, args: string[], o: SpawnOpts): ChildProcess {
@@ -877,6 +898,11 @@ export function spawnCli(bin: Bin, args: string[], o: SpawnOpts): ChildProcess {
     const pid = p.pid, write = p.stdin.write.bind(p.stdin) as (...a: unknown[]) => boolean
     p.stdin.write = (...a: unknown[]) => (sentLines.set(pid, (sentLines.get(pid) ?? 0) + String(a[0]).split('\n').length - 1), write(...a))
     p.once('exit', () => sentLines.delete(pid))
+  }
+  if (p.pid !== undefined && o.claude) {
+    const pid = p.pid
+    claudeLocks.set(pid, path.resolve(o.cwd, envVal(env, 'CLAUDE_CONFIG_DIR') ?? path.join(envVal(env, WIN ? 'USERPROFILE' : 'HOME') ?? os.homedir(), '.claude'), '.oauth_refresh.lock'))
+    p.once('exit', () => claudeLocks.delete(pid))
   }
   const r = reaper
   if (p.pid !== undefined && r) {
@@ -904,6 +930,35 @@ export function killPidTree(pid: number): void {
       } catch {}
     }
 }
+
+// Live Claude CLIs -> the lock each account's CLI holds in its config folder while it renews its sign-in.
+const claudeLocks = new Map<number, string>()
+const LOCK_STALE = 60_000 // left behind by one that died: nobody is renewing
+const renewing = (lock: string): boolean => {
+  try {
+    return Date.now() - fs.statSync(lock).mtimeMs < LOCK_STALE
+  } catch {
+    return false
+  }
+}
+/** killTree, once Claude is not in the middle of renewing its sign-in: cut there, the old login is already spent and the new
+ *  one not saved yet, and the account is signed out. Kills before returning when nothing is being renewed, else after
+ *  MS.renewWait at most. */
+export async function killTreeSafely(p: ChildProcess | number): Promise<void> {
+  const pid = typeof p === 'number' ? p : p.pid
+  const lock = pid === undefined ? undefined : claudeLocks.get(pid)
+  if (pid !== undefined && lock && renewing(lock)) {
+    await renewed(pid, lock)
+    if (!claudeLocks.has(pid)) return // it ended by itself: the pid may be someone else's now
+  }
+  killTree(p)
+}
+async function renewed(pid: number, lock: string): Promise<void> {
+  for (const end = performance.now() + MS.renewWait; performance.now() < end && claudeLocks.has(pid) && renewing(lock);) await new Promise((r) => setTimeout(r, 50))
+}
+/** Once no live Claude is renewing its sign-in, MS.renewWait at most: what the app is about to leave to the reaper (a title
+ *  being written, say) is killed the moment it ends. */
+export const signInsSaved = async (): Promise<void> => void await Promise.all([...claudeLocks].map(([pid, lock]) => renewed(pid, lock)))
 
 /** Calls onLine per LF-delimited line (trailing \r stripped; U+2028/U+2029 stay intact); resolves once the stream ends or closes. */
 export function lines(s: Readable, onLine: (line: string) => void): Promise<void> {

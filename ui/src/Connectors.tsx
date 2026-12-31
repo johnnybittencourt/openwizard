@@ -155,14 +155,10 @@ const ERR_KEYS: Record<string, Key> = {
   bad_agents: 'conn.err.bad_agents',
   bad_account: 'conn.err.bad_account',
   bad_brand: 'conn.err.bad_brand',
-  discovery_failed: 'conn.err.discovery_failed',
-  as_metadata_failed: 'conn.err.as_metadata_failed',
-  no_registration_endpoint: 'conn.err.no_registration_endpoint',
-  registration_failed: 'conn.err.registration_failed',
-  unsafe_url: 'conn.err.unsafe_url',
   timeout: 'conn.err.timeout',
   network_error: 'conn.err.network_error',
   other_issuer: 'conn.err.other_issuer',
+  access_denied: 'conn.err.access_denied',
   no_copilot: 'conn.noCopilot',
   needs_node: 'conn.needsNode',
   not_allowed: 'conn.notAllowed',
@@ -364,7 +360,7 @@ function kindChipKey(c: ConnectorView): Key {
 }
 
 type T = ReturnType<typeof useT>
-const itemText = (t: T, id: string, part: 'name' | 'desc' | 'about' | 'prompts' | 'help'): string => t(`conn.item.${id}.${part}` as Key)
+const itemText = (t: T, id: string, part: 'name' | 'desc' | 'about' | 'prompts' | 'help' | 'note'): string => t(`conn.item.${id}.${part}` as Key)
 const catalogName = (t: T, e: CatalogEntry): string => (e.id === 'atlassian' || e.id === 'custom' ? itemText(t, e.id, 'name') : e.name)
 const catalogAbout = (t: T, e: CatalogEntry): string =>
   itemText(t, e.id, 'about') + (e.connect.kind === 'oauth' ? ` ${t('conn.item.oauthNote')}` : '')
@@ -1414,6 +1410,7 @@ export function Connectors() {
             {detailErr}
           </p>
         )}
+        {entry.note && <p className="conn-help-box" data-testid="connector-note">{itemText(t, entry.id, 'note')}</p>}
 
         <section
           className="conn-hero"

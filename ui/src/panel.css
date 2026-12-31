@@ -20,7 +20,6 @@
 }
 .panel-col {
   --panel-browser-w: clamp(380px, 30vw, 440px);
-  --panel-tree-w: clamp(380px, 38vw, 660px);
   width: min(var(--panel-active-w, var(--panel-w)), 75vw, calc(100% - 320px));
   flex: none;
 }

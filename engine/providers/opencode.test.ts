@@ -392,6 +392,44 @@ test('one server per (folder, level), shared and ref-counted; never --pure; the 
   assert.equal(lentEnv('/peer/l1', { XDG_DATA_HOME: '/data' }).XDG_DATA_HOME, '/data')
 })
 
+test("a guest's request: opencode starts again with the owner's servers off and their own tools denied", async (t) => {
+  const seen = (mcp: object, ids: string[]) => [...req('GET', '/config', 200, { mcp }), ...req('GET', '/experimental/tool/ids', 200, ids),
+    ...req('GET', '/agent', 200, [{ name: 'build' }, { name: 'mine' }]), ...req('POST', '/session', 200, { id: S })]
+  const mcp = [{ name: 'openwizard', url: 'http://127.0.0.1:1/api/mcp' }]
+  const spawns = (x: ReturnType<typeof setup>) => x.log().filter((e) => e.kind === 'spawn').length
+  // Nothing of the owner's: one start.
+  const none = setup(t, [hdr, banner, ...seen({ openwizard: {}, old: { enabled: false } }, ['read', 'bash']), exit])
+  await none.open(none.synth, { guest: true, mcp })
+  assert.equal(spawns(none), 1)
+  // Their own tools, one of them in the place of a built-in: a second start, which denies both to every agent.
+  const tools = setup(t, [hdr, banner, ...seen({ openwizard: {} }, ['read', 'webfetch', 'webfetch', 'jira']), exit])
+  await tools.open(tools.synth, { guest: true, mcp })
+  assert.equal(spawns(tools), 2)
+  // A server of theirs that is still on after the second start, or an opencode that cannot say what it has: it answers all the same.
+  const on = setup(t, [hdr, banner, ...seen({ notion: { type: 'local' } }, ['read']), exit])
+  await on.open(on.synth, { guest: true, mcp })
+  assert.equal(spawns(on), 2)
+  const old = setup(t, [hdr, banner, ...req('POST', '/session', 200, { id: S }), exit])
+  await old.open(old.synth, { guest: true, mcp })
+  assert.equal(spawns(old), 1)
+  // Busy for a moment: asked again. One question it never answers does not hide what the others say.
+  const busy = setup(t, [hdr, banner, ...req('GET', '/config', 503, {}), ...seen({ notion: { type: 'local' } }, ['read']), exit])
+  await busy.open(busy.synth, { guest: true, mcp })
+  assert.equal(spawns(busy), 2)
+  const half = setup(t, [hdr, banner, ...req('GET', '/config', 200, { mcp: { notion: { type: 'local' } } }), ...req('POST', '/session', 200, { id: S }), exit])
+  await half.open(half.synth, { guest: true, mcp })
+  assert.equal(spawns(half), 2)
+  const odd = setup(t, [hdr, banner, ...req('GET', '/config', 200, { mcp: {} }), ...req('GET', '/experimental/tool/ids', 200, ['read', null]), ...req('GET', '/agent', 200, [null, {}]),
+    ...req('POST', '/session', 200, { id: S }), exit])
+  await odd.open(odd.synth, { guest: true, mcp })
+  assert.equal(spawns(odd), 1, 'an answer in another shape never refuses the guest')
+  const cfg = JSON.parse(opencodeConfig('ask', mcp, undefined, true, undefined, { tools: ['webfetch', 'jira', 'write'], agents: ['build', 'mine'], mcp: ['notion'] }))
+  // A name written with '?' is a key of ours alone: it comes after every rule of the owner's, and the last match wins.
+  const permission = { 'webfetc?': 'deny', 'jir?': 'deny', 'edi?': 'deny' }
+  assert.deepEqual(cfg.agent, { build: { permission }, mine: { permission } })
+  assert.deepEqual([cfg.mcp.notion, cfg.mcp.openwizard.enabled], [{ enabled: false }, true])
+})
+
 test('a stray idle before our busy belongs to an earlier prompt: one end, after the real answer', async (t) => {
   const x = setup(t, [hdr, banner, ...req('POST', '/session', 200, { id: S }),
     ...req('POST', `/session/${S}/prompt_async`, 204), status('idle'), ev('session.idle', {}), status('busy'),

@@ -1,4 +1,5 @@
 // Pure helpers for parsing and ordering structured question options (e.g. "(Recommended)" / "(Recomendado)").
+import type { AnswerView, QuestionView } from '../views.js'
 
 const RECOMMENDED_SUFFIX = /\s*\(\s*(?:recommended|recomendado)\s*\)\s*$/i
 
@@ -49,4 +50,15 @@ export function orderOptions<T extends { label: string }>(options: readonly T[])
     ...parsed.filter((o) => o.recommended),
     ...parsed.filter((o) => !o.recommended),
   ]
+}
+
+/** What a connector's field still needs before its form can go (null: nothing). The agent's own questions take any answer. */
+export type AnswerGap = 'required' | 'choice' | 'number' | 'integer'
+export function answerGap(q: QuestionView, a: AnswerView | undefined): AnswerGap | null {
+  const text = a?.text?.trim()
+  if (!q.field) return null
+  if (!text) return q.required && !a?.choices.length ? 'required' : null
+  if (q.field === 'choice' || q.field === 'boolean') return 'choice'
+  if (q.field === 'text') return null
+  return Number.isFinite(Number(text)) && (q.field === 'number' || Number.isInteger(Number(text))) ? null : q.field
 }

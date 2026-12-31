@@ -8,11 +8,12 @@ import { isRisky, riskLevel } from '../../shared/chat/risky.js'
 import { editStats, middleEllipsis, relative, toolInput, toolTitle, toolVerb } from '../../shared/chat/tools.js'
 import type { AgentView, AttentionView, Level } from '../../shared/views.js'
 import type { Key } from '../../shared/i18n/index.js'
+import { webLink } from '../../shared/url.js'
 import { useT } from './i18n.js'
 import { BanIcon, CheckIcon, EyeIcon, GlobeIcon, HammerIcon, PencilIcon, RoutinesIcon, ShieldIcon, TerminalIcon } from './icons.js'
 import { openChatTarget, openChatTargetMenu } from './openChatTarget.js'
 import { grantText } from './grantText.js'
-import { useWaitsOwner } from './Questions.js'
+import { keysElsewhere, useWaitsOwner } from './Questions.js'
 import { describe } from './Routines.js'
 import { answer, useStore } from './store.js'
 
@@ -26,9 +27,10 @@ type T = ReturnType<typeof useT>
 
 /** The app's own tools and browser actions, said as what they do; {what} is what they act on. */
 const DOES: Record<string, (i: Record<string, unknown>) => { title: Key; what?: unknown }> = {
+  create_bot: (i) => ({ title: 'card.do.createBot', what: i.name }),
   create_routine: (i) => ({ title: 'card.do.createRoutine', what: i.name }), run_routine: (i) => ({ title: 'card.do.runRoutine', what: i.routine }),
   set_routine_enabled: (i) => ({ title: i.enabled === false ? 'card.do.pauseRoutine' : 'card.do.resumeRoutine', what: i.routine }),
-  pass_work: (i) => ({ title: 'card.do.passWork', what: i.agent }), delegate_task: (i) => ({ title: 'card.do.delegate', what: i.agent }), start_worker: () => ({ title: 'card.do.worker' }),
+  pass_work: (i) => ({ title: i.self ? 'card.do.passSelf' : 'card.do.passWork', what: i.agent }), bring_bot: (i) => ({ title: 'card.do.bringBot', what: i.agent }), delegate_task: (i) => ({ title: 'card.do.delegate', what: i.agent }), start_worker: () => ({ title: 'card.do.worker' }),
   task_cancel: () => ({ title: 'card.do.cancelTask' }), ask_chat: (i) => ({ title: 'card.do.askChat', what: i.chat }),
   send_to_chat: (i) => ({ title: 'card.do.sendChat', what: i.chat }), open_chat: (i) => ({ title: 'card.do.openChat', what: i.agent }),
   forget: () => ({ title: 'card.do.forget' }), notes_append: () => ({ title: 'card.do.notes' }),
@@ -37,8 +39,8 @@ const DOES: Record<string, (i: Record<string, unknown>) => { title: Key; what?: 
   browser_fill: () => ({ title: 'card.do.fill' }), browser_select: (i) => (i.target ? { title: 'card.do.select', what: i.target } : { title: 'card.do.fill' }),
   browser_key: (i) => ({ title: 'card.do.key', what: i.target ? `${i.key}: ${i.target}` : i.key }), browser_upload: () => ({ title: 'card.do.upload' }),
 }
-const LABEL: Record<string, Key> = { name: 'card.f.name', title: 'card.f.title', schedule: 'card.f.when', prompt: 'card.f.ask', task: 'card.f.ask', access: 'card.f.access', message: 'card.f.message',
-  text: 'card.f.text', query: 'card.f.query', steps: 'card.f.steps', value: 'card.f.text', values: 'card.f.text', fields: 'card.f.text', files: 'card.fFile', path: 'card.fFile' }
+const LABEL: Record<string, Key> = { name: 'card.f.name', title: 'card.f.title', schedule: 'card.f.when', prompt: 'card.f.ask', task: 'card.f.ask', access: 'card.f.access', stays: 'card.f.stays', connectors: 'card.f.connectors', people: 'card.f.people', message: 'card.f.message',
+  text: 'card.f.text', query: 'card.f.query', steps: 'card.f.steps', instructions: 'card.f.does', role: 'card.f.role', skills: 'bots.skills', ai: 'card.f.ai', model: 'card.f.model', bot: 'card.f.bot', value: 'card.f.text', values: 'card.f.text', fields: 'card.f.text', files: 'card.fFile', path: 'card.fFile' }
 /** Handles and switches between the program and the app: nothing the person could judge. */
 const INTERNAL = new Set(['ref', 'tabid', 'taskid', 'wait', 'quiet', 'expectsite', 'agent', 'target', 'chat', 'routine', 'enabled', 'key', 'agentid'])
 
@@ -49,8 +51,9 @@ function inputRows(input: unknown, own: boolean, t: T): [string, string][] {
     : v && typeof v === 'object' ? (own ? Object.entries(v).filter(([k]) => !/^(?:kind|ref)$/.test(k)).map(([, x]) => plain(x)).join(': ') : JSON.stringify(v)) : String(v)
   return Object.entries(input).flatMap(([k, v]): [string, string][] => {
     if (v == null || v === '' || (own && (INTERNAL.has(k.toLowerCase()) || typeof v === 'boolean'))) return []
-    const label = LABEL[k] ? t(LABEL[k]) : k.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase())
-    return [[label, own && k === 'schedule' ? describe(String(v), t) : own && k === 'access' ? t(`hdr.level.${v as Level}`) : plain(v)]]
+    // "stays" may be a hotel connector's own word: ours is said only for our cards.
+    const label = LABEL[k] && (own || k !== 'stays') ? t(LABEL[k]) : k.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase())
+    return [[label, own && k === 'schedule' ? describe(String(v), t) : own && (k === 'access' || k === 'stays') ? t(`hdr.level.${v as Level}`) : plain(v)]]
   })
 }
 
@@ -58,7 +61,11 @@ function inputRows(input: unknown, own: boolean, t: T): [string, string][] {
 function effect(a: AttentionView, cwd: string, t: T) {
   const served = askedServerTool(a.detail)
   const tool = served?.tool ?? a.detail?.tool ?? '', input = served ? served.input : a.detail?.input
-  const own = served?.server === BRAND.id || (!served && (tool.startsWith('browser_') || tool === 'notes_append' || tool === 'pass_work'))
+  if (tool === 'connector_ask' || tool === 'connector_link') { // the connector's own question, in its own words
+    const i = (a.detail?.input ?? {}) as Record<string, unknown>
+    return { kind: 'connector', server: String(i.serverName ?? ''), message: String(i.message ?? ''), link: tool === 'connector_link' ? webLink(i.url) ?? '' : null } as const
+  }
+  const own = served?.server === BRAND.id || (!served && (tool.startsWith('browser_') || tool === 'notes_append' || tool === 'pass_work' || tool === 'bring_bot'))
   const does = own ? DOES[tool]?.((input ?? {}) as Record<string, unknown>) : undefined
   if ((served || does) && tool !== 'browser_navigate') return { kind: 'tool', title: does?.title, what: does?.what == null ? '' : String(does.what),
     tool: served && !own ? toolTitle(`mcp__${served.server}__${tool}`) : toolTitle(tool).replace(/_/g, ' '), rows: inputRows(input, own, t) } as const
@@ -127,7 +134,8 @@ function useCountdown(until: number, on: boolean): number {
   return Math.max(0, until - now)
 }
 
-export function Approval({ attention: a, agent, cwd, convId }: { attention: AttentionView; agent: AgentView; cwd: string; convId: string }) {
+/** `inTask`: shown in the chat that handed the task out, where the letters answer only with the focus in this card. */
+export function Approval({ attention: a, agent, cwd, convId, inTask }: { attention: AttentionView; agent: AgentView; cwd: string; convId: string; inTask?: true }) {
   const t = useT()
   const id = useId()
   const card = useRef<HTMLDivElement>(null)
@@ -142,7 +150,7 @@ export function Approval({ attention: a, agent, cwd, convId }: { attention: Atte
   const decided = answered === 'chat' ? 'allow' : answered ?? (a.state === 'answered' ? (a.decision ?? null) : null)
   const pending = a.state === 'pending' && !decided
   // A guest never gives permission for the owner's AI (the engine refuses it): the card says who it waits for, with nothing to press.
-  const waits = useWaitsOwner(useStore((s) => s.convs[convId]?.turns[a.turnId]?.agentId), a.kind, a.level)
+  const waits = useWaitsOwner(useStore((s) => (a.ownerOnly ? undefined : s.convs[convId]?.turns[a.turnId]?.agentId ?? (inTask && agent.id))), a.kind, a.level)
   const mine = pending && !waits
   const left = useCountdown(a.expiresAt, pending)
   const fx = effect(a, cwd, t)
@@ -156,7 +164,7 @@ export function Approval({ attention: a, agent, cwd, convId }: { attention: Atte
   // "Allow in this chat" (ADR-058): only what the engine would accept, and never a guest's to give.
   const guest = useStore((s) => !!s.state?.caller?.guest)
   const grant = guest || risky || a.kind !== 'approval' ? null : grantFor(a, cwd)
-  const covers = grant && grantText(grant, t)
+  const covers = grant && grantText(grant, t, inTask && 'task')
 
   const [said, setSaid] = useState('') // announced, never focused: the next letter typed must not answer it
   useEffect(() => void (mine && setSaid(card.current?.querySelector('.ap-title')?.textContent ?? '')), [])
@@ -189,15 +197,22 @@ export function Approval({ attention: a, agent, cwd, convId }: { attention: Atte
   }
 
   // Global shortcuts while the card is shown and no text field is focused: A to allow (hold when risky), C to allow in this chat, R to refuse.
-  const keyState = useRef({ busy, refusing, risky, chat: !!grant, decide, startHold, endHold })
-  keyState.current = { busy, refusing, risky, chat: !!grant, decide, startHold, endHold }
+  // A connector's link opens and is accepted only by a press on its own button: no letter and no Enter on the card does it.
+  const link = fx.kind === 'connector' ? fx.link : null
+  const openLink = () => {
+    if (!link || inflight.current) return
+    window.open(link, '_blank', 'noopener,noreferrer')
+    void decide({ decision: 'allow' })
+  }
+  const keyState = useRef({ busy, refusing, risky, link, chat: !!grant, decide, startHold, endHold })
+  keyState.current = { busy, refusing, risky, link, chat: !!grant, decide, startHold, endHold }
   useEffect(() => {
     if (!mine) return
     const onDown = (e: globalThis.KeyboardEvent) => {
       const cur = keyState.current
-      if (e.defaultPrevented) return
+      if (e.defaultPrevented || keysElsewhere(card.current, inTask)) return
       const act = approvalKey(e, { ...cur, editable: isEditable(e.target), dialog: !!document.querySelector('dialog[open]'), sinceTyped: e.timeStamp - typedAt })
-      if (!act) return
+      if (!act || (cur.link !== null && act !== 'refuse')) return
       e.preventDefault()
       if (act === 'refuse') setRefusing(true)
       else if (act === 'hold') cur.startHold()
@@ -228,17 +243,18 @@ export function Approval({ attention: a, agent, cwd, convId }: { attention: Atte
   const cardKeys = (e: KeyboardEvent) => {
     if (decided || waits) return
     if (e.key === 'Escape') { e.stopPropagation(); setRefusing(!refusing) }
-    else if (e.key === 'Enter' && !e.repeat && e.target === e.currentTarget && !risky && !refusing) void decide({ decision: 'allow' })
+    else if (e.key === 'Enter' && !e.repeat && e.target === e.currentTarget && !risky && !refusing && link === null) void decide({ decision: 'allow' })
   }
 
   const title = fx.kind === 'command' ? t('card.command', { agent: agent.name })
     : fx.kind === 'edit' ? t('card.edit', { agent: agent.name, n: Math.max(1, fx.files.length) })
     : fx.kind === 'read' ? t('card.readOutside', { agent: agent.name })
     : fx.kind === 'web' ? t('card.web', { agent: agent.name, host: fx.host })
+    : fx.kind === 'connector' ? t(fx.link === null ? 'card.connAsk' : 'card.connLink', { server: fx.server })
     : fx.title ? t(fx.title, { agent: agent.name, what: fx.what })
     : t('card.other', { agent: agent.name, tool: fx.tool })
   const secs = Math.ceil(left / 1000)
-  const KindIcon = fx.kind === 'command' ? TerminalIcon : fx.kind === 'edit' ? PencilIcon : fx.kind === 'read' ? EyeIcon : fx.kind === 'web' ? GlobeIcon : HammerIcon
+  const KindIcon = fx.kind === 'command' ? TerminalIcon : fx.kind === 'edit' ? PencilIcon : fx.kind === 'read' ? EyeIcon : fx.kind === 'web' || link !== null ? GlobeIcon : HammerIcon
   const totalMs = Math.max(1, a.expiresAt - (a.closedAt ?? (a.expiresAt - 600_000)))
   const pct = Math.max(0, Math.min(100, (left / totalMs) * 100))
 
@@ -290,10 +306,15 @@ export function Approval({ attention: a, agent, cwd, convId }: { attention: Atte
             </div>
           ))}</dd>
         </>}
+        {fx.kind === 'connector' && <>
+          {fx.message && <><dt>{t('card.f.message')}</dt><dd><Clamp text={fx.message} /></dd></>}
+          {fx.link !== null && <><dt>{t('card.fLink')}</dt><dd className="ap-mono" data-testid="approval-url">{fx.link}</dd></>}
+        </>}
         {fx.kind === 'tool' && fx.rows.map(([label, value]) => <Fragment key={label}><dt>{label}</dt><dd><Clamp text={value} /></dd></Fragment>)}
         {browserSite && <><dt>{t('card.fSite')}</dt><dd className="ap-mono ap-oneline">{browserSite}</dd></>}
         {browserSensitive && <><dt>{t('card.fSensitive')}</dt><dd>{t(`card.sensitive.${browserSensitive}` as never)}</dd></>}
       </dl>
+      {link !== null && mine && <p className="ap-hint">{t('card.linkHint')}</p>}
       {pending && (
         <div className={`ap-meta${left < 60_000 ? ' ap-soon' : ''}`}>
           <div className="ap-meta-row">
@@ -334,7 +355,11 @@ export function Approval({ attention: a, agent, cwd, convId }: { attention: Atte
             <span>{t('card.deny')}</span>
             <kbd className="ap-kbd" aria-hidden="true">R</kbd>
           </button>
-          {risky ? (
+          {link !== null ? (
+            <button type="button" className="btn ap-btn ap-primary" disabled={busy || !link} onClick={openLink} data-testid="approve-link">
+              <span>{busy ? t('card.waiting') : t('card.openLink')}</span>
+            </button>
+          ) : risky ? (
             <button type="button" className="btn ap-btn ap-primary ap-hold" disabled={busy} data-testid="approve" data-holding={holding || undefined}
               aria-describedby={`${id}-h`} onPointerDown={(e) => e.button === 0 && startHold()} onPointerUp={endHold}
               onPointerLeave={endHold} onPointerCancel={endHold} onContextMenu={(e) => e.preventDefault()} onClick={riskyClick}

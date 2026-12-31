@@ -10,7 +10,8 @@ import { ACTIVE_TURN, Crash, crashed, failpoint, MAX, MS, OUTWARD, type Attentio
   type ProviderModelView, type ProviderSession, type Session, type Settings, type Turn, type TurnEndReason } from './model.js'
 import { addEffect, attentionView, conv, emit, sessionView, turnView, type W } from './rows.js'
 import { failure, MAYBE_WRITTEN } from './failure.js'
-import { forLog, knownSecrets, redact } from './redact.js'
+import type { CliRoot, Listener } from './localtools.js'
+import { forLog, knownSecrets, redact, redactEvent } from './redact.js'
 import { hideFieldValues, hideTyped, hideTypedRequest, OPEN_TOOLS, ownToolAsked, readsFields, typedName, typesText } from '../shared/agentTools.js'
 
 /** Coalesces text deltas: one flush per `ms` window or as soon as `max` bytes pile up. A timed flush keeps the
@@ -77,7 +78,7 @@ type Cur = { id: string; lastFrame: number; tools: Set<string>; typing?: Set<str
   parked?: number /* interrupt effect waiting on the ack */; start?: number /* startTurn effect waiting on open() or the write */
   before?: Promise<void> /* the checkpoint of before the write, saved: the later captures wait for it */
   gone: Promise<undefined>; release(): void /* finish() resolves gone: an open or a write nobody waits for anymore */ }
-type Live = LiveSession & { sid: string; detached: boolean; exited?: string; guest?: true /* OpenOpts.guest */; stale?: boolean /* its login changed: the next turn opens it again */; gotLine: boolean; lastActivity: number
+type Live = LiveSession & { sid: string; detached: boolean; looking?: true /* for servers, before it closes */; exited?: string; guest?: true /* OpenOpts.guest */; gotLine: boolean; lastActivity: number
   real: number /* performance.now() of the last activity, for idle() */; text: Coalescer; cur?: Cur }
 
 /** Full, or a disk that fails for a moment: the transaction rolled back whole, so the same write can be tried again. */
@@ -107,8 +108,11 @@ export type RuntimeDeps = { db: Db; clock: Clock; facts: Facts; adapters: Partia
   settings(): Settings; bins?: Partial<Record<ProviderId, Bin>>; env?: NodeJS.ProcessEnv; sleepGapMs?: number
   pump?: () => void; lease?: { beat(): void }
   adapterFor?(agentId: string): ProviderAdapter | undefined /* a share guest's AI runs on their machine (engine/peer.ts) */
+  folder?(conversationId: string): undefined | Promise<undefined | 'back' | Failure> /* the chat's folder, made again when the app took it (worktree.ts chatFolder) */
   delegates?(turnId: string): boolean /* the person put others under this turn's AI: handing them work is not asked about */
+  servers?: { of(root: CliRoot): Promise<Listener[]>; stop(list: Listener[]): void } /* what an open AI started and still listens (localtools.ts) */
   onModels?(provider: ProviderId, models: ProviderModelView[]): void /* live model list + per-model effort levels from an open session */
+  onWork?(provider: ProviderId, accountId: string | null, working: boolean, answered?: boolean): void /* a turn of that login began or ended (the plan usage is read again) */
   cp?: Checkpoints /* restore points: before each turn's write, after outward tools, after each end; never fail a turn */ }
 export type Runtime = { readonly live: ReadonlyMap<string, LiveSession>; wake(): void; tick(): void; idle(): Promise<void>
   warm(o: WarmOpts): void /* opens it now; the lane's next turn takes it when it would open the very same thing */
@@ -231,10 +235,12 @@ export function createRuntime(d: RuntimeDeps): Runtime {
     const c = l.cur = curOf(id)
     c.sendAt = c.writtenAt = c.ackedAt = clock.now()
     l.turnId = id
+    l.kept = undefined
     l.state = 'busy'
+    d.onWork?.(l.provider, l.account ?? null, true)
     c.before = d.cp?.beforeTurn(id, noop).catch(noop) // ponytail: the CLI does not wait for it; an edit in its first instants may be missed
   }
-  function finish(l: Live, c: Cur) {
+  function finish(l: Live, c: Cur, answered = false) {
     c.done = true
     c.release()
     c.waitAck?.(false)
@@ -246,6 +252,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
     l.turnId = undefined
     if (l.state !== 'closing') l.state = 'idle'
     l.lastActivity = clock.now()
+    d.onWork?.(l.provider, l.account ?? null, false, answered)
     // Every end passes here, after its fact (ended, lost, or the effect that never sent): the after capture, off the path.
     void (c.before ?? Promise.resolve()).then(() => d.cp?.afterTurn(c.id)).catch(noop)
   }
@@ -262,6 +269,31 @@ export function createRuntime(d: RuntimeDeps): Runtime {
       closing.set(l.sid, p)
       void p.finally(() => { if (closing.get(l.sid) === p) closing.delete(l.sid) })
     }
+  }
+  /** Its chat was deleted; archived counts only when nothing but a server keeps it open (background work goes on). */
+  const chatGone = (l: Live) => !!one(`SELECT 1 FROM sessions s JOIN conversations c ON c.id = s.conversation_id
+    WHERE s.id = ? AND (c.deleted_at IS NOT NULL OR (c.archived_at IS NOT NULL AND ?))`, l.sid, l.kept ? 1 : 0)
+  /** Closes an idle CLI. Closing takes a server its AI started with it (a dev server the person is looking at), so one that still has
+   *  one stays, and is looked at again now and then; `drop` closes it anyway and stops the server too. */
+  function rest(l: Live, drop: boolean) {
+    const pid = l.session?.pid
+    if (!d.servers || !pid || !l.toolAt) return kill(l)
+    if (l.looking) return
+    l.looking = true
+    const since = l.lastActivity
+    void d.servers.of({ id: l.sid, pid, since: l.toolAt }).catch(() => null /* the system took too long to tell: not the same as none */).then((found) => guard(() => {
+      l.looking = undefined
+      if (stopped || live.get(l.sid) !== l || l.state !== 'idle' || l.lastActivity !== since || (l.cur && !l.cur.done)) return // back to work meanwhile
+      if ((!found || found.length) && !drop && !chatGone(l)) {
+        l.kept = clock.now() + (found ? MS.keptCheck : MS.keptRetry)
+        const kept = [...live.values()].filter((x) => x.kept).sort((a, b) => a.lastActivity - b.lastActivity)
+        if (kept.length > MAX.keptServers) rest(kept[0]!, true)
+        return
+      }
+      // A process two chats share goes on for the other one, and so does what it started.
+      if (found?.length && ![...live.values()].some((x) => x !== l && x.session?.pid === pid)) d.servers!.stop(found)
+      kill(l)
+    }))
   }
   function lostNow(l: Live, c: Cur, reason: 'exit' | 'ack_timeout' | 'killed', stderrTail = '') {
     l.text.flush()
@@ -318,7 +350,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
       return l.text.push(raw.delta)
     }
     if (raw.t === 'signal' || raw.t === 'interruptAck') return // proof of life only; an interrupt ack is not an end
-    const e = withoutTyped(c, redact(raw))
+    const e = withoutTyped(c, redactEvent(raw))
     l.text.flush() // text before any other event
     switch (e.t) {
       case 'ack':
@@ -328,6 +360,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
         c.waitAck?.(true)
         return failpoint('turn.after_ack')
       case 'tool':
+        l.toolAt ??= Date.now()
         if (e.phase === 'start') c.tools.add(e.id), (c.firstOut = true)
         else c.tools.delete(e.id)
         facts.tool(c.id, e)
@@ -368,7 +401,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
         const reason = c.stallAt !== undefined && outcome === 'failed' ? 'stalled' : undefined
         settle(l, c, () => {
           facts.ended(c.id, { outcome, failure, reason, permissionDenials: e.permissionDenials, notice: e.notice, summary: e.summary })
-          finish(l, c)
+          finish(l, c, outcome === 'completed' && !!c.firstOut)
           // A person's Stop also ends what the turn left in the background: the CLI would go on by itself when that ends.
           if (c.stallAt !== undefined || (leftWork(l) && one('SELECT 1 FROM turns WHERE id = ? AND stop_requested_at IS NOT NULL', c.id))) kill(l)
         })
@@ -440,15 +473,21 @@ export function createRuntime(d: RuntimeDeps): Runtime {
   }
 
   async function startTurn(e: Effect) {
+    const { provider, deliveryIds } = JSON.parse(e.payload) as EffectPayload['startTurn']
+    // Before the claim: what it reads of the folder (may its settings be trusted?) must be of the one the AI will open.
+    const to = d.folder && one<{ conversation_id: string; agent_id: string }>('SELECT conversation_id, agent_id FROM deliveries WHERE id = ?', deliveryIds[0]!)
+    const making = to && d.adapters[provider]?.caps.process !== 'none' && !d.adapterFor?.(to.agent_id) ? d.folder!(to.conversation_id) : undefined
+    // Thrown before the claim, an error would run this effect again at once, forever: the turn goes on and says what the folder lacks.
+    const folder = making && await making.catch((err) => void (stopped || fail(err)))
+    if (stopped) return
     const c = facts.claimStart(e.id)
     if (!c) return
-    const { provider } = JSON.parse(e.payload) as EffectPayload['startTurn']
     const agentId = d.adapterFor && one<{ agent_id: string }>('SELECT agent_id FROM turns WHERE id = ?', c.turnId)?.agent_id
     const adapter = (agentId && d.adapterFor?.(agentId)) || d.adapters[provider]
     const sid = c.open.sessionRowId
     let l = live.get(sid)
     const spawned = l?.session?.spawned
-    if (l && (l.exited || l.stale || (l.account ?? null) !== (c.account ?? null) || l.guest !== c.open.guest || l.state === 'closing' || (spawned && adapter?.caps.respawnOn.some((k) => spawned[k] !== c.input[k])))) {
+    if (l && (folder === 'back' || l.exited || l.stale || (l.account ?? null) !== (c.account ?? null) || l.guest !== c.open.guest || l.state === 'closing' || (spawned && adapter?.caps.respawnOn.some((k) => spawned[k] !== c.input[k])))) {
       kill(l) // model, level or effort fixed at spawn changed, or its login, or the connectors it may use: close and resume
       l = undefined
     }
@@ -461,6 +500,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
     const L = l
     L.cur = cur
     L.turnId = c.turnId
+    L.kept = undefined
     L.real = performance.now()
     failpoint('effect.claimed')
     // The before capture runs while the CLI opens; the write waits until it has read the folder (its own budget, never a failure).
@@ -472,9 +512,10 @@ export function createRuntime(d: RuntimeDeps): Runtime {
       kill(L)
       facts.effectDone(e.id, f)
     }
+    if (typeof folder === 'object') return gone(folder)
     if (!adapter) return gone({ class: 'no_start', code: 'no_adapter', message: provider, source: 'status' })
     const ready = warmed.get(e.lane)
-    const same = !L.session && ready?.key === openKey(provider, c.open)
+    const same = !L.session && folder !== 'back' && ready?.key === openKey(provider, c.open)
     if (ready && !same) cool(ready)
     if (!L.session) {
       try {
@@ -502,6 +543,7 @@ export function createRuntime(d: RuntimeDeps): Runtime {
       if (L.exited) return gone({ class: 'no_start', message: redact(L.exited).slice(-MAX.failureMessage), source: 'status' })
     }
     L.state = 'busy'
+    d.onWork?.(provider, L.account ?? null, true)
     if (cur.before) await Promise.race([read, cur.gone])
     if (stopped) return
     if (cur.done) return facts.effectDone(e.id) // lost while opening
@@ -593,9 +635,10 @@ export function createRuntime(d: RuntimeDeps): Runtime {
     if (!c || c.done || l.detached) {
       // Memory only. What a queue Stop holds waits for a person, and a rest for the clock (an hour without login), not
       // this CLI: the next try spawns afresh, so a login made meanwhile counts.
-      if (l.state === 'idle' && now - l.lastActivity >= (l.session?.busy?.() ? MS.idlePin : closeAfter(l.provider))
+      if (l.state === 'idle' && (l.kept || l.session?.busy?.()) && chatGone(l)) return rest(l, true)
+      if (l.state === 'idle' && now >= (l.kept ?? 0) && now - l.lastActivity >= (l.session?.busy?.() ? MS.idlePin : closeAfter(l.provider))
         && !one(`SELECT 1 FROM deliveries WHERE lane = ? AND state IN ('queued','starting')
-          AND hold_reason IS NOT 'stopped' AND hold_reason IS NOT 'no_ai' AND NOT (hold_reason IS 'rest' AND hold_until > ?)`, l.lane, now)) kill(l)
+          AND hold_reason IS NOT 'stopped' AND hold_reason IS NOT 'no_ai' AND NOT (hold_reason IS 'rest' AND hold_until > ?)`, l.lane, now)) rest(l, false)
       return
     }
     if (c.pendingEnd) return c.pendingEnd()
@@ -648,7 +691,8 @@ export function createRuntime(d: RuntimeDeps): Runtime {
   function expireAttention(now: number) {
     const rows = db.prepare(`SELECT a.*, t.lane FROM attention a JOIN turns t ON t.id = a.turn_id
       WHERE a.state = 'pending' AND a.expires_at <= ?`).all(now) as (Attention & { lane: string })[]
-    for (const a of rows) tx(db, () => {
+    for (const a of rows) if (facts.passExpired && a.provider_request_id.startsWith('pass:')) facts.passExpired(a.id)
+    else tx(db, () => {
       if (!db.prepare(`UPDATE attention SET state = 'expired', decision = 'deny', closed_at = ? WHERE id = ? AND state = 'pending'`).run(now, a.id).changes) return
       const w = at(now)
       if (liveFor(a.turn_id)) // the provider still waits: it gets a deny

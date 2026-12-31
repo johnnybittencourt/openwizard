@@ -1,16 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { detectInstall, providerPill, updatePlan } from './providerUpdates.js'
-import type { Caps, ProviderId, ProviderStatus } from './views.js'
-
-const CAPS: Caps = {
-  verified: true, resume: true, steer: 'restart', interruptAck: false, approvals: true,
-  compact: 'handoff', usage: 'none', effort: false, process: 'per_lane', respawnOn: [],
-}
-
-const prov = (id: ProviderId, extra: Partial<ProviderStatus> = {}): ProviderStatus => ({
-  id, found: true, path: '/bin/x', version: '1.0.0', testedVersion: '1.0.0', caps: CAPS, status: 'ok', rests: [], ...extra,
-})
+import { detectInstall, updatePlan } from './providerUpdates.js'
 
 test('detectInstall classifies npm, self, manager and unknown paths across platforms', () => {
   // npm
@@ -103,34 +93,4 @@ test('updatePlan returns safe npm or self plans per provider and null when unsaf
     assert.equal(updatePlan(id, 'manager'), null)
     assert.equal(updatePlan(id, 'unknown'), null)
   }
-})
-
-test('providerPill shows notice with helpUrl and empty updatable when no safe in-app command exists', () => {
-  const view = providerPill(
-    [prov('claude', { install: 'manager', latest: '2.2.0', updateUrl: 'https://docs.anthropic.com/en/docs/claude-code/setup' })],
-    (id) => (id === 'claude' ? 'Claude' : id),
-    { visibleAfter: 0, dismissed: new Set() },
-  )
-  assert.ok(view)
-  assert.equal(view.title, 'upd.prov.available')
-  assert.deepEqual(view.updatable, [])
-  assert.equal(view.helpUrl, 'https://docs.anthropic.com/en/docs/claude-code/setup')
-
-  const updatableView = providerPill(
-    [prov('claude', { install: 'self', latest: '2.2.0', updateCommand: 'claude update' })],
-    (id) => (id === 'claude' ? 'Claude' : id),
-    { visibleAfter: 0, dismissed: new Set() },
-  )
-  assert.ok(updatableView)
-  assert.deepEqual(updatableView.updatable, ['claude'])
-  assert.equal(updatableView.helpUrl, null)
-})
-
-test('providerPill "available" is dismissed per version and comes back for a newer one', () => {
-  const nm = (id: ProviderId) => id
-  const at = (latest: string) => providerPill([prov('claude', { install: 'self', latest })], nm, { visibleAfter: 0, dismissed: new Set(['available:claude@2.2.0']) })
-  const shown = providerPill([prov('claude', { install: 'self', latest: '2.2.0' })], nm, { visibleAfter: 0, dismissed: new Set() })
-  assert.equal(shown?.dismissible, true)
-  assert.equal(at('2.2.0'), null)
-  assert.equal(at('2.3.0')?.title, 'upd.prov.available')
 })

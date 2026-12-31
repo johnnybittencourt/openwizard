@@ -1,33 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { loopOf, stepOf } from '../shared/chat/activity.js'
+import { loopOf } from '../shared/chat/activity.js'
 import type { ToolView } from '../shared/views.js'
 
 let at = 0
 const tool = (name: string, o: Partial<ToolView> = {}): ToolView => ({ id: `t${++at}`, turnId: 't1', name, kind: 'other',
   verb: 'other', target: null, state: 'ok', textAt: 0, startedAt: at, endedAt: null, added: null, removed: null, attentionId: null, ...o })
-const run = (name: string, verb: ToolView['verb'], target: string | null = null) => tool(name, { verb, target, state: 'running' })
 const calls = (s: string) => [...s].map((c) => tool(c, { sig: `sig-${c}` }))
-
-test('stepOf: the step running now, or n parallel ones of one verb', () => {
-  assert.deepEqual(stepOf([run('Edit', 'edit', 'a/b\\notas.txt')]), { verb: 'edit', target: 'notas.txt', title: 'a/b\\notas.txt', n: 1 })
-  assert.deepEqual(stepOf([run('Bash', 'command', 'npm test')]), { verb: 'command', target: 'npm test', title: 'npm test', n: 1 })
-  assert.deepEqual(stepOf([run('Read', 'read', 'a'), run('Read', 'read', 'b'), run('Read', 'read', 'c')]),
-    { verb: 'read', n: 3, target: null, title: null })
-  assert.equal(stepOf([run('Read', 'read', 'a'), run('Grep', 'search', 'foo')])?.target, 'foo') // mixed: the latest
-  assert.equal(stepOf([{ ...run('mcp__x__y', 'mcp'), sig: 'x' }])?.verb, 'other')
-  assert.equal(stepOf([run('TodoWrite', 'other'), run('question', 'other')]), null)
-  assert.equal(stepOf([run('Edit', 'edit', 'a.txt'), run('TodoWrite', 'other')])?.n, 1)
-  assert.equal(stepOf([tool('Read', { verb: 'read' })]), null)
-  assert.equal(stepOf([]), null)
-  // Input still streaming: the step before it, or none ("Trabalhando"); never a bare "Rodando".
-  assert.equal(stepOf([run('Bash', 'command')]), null)
-  assert.deepEqual(stepOf([run('Edit', 'edit', 'a.txt'), run('Bash', 'command')])?.target, 'a.txt')
-  assert.equal(stepOf([{ ...run('Bash', 'command'), sig: 'x' }])?.verb, 'command', 'input in, no target: the verb alone')
-  const bare = run('wait', 'other')
-  assert.equal(stepOf([bare], bare.startedAt + 999), null, 'within a second: still streaming')
-  assert.equal(stepOf([bare], bare.startedAt + 1000)?.verb, 'other', 'no input ever came: the verb alone, not Trabalhando')
-})
 
 test('loopOf: the same call 3 times, or 2 or 3 calls repeating 3 times in order', () => {
   assert.deepEqual(loopOf(calls('AAA')), { kind: 'same', name: 'A', n: 3 })

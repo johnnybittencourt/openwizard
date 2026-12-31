@@ -10,6 +10,7 @@ const brand = require('../shared/brand.json')
 const pkg = require('../package.json')
 const dataDir = require('../dist/engine/paths.js').default
 const { forLog } = require('../dist/engine/redact.js')
+const { lostFiles, mayWrite, readKept, setAside, writeDurable } = require('../dist/engine/durable.js')
 const { format, resolveLang } = require('../dist/shared/i18n/index.js')
 const { resolvePackagingIdentity, resolvePackagingVariant } = require('../dist/shared/packaging.js')
 const { channelsFor, closeSession, envsFor, guardIpc, guestPartition, levelOf, may, PARTITION_OK, refusedAction } = require('./access.cjs')
@@ -17,9 +18,8 @@ const { attachBrowserGuest, interruptBrowserGuest, mayOpenTab, runBrowserCdp } =
 const { askBeforeClose, restartDelay, startOnSavedPort, stopEngine } = require('./engine.cjs')
 const { shellEnv } = require('./shell-env.cjs')
 const { lookAt } = require('./look.cjs')
-const { createAwake, isAwakeMode, wantsAwake } = require('../dist/shared/awake.js')
 const { chordToAccelerator, DEFAULT_SNAPSHOT_SHORTCUT, formatSnapShotFilename } = require('../dist/shared/snapshots.js')
-const { windowsAwakeHolder } = require('./awakeWin.cjs')
+const { keepAwake } = require('./awake.cjs')
 
 const identity = resolvePackagingIdentity(brand, resolvePackagingVariant(process.env, pkg.openwizardVariant))
 
@@ -78,7 +78,7 @@ const MAX_ENV_NAME = 80
 const envsFile = path.join(userData, 'environments.json')
 let envs = []
 try {
-  const saved = JSON.parse(fs.readFileSync(envsFile, 'utf8'))
+  const saved = JSON.parse(readKept(envsFile) ?? '[]') // a damaged file is set aside, never written over
   if (Array.isArray(saved)) {
     for (const x of saved) {
       if (!x || typeof x !== 'object') continue
@@ -101,14 +101,11 @@ try {
 }
 function saveEnvs() {
   const body = JSON.stringify(envs, null, 2)
-  const tmp = `${envsFile}.tmp`
   try {
-    fs.writeFileSync(tmp, body, 'utf8')
-    fs.renameSync(tmp, envsFile)
-  } catch {
-    try {
-      fs.writeFileSync(envsFile, body, 'utf8')
-    } catch {}
+    mayWrite(envsFile)
+    writeDurable(envsFile, body)
+  } catch (err) {
+    console.error('environments:', forLog(err?.message ?? err))
   }
 }
 function parsePairingLink(rawLink) {
@@ -162,34 +159,9 @@ const onLocalPage = () => !!win && !win.isDestroyed() && pageLevel(win.webConten
 const tellLocal = (channel, payload) => onLocalPage() && win.webContents.send(channel, payload)
 const external = (url) => /^(https?:\/\/|mailto:)/i.test(url) && void shell.openExternal(url)
 
-// Keep-awake ("Não dormir"): 'work' (only while the engine has active work), 'always', or 'off'.
-// Windows holds ES_SYSTEM_REQUIRED through a helper (awakeWin.cjs); macOS and Linux use the power save blocker.
-const awakeFile = path.join(userData, 'awake.json')
-let awakeMode = 'work'
-try {
-  const saved = JSON.parse(fs.readFileSync(awakeFile, 'utf8'))
-  if (isAwakeMode(saved?.mode)) awakeMode = saved.mode
-} catch {
-  // first run
-}
-let busy = false
-let lastAwake = null
-const blockerHolder = (report) => {
-  const id = powerSaveBlocker.start('prevent-app-suspension')
-  report(powerSaveBlocker.isStarted(id))
-  return () => {
-    if (powerSaveBlocker.isStarted(id)) powerSaveBlocker.stop(id)
-  }
-}
-const awake = createAwake(process.platform === 'win32' ? windowsAwakeHolder : blockerHolder, () => applyAwake())
-const awakeState = () => ({ mode: awakeMode, active: awake.active })
-function applyAwake() {
-  awake.want(app.isReady() && wantsAwake(awakeMode, busy, quitting))
-  const next = awakeState()
-  if (lastAwake && lastAwake.mode === next.mode && lastAwake.active === next.active) return
-  lastAwake = next
-  tellLocal('desktop:awake', next)
-}
+const awake = keepAwake({ blocker: powerSaveBlocker, file: path.join(userData, 'awake.json'), tell: (state) => tellLocal('desktop:awake', state) })
+let busy = false // the engine has active work
+const setBusy = (on) => (busy = on, awake.busy(on))
 
 // The key the engine seals its own secrets with (connector tokens, pasted API keys, links into others' shares; see
 // engine/secretFile.ts), kept in <userData>/secret-key encrypted by the system keychain. None where the keychain is only a
@@ -201,9 +173,13 @@ function secretKey() {
     if (!safeStorage.isEncryptionAvailable()) return undefined
     if (process.platform === 'linux' && safeStorage.getSelectedStorageBackend?.() === 'basic_text') return undefined
     const file = path.join(userData, 'secret-key')
-    if (fs.existsSync(file)) return safeStorage.decryptString(fs.readFileSync(file))
+    if (fs.existsSync(file)) {
+      const sealed = fs.readFileSync(file)
+      if (sealed.some((b) => b !== 0)) return safeStorage.decryptString(sealed)
+      setAside(file) // only zeros, as a power cut leaves it: that key is gone, and without a new one nothing could be saved again
+    }
     const key = crypto.randomBytes(32).toString('base64url')
-    fs.writeFileSync(file, safeStorage.encryptString(key), { mode: 0o600 })
+    writeDurable(file, safeStorage.encryptString(key), 0o600)
     return key
   } catch (err) {
     console.error('secret-key:', forLog(err?.message ?? err))
@@ -255,20 +231,15 @@ async function open() {
     engine = started.child
     origin = new URL(started.url).origin
     token = started.token
-    busy = false
-    applyAwake()
+    setBusy(false)
     engine.on('message', (m) => {
       if (!m || typeof m !== 'object') return
       if (m.t === 'look') void lookAt(m).then((r) => engine?.send({ t: 'look', id: m.id, ...r }))
-      else if (m.type === 'busy' && typeof m.on === 'boolean') {
-        busy = m.on
-        applyAwake()
-      }
+      else if (m.type === 'busy' && typeof m.on === 'boolean') setBusy(m.on)
     })
     engine.on('exit', (code, signal) => {
       engine = null
-      busy = false
-      applyAwake()
+      setBusy(false)
       if (quitting) return
       const delay = restartDelay(exits, Date.now())
       exits.push(Date.now())
@@ -632,14 +603,8 @@ function toFront() {
 }
 ipc.on('desktop:to-front', toFront)
 ipc.handle('desktop:pick-folder', async () => (await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'] })).filePaths[0] ?? null)
-ipc.handle('desktop:awake-get', () => awakeState())
-ipc.on('desktop:awake-set', (e, mode) => {
-  if (!isAwakeMode(mode)) return
-  if (mode === awakeMode) return
-  awakeMode = mode
-  fs.writeFile(awakeFile, JSON.stringify({ mode: awakeMode }), () => {})
-  applyAwake()
-})
+ipc.handle('desktop:awake-get', () => awake.state())
+ipc.on('desktop:awake-set', (_e, mode) => awake.set(mode))
 
 // --- SnapShots (global shortcut + Electron desktopCapturer) -------------------------------------------------
 const snapShotFile = path.join(userData, 'snapshot.json')
@@ -1100,7 +1065,7 @@ const ALLOWED = new Set(['clipboard-sanitized-write', 'notifications']) // copy 
 app.whenReady().then(() => {
   powerMonitor.on('shutdown', () => { shuttingDown = true })
   Menu.setApplicationMenu(appMenu())
-  applyAwake()
+  awake.start(powerMonitor)
   applySnapShotShortcut()
   // Invite links open this app. Packaged only: a development run never takes the link from the installed app.
   if (app.isPackaged) app.setAsDefaultProtocolClient(brand.id)
@@ -1110,14 +1075,14 @@ app.whenReady().then(() => {
   session.defaultSession.setPermissionCheckHandler((_wc, perm, requestingOrigin) =>
     ALLOWED.has(perm) && fromApp(`${requestingOrigin}/`))
   createWindow()
+  if (lostFiles(userData).includes('environments.json')) void dialog.showMessageBox(win, { type: 'warning', message: format(lang(), 'desk.serversLost') })
   void open()
 })
 
 // No listener for window-all-closed: closing the window quits on every OS (background mode comes later).
 app.on('will-quit', (e) => {
   quitting = true
-  busy = false
-  applyAwake()
+  awake.quit()
   try {
     globalShortcut.unregisterAll()
   } catch {}

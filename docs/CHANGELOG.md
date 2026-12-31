@@ -2,6 +2,57 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versões seguem [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.1.4] - 2026-12-31
+
+- Em um projeto compartilhado, quem pode conversar também cria e edita notas do Segundo Cérebro e cartões do Kanban, e todos veem na hora. Quem só pode ver continua só lendo, e excluir continua com o dono.
+- Se duas pessoas mudam a mesma nota ou o mesmo campo de um cartão, o app mostra os dois textos e você escolhe qual fica.
+- No compartilhamento, um convidado não vê notas apagadas nem versões antigas que pareçam ter senha, e só o dono responde ao que o app pede em nome dele.
+- Antes de uma IA trazer para o projeto um bot seu com mais acesso, ou de criar uma rotina que rode com mais acesso, o app pede a sua aprovação.
+- Peça no chat um bot para fazer algo ou ficar de olho: a IA cria um bot de verdade, já com habilidades, que aparece em Bots e no projeto. Se precisar vigiar, ela cria a rotina junto, e o resultado chega no chat em que você pediu.
+- O Segundo Cérebro se preenche sozinho: quando um trabalho termina e a IA não anotou, o app guarda no diário do projeto o que foi feito, decidido e descartado. Chats novos já começam sabendo disso. Anotar não gasta seu plano, e dá para desligar em **Configurações > Chats > Memória**.
+- Dez conectores novos, com login pelo navegador: monday.com, PostHog, Neon, Datadog, Make, Pipedrive, Typeform, Evernote, Wix e Granola.
+- Quando duas IAs editam o mesmo arquivo ao mesmo tempo, os dois chats e os cartões do Kanban avisam. Mudanças feitas por comandos de terminal ainda não entram nesse aviso.
+- O consumo do plano no rodapé chega mais rápido e se atualiza também durante respostas longas, no Claude, no Codex e no Antigravity. O último número aparece assim que o app abre, e há um botão **Atualizar**. Quem assina o OpenCode Go também passa a ver o dele.
+- O Kanban abre cerca de três vezes mais rápido com muitos cartões.
+- O Kanban cabe na tela, também no painel lateral: cada coluna rola sozinha, e Concluído mostra só os cartões mais novos, com um botão para ver todos.
+- O cartão ligado a um chat mostra como ele está: trabalhando, esperando você, sem sinal, parou com erro, no limite de uso ou pronto para revisar.
+- A página Bots tem abas separadas: **Seus bots**, **Canais** e **Galeria**. Com muitos bots, dá para buscar e filtrar por projeto.
+- A apresentação de um bot mostra as habilidades dele, e o aviso de atualização diz quando ela é das IAs e não do app.
+- Não dormir funciona por dentro do OpenWizard no Windows, sem outro programa. Por padrão, a tela fica ligada enquanto uma IA trabalha.
+- O conector avisa antes quando o serviço precisa de algo seu, como um plano ou a liberação do administrador, e diz em palavras simples por que um login foi recusado.
+- O login dos conectores segue melhor as regras de cada serviço, como Miro, Supabase e Calendly, e dura mais quando o serviço oferece.
+- As checagens automáticas do Claude não mexem mais no login enquanto uma resposta está em andamento.
+- Na tela de mudanças, um arquivo não fica mais preso em "carregando" quando o computador está ocupado.
+- IAs paradas fecham mesmo com o computador ocupado.
+- A cópia de segurança não falha mais por causa de um arquivo que só parece banco de dados, como o Thumbs.db do Windows.
+- Fórmulas matemáticas aparecem com todas as letras próprias.
+- Quando uma IA passa uma tarefa, o que a tarefa pergunta aparece no chat que a passou, e você responde sem precisar abri-la.
+- Continuar sozinho quando o pull request mudar: se uma verificação falha, surge um conflito ou alguém revisa, a IA do chat volta ao trabalho. Você liga em cada chat, isso usa a sua IA, e ela pausa depois de algumas vezes sem você.
+- Uma rotina pode rodar antes um comando seu e só chamar a IA quando houver algo a fazer.
+- Quando um conector precisa da sua confirmação, de uma resposta ou de um link aberto, isso aparece como um cartão no chat (Claude e Codex).
+- Se uma mensagem parece ter uma chave ou senha, o app pergunta antes de enviar. Você sempre pode enviar.
+- Um servidor local que a IA ligou continua rodando com o chat parado. Ele aparece no menu "...", com um botão Parar.
+- Os projetos compartilhados percebem uma conexão que caiu e voltam sozinhos, e as IAs que um convidado empresta também.
+- No pedido de um convidado, o Gemini e o Qwen agora também deixam de fora os conectores configurados na própria IA. Algumas IAs, como Antigravity, Cursor e Copilot, não têm como fazer isso, então leia o que elas pedem antes de permitir.
+- Tirar um convidado, sair ou encerrar um compartilhamento agora diz o que acontece: o que estava esperando é cancelado, e uma resposta em andamento termina.
+- Com várias IAs trabalhando no mesmo chat, o sinal de trabalho e o Parar acompanham todas.
+- Uma tarefa que um bot passou aparece na lateral embaixo do chat do bot, seja qual for a IA que a faz.
+- Chaves, conectores e notas salvos resistem a uma queda de energia. Se um arquivo não abrir, o app o guarda e avisa você.
+- A cópia de trabalho de um chat antigo é refeita quando você escreve nele, e a limpeza nunca apaga commits que só existem ali.
+- Uma IA que espera uma tarefa ou outro bot sempre fica sabendo como terminou, também depois de reiniciar ou quando uma IA foi arquivada.
+- Enviar agora para um bot que outro bot chamou não deixa mais o primeiro sem a resposta.
+- Arquivar um chat não perde mais o que um bot tinha pedido a outro.
+- Retomar fila libera todas as IAs do chat, não só a principal.
+- Fechar um chat enquanto o Claude renova o login não tira mais você da conta.
+- O Microsoft 365 e outros conectores não perdem mais o login quando duas coisas o renovam ao mesmo tempo, e quem sai continua fora.
+- Uma chave de API que você tirou não volta mais depois de reiniciar quando o disco estava cheio.
+- Entrar de novo em um projeto compartilhado não deixa mais o seu nome antigo na lista, e outro computador não consegue fazer o app esquecer um projeto em que você entrou.
+- As rotinas mantêm os horários quando o relógio do computador volta, e uma que espera um limite não segura mais a cópia diária.
+- Voltar um chat não mexe nos arquivos quando ele mudou de pasta desde então.
+- Restaurar uma cópia feita em outro computador encontra os anexos e as pastas dos chats.
+- A cópia diária não pede mais espaço livre do que precisa quando a pasta dela fica em outro disco.
+- Uma atualização mais nova não toma mais o lugar de uma que já espera o reinício.
+
 ## [1.1.3] - 2026-12-25
 
 - Segurança: o pedido de um convidado não chega mais ao navegador, ao painel, ao terminal, ao bloco de notas nem aos conectores do dono (no Claude, no Codex e no OpenCode, também os servidores MCP configurados na própria CLI). Notas e cartões do projeto, a IA lê e propõe; o dono aprova.

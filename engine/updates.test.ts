@@ -5,17 +5,10 @@ import path from 'node:path'
 import test from 'node:test'
 import type { InstallKind, ProviderId } from './model.js'
 import type { RouteCtx } from './api.js'
-import { createInstaller, createUpdates, isNewer, npmLatest, officialInstaller, runPlannedUpdate, updateCommand, updateRoutes, type UpdatePlan, type UpdateRun, type UpdateStart } from './updates.js'
+import { createInstaller, createUpdates, isNewer, npmLatest, officialInstaller, runPlannedUpdate, updateRoutes, type UpdatePlan, type UpdateRun, type UpdateStart } from './updates.js'
 
 test('update checks: versions compare by number, the registry answer is validated, nothing is asked while the setting is off', async () => {
   assert.deepEqual([['1.10.0', '1.9.3'], ['1.2.3', '1.2.3'], ['2.0', '1.9.9'], ['1.0.0', '1.0.1']].map(([a, b]) => isNewer(a!, b!)), [true, false, true, false])
-  assert.equal(updateCommand('claude', 'npm'), 'npm install -g @anthropic-ai/claude-code@latest')
-  assert.equal(updateCommand('claude', 'self'), 'claude update')
-  assert.equal(updateCommand('claude', 'manager'), null)
-  assert.equal(updateCommand('claude', 'unknown'), null)
-  assert.equal(updateCommand('opencode', 'self'), 'opencode upgrade')
-  assert.equal(updateCommand('codex', 'self'), null)
-  assert.equal(updateCommand('cursor', 'npm'), null)
   const seen: string[] = []
   const reply = (body: unknown, ok = true) => (async (url: string | URL | Request) => (seen.push(String(url)), { ok, json: async () => body })) as unknown as typeof fetch
   assert.equal(await npmLatest('@openai/codex', reply({ version: '0.5.1' })), '0.5.1')

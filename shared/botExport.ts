@@ -7,6 +7,16 @@ export type BotExport = {
   instructions: string; provider: ProviderId | ''; model: string | null
 }
 
+export const MAX_SKILLS = 12
+export const MAX_SKILL_CHARS = 40
+/** `header`: the title over the skills list ('bots.skillsHeader'). */
+export function buildInstructions(base: string, skills: readonly string[], header: string): string {
+  const trimmed = base.trim()
+  if (!skills.length) return trimmed
+  const block = `${header}\n${skills.map((skill) => `- ${skill}`).join('\n')}`
+  return trimmed ? `${trimmed}\n\n${block}` : block
+}
+
 const obj = (x: unknown): Record<string, unknown> | null => typeof x === 'object' && x !== null && !Array.isArray(x) ? x as Record<string, unknown> : null
 const str = (x: unknown, max: number) => typeof x === 'string' ? x.slice(0, max) : ''
 const int = (x: unknown) => typeof x === 'number' && Number.isInteger(x) && x >= 1 && x <= 64 ? x : 1
@@ -49,3 +59,8 @@ export function botExportOf(a: { name: string; instructions: string; provider: P
   try { persona = JSON.parse(a.persona ?? 'null') } catch { /* a bad persona exports as defaults */ }
   return { format: 'openwizard-bot', v: 1, name: a.name.trim(), persona: personaOf(persona), instructions: a.instructions, provider: a.provider, model: a.provider ? a.model || null : null }
 }
+
+// The skills list closes the instructions, in the language the bot was created in.
+export const SKILLS_BLOCK = /(?:\r?\n\r?\n|^)(Suas habilidades:|Your skills:)(?:\r?\n- [^\r\n]*)*\s*$/
+
+export const stripSkillsBlock = (instructions: string): string => instructions.replace(SKILLS_BLOCK, '').trimEnd()

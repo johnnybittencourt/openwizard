@@ -1,18 +1,32 @@
-// Background plan-usage probe for Claude and Codex CLIs: asks each CLI for its current
+// Background plan-usage probe: asks the Claude, Codex and Antigravity CLIs, and OpenCode Go's own address, for their current
 // rate-limit windows without running a model turn or spending tokens.
 import type { ChildProcess } from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { USAGE_PROBE_PROVIDERS, type Bin, type LimitWindow, type ProviderId, type ProviderModelView } from './model.js'
-import { cliRun, opencodeAuthStamp, RELEARN_MS, formatAntigravityTier, formatClaudePlan, formatCodexPlan, antigravitySignedIn, killTree, lines, spawnCli, type Login } from './procs.js'
+import { USAGE_PROBE_PROVIDERS, type Bin, type LimitWindow, type LiveSession, type ProviderId, type ProviderModelView } from './model.js'
+import { aloneOnClaude, cliRun, opencodeAuthStamp, opencodeGoKey, RELEARN_MS, formatAntigravityTier, formatClaudePlan, formatCodexPlan, antigravitySignedIn, killTree, killTreeSafely, lines, spawnCli, type Login } from './procs.js'
 import { acpModelsFromSession, type AcpSessionSetup } from './providers/acp.js'
+import { CLAUDE_USAGE_ASK } from './providers/claude.js'
 import { CODEX_INIT_PARAMS, codexModelViews, codexRateLimitWindows } from './providers/codex.js'
 import { rpc } from './providers/jsonrpc.js'
 
-export const PROBE_INITIAL_DELAY_MS = 5_000
+export const PROBE_INITIAL_DELAY_MS = 1_500
 export const PROBE_INTERVAL_MS = 5 * 60_000
 export const PROBE_TIMEOUT_MS = 15_000
+/** A turn ended: read after this, but one login no more than once every PROBE_GAP_MS. */
+export const PROBE_SETTLE_MS = 3_000
+export const PROBE_GAP_MS = 60_000
+/** The same, when the CLI open for that login answers by itself: about half a second, and no process to start. */
+export const PROBE_LIVE_GAP_MS = 20_000
+/** The logins of one AI are read one after the other, but a slow one holds the next only this long. */
+export const PROBE_LANE_MS = 4_000
+/** While a turn runs, for the AIs in BESIDE_TURN and the logins with a CLI open. */
+export const PROBE_WORKING_MS = 90_000
+/** Safe to ask while a turn runs: `agy usage` only reads, and Google keeps the same refresh token when a login renews; an OpenCode Go key never renews. Claude and
+ *  Codex replace theirs, and two processes renewing at once can sign the account out: beside a turn, only the turn's own CLI is
+ *  asked (UsageProbeDeps.live), never a second one. */
+const BESIDE_TURN: ReadonlySet<ProviderId> = new Set(['antigravity', 'opencode'])
 
 // Never the person's hooks or MCP servers: this runs every five minutes, with nobody asking.
 const CLAUDE_PROBE_ARGS = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
@@ -30,8 +44,12 @@ export type ProbeCallOpts = {
   onExit?: (child: ChildProcess) => void
   /** The CLI's own model list, when its answer carries one. */
   onModels?: (models: ProviderModelView[]) => void
+  /** The windows, as soon as they are known: Antigravity's model list may take half a minute more. */
+  onWindows?: (windows: LimitWindow[]) => void
   /** Live login/subscription info discovered during the probe. */
   onAccount?: (login: Login) => void
+  /** That login answered before: Antigravity's may live in the OS keychain, where no file shows it. */
+  answered?: boolean
 }
 
 export type UsageAccount = {
@@ -47,8 +65,10 @@ export type UsageProbeDeps = {
   bin(provider: ProviderId): Bin | undefined
   /** Lists accounts to probe, including each provider's default login (accountId: null). */
   accounts(): UsageAccount[]
-  /** True while that login (none given: any of the provider) runs a turn: the probe skips it, the turn reports its limits itself. */
+  /** True while that login (none given: any of the provider) runs a turn. Outside BESIDE_TURN the probe skips it. */
   isProviderBusy(provider: ProviderId, accountId?: string | null): boolean
+  /** Asks the CLI already open for that login, at work or not (ProviderSession.usage); undefined when none is. */
+  live?(provider: ProviderId, accountId: string | null): (() => Promise<unknown>) | undefined
   /** True when the account/provider is enabled; disabled accounts are never probed. */
   isAccountEnabled?(provider: ProviderId, accountId: string | null): boolean
   /** True when the provider already has a live model list (extra accounts only populate when empty). */
@@ -57,6 +77,10 @@ export type UsageProbeDeps = {
   closing?(): boolean
   /** True while at least one UI window is visible; false pauses periodic probes until visible again. */
   isVisible?(): boolean
+  /** When that login's windows were last told, by a probe or by a turn. */
+  readAt?(provider: ProviderId, accountId: string | null): number
+  /** Antigravity gave nothing and no file shows a login: maybe signed out since, so what it read before stops being a sign of one. */
+  onLoginGone?(provider: ProviderId, accountId: string | null): void
   /** Delivers parsed non-empty windows into the engine's limits store. */
   onLimits(provider: ProviderId, windows: LimitWindow[], accountId: string | null): void
   /** Delivers a provider's real model list (default account only). */
@@ -68,13 +92,23 @@ export type UsageProbeDeps = {
   initialDelayMs?: number
   intervalMs?: number
   timeoutMs?: number
+  settleMs?: number
+  gapMs?: number
+  liveGapMs?: number
+  laneMs?: number
+  workingMs?: number
 }
 
 export type UsageProbe = {
   start(): void
-  stop(): void
+  stop(): Promise<void> // once the probes still running are gone
   onVisible(): void
-  probeAccount(account: UsageAccount): Promise<LimitWindow[] | null>
+  /** A turn of that login began or ended (answered: and it did answer): its numbers are read again by themselves. */
+  turn(provider: ProviderId, accountId: string | null, working: boolean, answered?: boolean): void
+  /** timed: nobody asked for it, so Antigravity's slow model list is asked again only after an hour. */
+  probeAccount(account: UsageAccount, timed?: boolean | 'usage'): Promise<LimitWindow[] | null>
+  /** The person asks for the numbers only: every login now, no model list. */
+  refresh(): Promise<void>
   /** timed: the round that runs by itself, where OpenCode's model list is asked again only after an hour or a new login. */
   probeAll(timed?: boolean): Promise<void>
   isInFlight(provider: ProviderId, accountId: string | null): boolean
@@ -87,7 +121,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 function parseResetMs(v: unknown): number | null {
   if (typeof v === 'string') {
     const ms = Date.parse(v)
-    return Number.isFinite(ms) ? ms : null
+    return ms > 0 ? ms : null // the epoch is how agy says that window has not started
   }
   if (typeof v === 'number' && Number.isFinite(v)) {
     return v < 1e12 ? v * 1000 : v
@@ -150,6 +184,7 @@ export async function probeClaude(bin: Bin, o: ProbeCallOpts = {}): Promise<Limi
       cwd: o.cwd ?? os.tmpdir(),
       env: o.env ?? process.env,
       stdio: ['pipe', 'pipe', 'ignore'],
+      claude: true,
     })
   } catch {
     return null
@@ -166,8 +201,7 @@ export async function probeClaude(bin: Bin, o: ProbeCallOpts = {}): Promise<Limi
       } catch {
         // ignore broken pipe during cleanup
       }
-      killTree(child)
-      o.onExit?.(child)
+      void killTreeSafely(child).then(() => o.onExit?.(child))
       resolve(result)
     }
     const timer = setTimeout(() => finish(null), timeoutMs)
@@ -217,7 +251,7 @@ export async function probeClaude(bin: Bin, o: ProbeCallOpts = {}): Promise<Limi
       const usageReq = JSON.stringify({
         type: 'control_request',
         request_id: CLAUDE_USAGE_ID,
-        request: { subtype: 'get_usage', skip_behaviors: true /* only the limits: without it the CLI reads every past transcript */ },
+        request: CLAUDE_USAGE_ASK,
       })
       stdin.write(`${initReq}\n${usageReq}\n`, (err) => {
         if (err) finish(null)
@@ -297,6 +331,13 @@ export async function probeCodex(bin: Bin, o: ProbeCallOpts = {}): Promise<Limit
     await peer.request<unknown>('initialize', CODEX_INIT_PARAMS, remainingMs())
     if (timedOut || closed) return null
     peer.notify('initialized')
+    // First and not after the others: the account takes a second of its own.
+    const limits = peer.request<unknown>('account/rateLimits/read', null, remainingMs()).then((raw) => {
+      const windows = codexRateLimitWindows(isRecord(raw) ? raw.rateLimits : null)
+      if (windows.length && !closed) o.onWindows?.(windows)
+      return raw
+    })
+    limits.catch(() => {})
     if (o.onModels) {
       const list = await peer.request<unknown>('model/list', {}, remainingMs()).catch(() => null)
       const models = isRecord(list) && Array.isArray(list.data) ? codexModelViews(list.data as never) : []
@@ -319,7 +360,7 @@ export async function probeCodex(bin: Bin, o: ProbeCallOpts = {}): Promise<Limit
         }
       }
     }
-    const raw = await peer.request<unknown>('account/rateLimits/read', null, remainingMs())
+    const raw = await limits
     if (timedOut || closed || !isRecord(raw)) return null
     if (!reportedAccount && o.onAccount && isRecord(raw.rateLimits) && typeof raw.rateLimits.planType === 'string') {
       const plan = formatCodexPlan(raw.rateLimits.planType)
@@ -337,6 +378,7 @@ export async function probeCodex(bin: Bin, o: ProbeCallOpts = {}): Promise<Limit
 
 /** Parses `agy usage --json` (or bucketed Google quota) into LimitWindow[]. */
 export function parseAntigravityUsagePayload(payload: unknown): { windows: LimitWindow[]; plan: string | null; models: ProviderModelView[] } {
+  if (isRecord(payload) && isRecord(payload.command) && isRecord(payload.command.data)) payload = payload.command.data // how agy prints it
   if (!isRecord(payload)) return { windows: [], plan: null, models: [] }
   const plan = formatAntigravityTier(
     payload.plan ?? payload.tier ?? payload.planName ?? payload.plan_name ?? payload.subscription
@@ -345,7 +387,7 @@ export function parseAntigravityUsagePayload(payload: unknown): { windows: Limit
   )
   const windows: LimitWindow[] = []
   const groupBuckets = Array.isArray(payload.groups)
-    ? payload.groups.flatMap((g) => (isRecord(g) && Array.isArray(g.buckets) ? g.buckets : []))
+    ? payload.groups.flatMap((g) => (isRecord(g) && Array.isArray(g.buckets) ? g.buckets.map((b) => (isRecord(b) ? { ...b, group: g.name ?? g.displayName } : b)) : []))
     : []
   const rawList = Array.isArray(payload.windows) ? payload.windows
     : Array.isArray(payload.buckets) ? payload.buckets
@@ -360,8 +402,8 @@ export function parseAntigravityUsagePayload(payload: unknown): { windows: Limit
     let usedPercent: number | null = null
     if (typeof item.usedPercent === 'number' && Number.isFinite(item.usedPercent)) {
       usedPercent = Math.round(Math.max(0, Math.min(100, item.usedPercent)))
-    } else if (typeof item.remainingFraction === 'number' && Number.isFinite(item.remainingFraction)) {
-      usedPercent = Math.round(Math.max(0, Math.min(100, (1 - item.remainingFraction) * 100)))
+    } else if (Number.isFinite(item.remainingFraction ?? item.remaining_fraction)) {
+      usedPercent = Math.round(Math.max(0, Math.min(100, (1 - Number(item.remainingFraction ?? item.remaining_fraction)) * 100)))
     } else if (typeof item.remainingPercent === 'number' && Number.isFinite(item.remainingPercent)) {
       usedPercent = Math.round(Math.max(0, Math.min(100, 100 - item.remainingPercent)))
     }
@@ -371,7 +413,10 @@ export function parseAntigravityUsagePayload(payload: unknown): { windows: Limit
       : typeof item.windowDurationMins === 'number' && Number.isFinite(item.windowDurationMins) && item.windowDurationMins > 0
         ? Math.round(item.windowDurationMins)
         : item.window === 'weekly' ? 10_080 : 300
-    const label = typeof item.label === 'string' && item.label.trim() ? item.label.trim()
+    // Each group is metered apart: Gemini is the plan's own, the others go by their name.
+    const group = typeof item.group === 'string' ? item.group.replace(/\s+models$/i, '').replace(/ and /i, ' + ').trim() : ''
+    const label = group ? (/^gemini$/i.test(group) ? undefined : group)
+      : typeof item.label === 'string' && item.label.trim() ? item.label.trim()
       : typeof item.displayName === 'string' && item.displayName.trim() ? item.displayName.trim()
       : typeof item.modelId === 'string' && item.modelId.trim() ? item.modelId.trim()
       : typeof item.name === 'string' && item.name.trim() ? item.name.trim()
@@ -379,7 +424,7 @@ export function parseAntigravityUsagePayload(payload: unknown): { windows: Limit
     windows.push({
       mins,
       usedPercent,
-      resetsAt: parseResetMs(item.resetsAt ?? item.resetTime ?? item.resets_at),
+      resetsAt: parseResetMs(item.resetsAt ?? item.resetTime ?? item.resets_at ?? item.reset_time),
       ...(label ? { label } : {}),
     })
   }
@@ -459,7 +504,7 @@ export function parseAntigravityUsageText(text: string, now = Date.now()): { win
 export async function probeAntigravity(bin: Bin, o: ProbeCallOpts = {}): Promise<LimitWindow[] | null> {
   const timeoutMs = o.timeoutMs ?? PROBE_TIMEOUT_MS
   const env: NodeJS.ProcessEnv = { ...(o.env ?? process.env), AGY_ACP_FORCE_FILE_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
-  if (!antigravitySignedIn(env)) return null // spawning agy unsigned opens its onboarding page
+  if (!o.answered && !antigravitySignedIn(env)) return null // spawning agy unsigned opens its onboarding page
   const res = await cliRun(bin, ['usage', '--json'], Math.min(timeoutMs, 10_000), env)
   let windows: LimitWindow[] = []
   let gotModels = false
@@ -501,8 +546,9 @@ export async function probeAntigravity(bin: Bin, o: ProbeCallOpts = {}): Promise
     windows = oauth.windows
     if (!gotAccount && oauth.plan && o.onAccount) o.onAccount({ login: 'ok', account: oauth.plan })
   }
+  if (windows.length) o.onWindows?.(windows)
   if (o.onModels && !gotModels) {
-    const models = await probeAntigravityAcpModels(bin, { ...o, timeoutMs: Math.max(timeoutMs, 30_000) })
+    const models = await probeAntigravityAcpModels(bin, { ...o, answered: windows.length > 0, timeoutMs: Math.max(timeoutMs, 30_000) }) // signed out, it would ask to sign in
     if (models.length) o.onModels(models)
   }
   // agy only reports usage for a signed-in Google account.
@@ -567,7 +613,7 @@ async function probeAntigravityAcpModels(bin: Bin, o: ProbeCallOpts): Promise<Pr
   const timeoutMs = o.timeoutMs ?? 8_000
   const deadline = Date.now() + timeoutMs
   const baseEnv = o.env ?? process.env
-  if (!antigravitySignedIn(baseEnv)) return []
+  if (!o.answered && !antigravitySignedIn(baseEnv)) return []
   const geminiHome = baseEnv.GEMINI_HOME?.trim()
   const acpArgs = bin.env?.ANTIGRAVITY_HARNESS_PATH
     ? (geminiHome ? [`--uid=${geminiHome}`] : [])
@@ -596,6 +642,7 @@ async function probeAntigravityAcpModels(bin: Bin, o: ProbeCallOpts): Promise<Pr
     killTree(child)
     o.onExit?.(child)
   }
+  child.once('close', closeChild) // it died: no waiting for answers that never come
   const timer = setTimeout(closeChild, timeoutMs)
   timer.unref()
   try {
@@ -625,6 +672,29 @@ async function probeAntigravityAcpModels(bin: Bin, o: ProbeCallOpts): Promise<Pr
   }
 }
 
+const OPENCODE_GO_WINDOWS = { rolling: 300, weekly: 10_080, monthly: 43_200 }
+export function parseOpencodeGoUsage(raw: unknown): LimitWindow[] | null {
+  const usage = isRecord(raw) && isRecord(raw.usage) ? raw.usage : {}
+  const windows = Object.entries(OPENCODE_GO_WINDOWS).flatMap(([name, mins]): LimitWindow[] => {
+    const w = usage[name]
+    return isRecord(w) && typeof w.percent === 'number' && w.percent >= 0
+      ? [{ mins, usedPercent: Math.min(100, Math.round(w.percent)), resetsAt: parseResetMs(w.resetsAt) }] : []
+  })
+  return windows.length ? windows : null
+}
+/** OpenCode Go is the only OpenCode plan with a limit to read: asked where the CLI itself asks, with the key it saved. No such key, no request. */
+export async function probeOpencodeGo(o: Pick<ProbeCallOpts, 'env' | 'timeoutMs'> = {}): Promise<LimitWindow[] | null> {
+  const key = opencodeGoKey(o.env ?? process.env)
+  if (!key) return null
+  try {
+    const r = await fetch('https://opencode.ai/zen/go/v1/usage', { headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
+      redirect: 'error', signal: AbortSignal.timeout(o.timeoutMs ?? PROBE_TIMEOUT_MS) })
+    return r.ok ? parseOpencodeGoUsage(await r.json()) : null
+  } catch {
+    return null
+  }
+}
+
 /** `opencode models` prints one `provider/model` per line (the same ids the adapter takes as a model). */
 export async function probeOpencodeModels(bin: Bin, o: ProbeCallOpts = {}): Promise<ProviderModelView[] | null> {
   let child: ChildProcess
@@ -648,59 +718,174 @@ export async function probeOpencodeModels(bin: Bin, o: ProbeCallOpts = {}): Prom
   return out.length ? out : null
 }
 
+/** What ProviderSession.usage answered, as windows. */
+function liveWindowsOf(provider: ProviderId, raw: unknown): LimitWindow[] | null {
+  const windows = provider === 'claude' ? parseClaudeUsagePayload(raw) : codexRateLimitWindows(isRecord(raw) ? raw.rateLimits : null)
+  return windows?.length ? windows : null
+}
+
 const accountKey = (provider: ProviderId, accountId: string | null): string =>
   `${provider}:${accountId ?? 'default'}`
+
+/** Which of the CLIs open for a login to ask: the one at work, an idle one only when none is, and none while one opens. Two of
+ *  them renewing the same login at once can sign the account out. */
+export function liveUsage(open: Iterable<Pick<LiveSession, 'provider' | 'account' | 'state' | 'stale' | 'session'>>, provider: ProviderId, accountId: string | null) {
+  const mine = [...open].filter((l) => l.provider === provider && (l.account ?? null) === accountId)
+  if (mine.some((l) => l.state === 'opening')) return undefined
+  const working = mine.filter((l) => l.state === 'busy')
+  return (working.length ? working : mine.filter((l) => l.state === 'idle')).find((l) => !l.stale && l.session?.usage)?.session?.usage
+}
 
 export function createUsageProbe(deps: UsageProbeDeps): UsageProbe {
   const initialDelayMs = deps.initialDelayMs ?? PROBE_INITIAL_DELAY_MS
   const intervalMs = deps.intervalMs ?? PROBE_INTERVAL_MS
   const timeoutMs = deps.timeoutMs ?? PROBE_TIMEOUT_MS
+  const settleMs = deps.settleMs ?? PROBE_SETTLE_MS
+  const gapMs = deps.gapMs ?? PROBE_GAP_MS
+  const liveGapMs = deps.liveGapMs ?? PROBE_LIVE_GAP_MS
+  const laneMs = deps.laneMs ?? PROBE_LANE_MS
+  const workingMs = deps.workingMs ?? PROBE_WORKING_MS
   const inFlight = new Set<string>()
+  const lanes = new Map<ProviderId, Promise<void>>() // one probe of an AI at a time, whatever the login
+  const probedAt = new Map<string, number>()
+  const modelsAt = new Map<string, number>()
+  const answers = new Set<string>()
+  const planned = new Map<string, { at: number; timer: NodeJS.Timeout }>()
   const children = new Set<ChildProcess>()
   let started = false
   let stopped = false
   let initialTimer: NodeJS.Timeout | undefined
   let intervalTimer: NodeJS.Timeout | undefined
 
-  async function probeAccount(account: UsageAccount): Promise<LimitWindow[] | null> {
+  const hidden = () => !!deps.isVisible && !deps.isVisible()
+  const besideTurn = (provider: ProviderId, accountId: string | null) => BESIDE_TURN.has(provider) || !!deps.live?.(provider, accountId)
+  const keepsUp = (provider: ProviderId, accountId: string | null) => deps.isProviderBusy(provider, accountId) && besideTurn(provider, accountId)
+  const failed = new Set<string>() // the last read brought nothing: the next one is not hurried
+  const waitMs = (provider: ProviderId, accountId: string | null) => {
+    const key = accountKey(provider, accountId)
+    return (probedAt.get(key) ?? 0) + (!failed.has(key) && deps.live?.(provider, accountId) ? liveGapMs : gapMs) - Date.now()
+  }
+  /** Codex tells its numbers with every answer: nothing newer to ask. */
+  const justTold = (provider: ProviderId, accountId: string | null) => provider === 'codex' && Date.now() - (deps.readAt?.(provider, accountId) ?? 0) < gapMs
+
+  /** One timer per login; the earlier one stands. */
+  function plan(provider: ProviderId, accountId: string | null, ms: number): void {
+    if (!started || stopped) return
+    const key = accountKey(provider, accountId), at = Date.now() + ms, old = planned.get(key)
+    if (old && old.at <= at) return
+    clearTimeout(old?.timer)
+    const timer = setTimeout(() => {
+      planned.delete(key)
+      if (stopped || deps.closing?.()) return
+      if (hidden()) return void (missedWhileHidden = true)
+      if (inFlight.has(key)) return plan(provider, accountId, settleMs)
+      if (keepsUp(provider, accountId) && justTold(provider, accountId)) return plan(provider, accountId, workingMs)
+      const account = deps.accounts().find((a) => a.provider === provider && a.accountId === accountId)
+      if (account) void probeAccount(account, true)
+    }, ms)
+    timer.unref()
+    planned.set(key, { at, timer })
+  }
+
+  function turn(provider: ProviderId, accountId: string | null, working: boolean, answered = false): void {
+    if (!isUsageProbeSupported(provider)) return
+    const key = accountKey(provider, accountId)
+    // Until now it was not even asked: that look does not count for the pause between reads.
+    const first = provider === 'antigravity' && answered && !answers.has(key) && !deps.readAt?.(provider, accountId)
+    if (answered) answers.add(key)
+    if (working) { // a number already old is not left for another whole pause
+      const age = Date.now() - (deps.readAt?.(provider, accountId) ?? 0)
+      return besideTurn(provider, accountId) ? plan(provider, accountId, Math.min(workingMs, Math.max(settleMs, workingMs - age))) : undefined
+    }
+    if (justTold(provider, accountId)) return
+    plan(provider, accountId, first ? settleMs : Math.max(settleMs, waitMs(provider, accountId)))
+  }
+
+  async function probeAccount(account: UsageAccount, timed: boolean | 'usage' = false): Promise<LimitWindow[] | null> {
     const { provider, accountId } = account
     if (stopped || deps.closing?.()) return null
     if (!isUsageProbeSupported(provider)) return null
     if (deps.isAccountEnabled && !deps.isAccountEnabled(provider, accountId)) return null
     const key = accountKey(provider, accountId)
     if (inFlight.has(key)) return null
-    if (deps.isProviderBusy(provider, accountId)) return null
+    const skips = () => !besideTurn(provider, accountId) && deps.isProviderBusy(provider, accountId)
+    if (skips()) return null
     const bin = deps.bin(provider)
     if (!bin) {
       deps.onProbed?.(provider, accountId, false)
       return null
     }
     inFlight.add(key)
+    const before = lanes.get(provider)
+    let leave!: () => void
+    lanes.set(provider, new Promise((ok) => (leave = ok)))
+    let laneTimer: NodeJS.Timeout | undefined
+    let got = false
+    const tell = (windows: LimitWindow[] | null) => {
+      leave() // what is left is a model list
+      got ||= !!windows?.length
+      if (stopped || deps.closing?.()) return
+      if (windows?.length) deps.onLimits(provider, windows, accountId)
+      deps.onProbed?.(provider, accountId, !!windows?.length)
+    }
     try {
+      if (before) {
+        await before
+        if (stopped || deps.closing?.() || skips()) return null
+      }
+      laneTimer = setTimeout(leave, laneMs)
+      laneTimer.unref()
       const env: NodeJS.ProcessEnv = { ...(deps.env ?? process.env), ...(account.env ?? {}) }
+      if (deps.live?.(provider, accountId)) {
+        // Looked up again once it is its time: who is at work may have changed.
+        const ask = async () => await deps.live?.(provider, accountId)?.()
+        const windows = liveWindowsOf(provider, await (provider === 'claude' ? aloneOnClaude(env, ask) : ask()))
+        if (stopped || deps.closing?.()) return null
+        // A second process only when nothing runs: the open CLI did not answer, or a person wants the model list too.
+        const atWork = !BESIDE_TURN.has(provider) && deps.isProviderBusy(provider, accountId)
+        if (windows || atWork) tell(windows)
+        if (atWork || (windows && timed)) return windows
+      }
+      // Its model list opens a session and signs in: never beside a turn.
+      const models = provider !== 'antigravity' || (timed !== 'usage' && !deps.isProviderBusy(provider, accountId) && !(timed && Date.now() - (modelsAt.get(key) ?? 0) < RELEARN_MS))
+      if (models) modelsAt.set(key, Date.now() - RELEARN_MS + intervalMs) // one that fails waits for the next round, not for the next turn
+      let told = false
       const callOpts: ProbeCallOpts = {
         env,
         timeoutMs,
+        answered: answers.has(key) || !!deps.readAt?.(provider, accountId), // a sign-out drops what was read
         onSpawn: (c) => void children.add(c),
         onExit: (c) => void children.delete(c),
-        ...(deps.onModels && (accountId === null || !deps.hasModels?.(provider)) ? { onModels: (m: ProviderModelView[]) => deps.onModels?.(provider, m) } : {}),
+        onWindows: (w) => {
+          told = true
+          tell(w)
+        },
+        ...(models && deps.onModels && (accountId === null || !deps.hasModels?.(provider)) ? { onModels: (m: ProviderModelView[]) => {
+          modelsAt.set(key, Date.now())
+          deps.onModels?.(provider, m)
+        } } : {}),
         ...(deps.onAccount ? { onAccount: (l: Login) => deps.onAccount?.(provider, accountId, l) } : {}),
       }
       const windows = provider === 'claude'
-        ? await probeClaude(bin, callOpts)
+        ? await aloneOnClaude(env, async () => (stopped || deps.closing?.() || deps.isProviderBusy(provider, accountId) ? null : probeClaude(bin, callOpts))) // a turn may have begun meanwhile
         : provider === 'codex'
           ? await probeCodex(bin, callOpts)
-          : await probeAntigravity(bin, callOpts)
+          : provider === 'opencode' ? await probeOpencodeGo(callOpts) : await probeAntigravity(bin, callOpts)
       if (stopped || deps.closing?.()) return null
-      if (windows?.length) {
-        deps.onLimits(provider, windows, accountId)
-        deps.onProbed?.(provider, accountId, true)
-        return windows
+      if (!told) tell(windows)
+      if (provider === 'antigravity' && !windows?.length && !antigravitySignedIn(env)) { // its next answer says again
+        answers.delete(key)
+        deps.onLoginGone?.(provider, accountId)
       }
-      deps.onProbed?.(provider, accountId, false)
-      return null
+      return windows?.length ? windows : null
     } finally {
       inFlight.delete(key)
+      clearTimeout(laneTimer)
+      if (got) failed.delete(key)
+      else failed.add(key)
+      probedAt.set(key, Date.now())
+      leave()
+      if (keepsUp(provider, accountId)) plan(provider, accountId, workingMs)
     }
   }
 
@@ -729,19 +914,24 @@ export function createUsageProbe(deps: UsageProbeDeps): UsageProbe {
     await Promise.all([...byProvider.values()].map(async (accs) => {
       // Probe default account first so it populates provider-level limits before extra accounts.
       const ordered = [...accs].sort((a, b) => Number(a.accountId !== null) - Number(b.accountId !== null))
-      for (const acc of ordered) {
-        if (stopped || deps.closing?.()) break
-        await probeAccount(acc)
-      }
+      await Promise.all(ordered.map(async (acc) => { // the lane keeps them in this order
+        if (timed && waitMs(acc.provider, acc.accountId) > 0) {
+          if (keepsUp(acc.provider, acc.accountId)) plan(acc.provider, acc.accountId, workingMs)
+        } else await probeAccount(acc, timed)
+      }))
     }))
     await oc
+  }
+
+  async function refresh(): Promise<void> {
+    await Promise.all(deps.accounts().map((a) => probeAccount(a, 'usage')))
   }
 
   let missedWhileHidden = false
 
   function runIfVisible(): void {
     if (stopped || deps.closing?.()) return
-    if (deps.isVisible && !deps.isVisible()) {
+    if (hidden()) {
       missedWhileHidden = true
       return
     }
@@ -768,21 +958,26 @@ export function createUsageProbe(deps: UsageProbeDeps): UsageProbe {
     void probeAll(true)
   }
 
-  function stop(): void {
+  async function stop(): Promise<void> {
     stopped = true
     clearTimeout(initialTimer)
     initialTimer = undefined
     clearInterval(intervalTimer)
     intervalTimer = undefined
-    for (const child of children) killTree(child)
+    for (const p of planned.values()) clearTimeout(p.timer)
+    planned.clear()
+    const last = [...children].map(killTreeSafely)
     children.clear()
+    await Promise.all(last)
   }
 
   return {
     start,
     stop,
     onVisible,
+    turn,
     probeAccount,
+    refresh,
     probeAll,
     isInFlight: (provider, accountId) => inFlight.has(accountKey(provider, accountId)),
   }

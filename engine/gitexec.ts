@@ -72,9 +72,9 @@ const SHADOW_ATTRIBUTES = '* -text -filter -ident -working-tree-encoding\n'
 const MIN = [2, 30] as const
 const GIT_CRYPT = /^"?git-crypt"? (?:clean|smudge)(?: --key-name=[\w-]+)?$/
 
-type Runs = { net: boolean /* a program for the network */; own: [string, string, string][] /* its settings: key in lower case, value, key as written */; update: boolean /* a submodule's */; hooks: string[]; filters: string[] /* -c that turn them off */
+type Runs = { net: boolean /* a program for the network */; own: [string, string, string][] /* its settings: key in lower case, value, key as written */; update: boolean /* a submodule's */; file: boolean /* the person set for the whole computer whether folders may be cloned */; hooks: string[]; filters: string[] /* -c that turn them off */
   moves: boolean /* settings that count only on another branch or in another worktree */ }
-const NO_RUNS: Runs = { net: false, own: [], update: false, hooks: [], filters: [], moves: false }
+const NO_RUNS: Runs = { net: false, own: [], update: false, file: false, hooks: [], filters: [], moves: false }
 /** What the person clicks keeps the repository's own transport and login. */
 const ASKED = new Set(['push', 'fetch', 'ls-remote', 'commit', 'checkout'])
 /** The text of a config that may name a program (a wide net: Git itself then says what is set, and where). */
@@ -231,8 +231,9 @@ export function createGit(o: { bin: Bin | null; findGit?: () => Bin | null /* lo
     if (ASKED.has(args[0]!) && !ro.unattended) return exec([...off, ...args], ro)
     // Any reading call fetches what a partial clone lacks. "Fetching" from a folder runs what that folder's settings name, so only
     // servers, however the address was written; a folder just for the background fetch, when it is plainly the person's.
-    // A submodule: Git itself refuses folders and helpers there, unless the person allowed them for the whole computer.
-    if (args[0] === 'submodule') return exec(['-c', 'protocol.ext.allow=never', '-c', 'protocol.fd.allow=never', ...off, ...args], ro) // own.net was refused above
+    // A submodule: Git itself refuses folders and helpers there, unless the person allowed them for the whole computer. Before 2.38.1 it
+    // took any folder: said here, the older ones do the same.
+    if (args[0] === 'submodule') return exec(['-c', 'protocol.ext.allow=never', '-c', 'protocol.fd.allow=never', ...(own.file ? [] : ['-c', 'protocol.file.allow=user']), ...off, ...args], ro) // own.net was refused above
     const dirs = ro.env?.GIT_DIR ? gitDirs(ro.env.GIT_DIR) : gitDirsAbove(ro.cwd)
     const folders = args[0] === 'fetch' && !own.net && own.own.some(([k]) => k.startsWith('remote.')) && !dirs.includes(NOT_PLAIN) && plainFolders(own.own, dirs)
     return exec([...off, ...args], { ...ro, env: { ...ro.env, GIT_ALLOW_PROTOCOL: `http:https:ssh:git${folders ? ':file' : ''}`,
@@ -264,12 +265,13 @@ export function createGit(o: { bin: Bin | null; findGit?: () => Bin | null /* lo
       '^(filter|hook|core|credential|remote|alias|http|protocol|lfs|submodule|url|includeif|extensions)\\.'], { cwd: ro.cwd, env: ro.env, ok: [0, 1] })).stdout.toString().split('\0')
     const hooks = new Set<string>(), filters = new Set<string>(), lfs = new Set<string>()
     const own: [string, string, string][] = []
-    let update = false, extension = false, moves = false
+    let update = false, file = false, extension = false, moves = false
     for (let i = 0; i + 1 < all.length; i += 2) {
       const [name = '', ...rest] = all[i + 1]!.split('\n')
       const value = rest.join('\n'), k = name.toLowerCase()
       const filter = /^filter\.(.*)\.(?:clean|smudge|process)$/s.exec(name)?.[1]
       if (filter !== undefined && LFS.test(value)) lfs.add(filter)
+      file ||= /^(?:system|global)$/.test(all[i]!) && /^protocol\.(?:file\.)?allow$/.test(k)
       if (!/^(?:local|worktree)$/.test(all[i]!)) continue
       if (filter !== undefined && value && !LFS.test(value) && !GIT_CRYPT.test(value)) filters.add(filter)
       const hook = /^hook\.(.*)\.[^.]+$/s.exec(name)?.[1]
@@ -281,7 +283,7 @@ export function createGit(o: { bin: Bin | null; findGit?: () => Bin | null /* lo
     }
     if (extension) for (const n of lfs) filters.add(n)
     if ([...filters, ...hooks].some((n) => /[=\ufffd]/.test(n))) throw new GitError('untrusted') // -c cannot name it (\ufffd: bytes that are not UTF-8)
-    return { net: ownNet(own), own, update, moves, hooks: [...hooks].flatMap((n) => ['-c', `hook.${n}.enabled=false`]),
+    return { net: ownNet(own), own, update, file, moves, hooks: [...hooks].flatMap((n) => ['-c', `hook.${n}.enabled=false`]),
       filters: [...filters].flatMap((n) => ['clean=', 'smudge=', 'process=', 'required=false'].flatMap((v) => ['-c', `filter.${n}.${v}`])) }
   }
 

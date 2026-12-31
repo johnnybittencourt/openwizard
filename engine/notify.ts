@@ -75,10 +75,6 @@ export async function verifyPublicAddress(url: URL, timeoutMs = SEND_TIMEOUT_MS)
   return null
 }
 
-async function verifyAddress(url: URL): Promise<string | null> {
-  return verifyPublicAddress(url, SEND_TIMEOUT_MS)
-}
-
 /** Parses the JSON stored in routines.notify; null when absent or unreadable. */
 export function parseStoredNotify(raw: string | null | undefined): StoredNotify | null {
   if (!raw) return null
@@ -108,7 +104,7 @@ export async function deliverNotice(
   const problem = checkDestination(dest.target, dest.url)
   if (problem !== null) return { ok: false, detail: problem }
   const parsed = new URL(dest.url)
-  const addrProblem = await verifyAddress(parsed)
+  const addrProblem = await verifyPublicAddress(parsed, SEND_TIMEOUT_MS)
   if (addrProblem !== null) return { ok: false, detail: addrProblem }
   const timeout = AbortSignal.timeout(SEND_TIMEOUT_MS)
   const signal = closeSignal ? AbortSignal.any([timeout, closeSignal]) : timeout
