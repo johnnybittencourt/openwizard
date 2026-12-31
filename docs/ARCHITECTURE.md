@@ -1,164 +1,158 @@
-# Arquitetura
+# Architecture
 
-Estado da etapa E3 (trabalho à vista) sobre a E2 (chat do dia a dia), a E1 (motor que não perde nada) e a E0 (fundação). Cada etapa seguinte acrescenta o que traz de volta.
+This page is for people who want to change OpenWizard. It explains how the parts fit together and which rules are easy to break by accident. It does not list every file: the code does that better.
 
-## Pastas
+OpenWizard has no model of its own. It runs the AI command line tools you already have (or calls an API), keeps the conversation, and shows the work. Everything runs on your computer or on a server you own.
 
-| Pasta | O quê |
-|---|---|
-| `engine/` | Motor em Node (TypeScript, ESM). Módulos nas seções [Motor do E1](#motor-do-e1) e [Motor do E3](#motor-do-e3). `engine/testbin/` guarda o `gh` falso dos testes. |
-| `engine/providers/` | Adaptadores das CLIs (`claude.ts`, `codex.ts` + `codex-protocol.ts` gerado, `opencode.ts`, `acp.ts` para Gemini, `openai.ts`, `jsonrpc.ts` comum), registro (`index.ts`) e o provedor falso: `recording.ts` (formato das gravações e limpeza de dados pessoais), `fake-cli.ts` (finge ser a CLI por stdio), `fake-http.ts` (finge ser o servidor HTTP da CLI), `recordings/` (gravações reais, já limpas). |
-| `engine/fixtures/` | Bancos e eventos antigos que a versão nova precisa ler (só se acrescenta): `schema-v1.sql`, `schema-v2.sql` (banco do E1), `schema-v3.sql` (banco do E2), `events-v2.jsonl`, `events-v3.jsonl`. |
-| `shared/` | O que motor e interface usam: `brand.json` (identidade), `i18n/` (catálogo pt-BR/en; textos do E2 em `i18n/e2/` e do E3 em `i18n/e3/`, um arquivo por parte; uma chave nunca aparece em dois arquivos), `views.ts` (tudo o que a API e o SSE mostram: visões, estados, eventos, limites) e `chat/` (lógica pura do chat). Nada em `shared/` usa tipos do Node. |
-| `ui/` | Interface em React + Vite. `src/prefs.ts` (tema, idioma, movimento), `src/theme.css` (tokens por papel), `src/shell.css` (layout), `public/fonts/` (Inter). |
-| `desktop/` | Casca Electron em CommonJS: `main.cjs` (janela), `engine.cjs` (motor como processo filho), `access.cjs` (quem pode usar cada parte da ponte), `preload.cjs` (ponte mínima), `launch.cjs` (`npm run desktop`). |
-| `tests/` | Testes que não moram ao lado do código e os passeios da interface (`tests/ui/smoke.cjs`, `smoke-e2.cjs`, `smoke-e3.cjs`). |
-| `scripts/record-cli.mjs`, `scripts/record/` | Grava uma sessão real de uma CLI para o provedor falso, com os argumentos de produção importados de `dist/`. |
-| `scripts/live-e2.mjs`, `scripts/live-e3.mjs` | Provas ao vivo opcionais no login da pessoa, com trava de gasto ([TESTING](TESTING.md)). |
-| `scripts/codex-types.mjs` | Gera `engine/providers/codex-protocol.ts` a partir do `codex app-server generate-ts`. |
+## The pieces
 
-`tsconfig.json` compila `engine/`, `shared/` e `tests/*.ts` para `dist/`; `vite build` gera `dist/ui`.
-
-## Motor
-
-- Escuta só em `127.0.0.1` (`OPENWIZARD_PORT`, padrão 4420; `0` = porta livre) e imprime uma linha `listening http://127.0.0.1:<porta>` quando está pronto.
-- `GET /api/health` devolve `{ "ok": true, "version": "<versão>" }`. O resto é a interface de `dist/ui`, com volta para `index.html` em caminhos sem extensão.
-- Recusa `Host` diferente de `127.0.0.1:<porta>` ou `localhost:<porta>` (DNS rebinding) e manda CSP restrita (`default-src 'self'`).
-- SQLite em WAL com `user_version` como versão do esquema. Migrações só acrescentam; a abertura é segura com dois processos na mesma pasta (o app e um `npm start`).
-
-## Motor do E1
-
-Os agentes rodam nas CLIs da própria pessoa (Claude, Codex, opencode, Gemini por ACP, qualquer servidor OpenAI-compatível). O motor é dono do estado; as CLIs só recebem uma mensagem por vez e emitem eventos.
-
-```
-UI ──POST /api/commands──▶ store.command ─┐            ┌─▶ SSE (/api/events lê a tabela events após cada commit)
-                                          ├─ 1 tx ─────┤
-CLI ──evento──▶ runtime ──Facts──▶ store ─┘            └─▶ onCommit: pump() (agenda) + worker (efeitos)
-                    ▲                                                    │
-                    └──────── adaptador (open/send/interrupt/answer) ◀───┘
+```text
+ desktop/  Electron shell: window, updates, built-in browser
+    | starts as a child process (stdin + IPC)
+    v
+ engine/   Node process: HTTP API, SQLite, queue, AI processes
+    ^  |                          |
+    |  | commands (POST)          | stdio, HTTP
+    |  | events (SSE)             v
+ ui/       React app           AI tools and APIs
 ```
 
-| Módulo | Faz |
+- **`engine/`** is the product. It owns the database, decides what runs, starts the AIs and serves both the API and the built UI. It does not need the desktop app: `openwizard serve` (`engine/cli.ts`) runs the same engine on a server. `engine/engine.ts` wires the parts together.
+- **`ui/`** is a React app that talks to the engine only over HTTP. It imports nothing from `engine/`. The same UI runs in the desktop window, in a browser and on a paired phone.
+- **`desktop/`** is a thin Electron shell in CommonJS. It finds a port, creates a random token, starts the engine and opens a window on it. It also holds what a web page cannot do: updates, the system keychain and the built-in browser.
+- **`shared/`** is code used by both sides: the wire types (`shared/views.ts`), the translations, the settings definitions and pure chat logic. It must run in a browser, so it cannot import Node modules, `engine/` or `ui/`.
+- **`relay/`** connects two computers that cannot reach each other directly. It passes encrypted frames and cannot read them. `worker.js` is a Cloudflare Worker you deploy yourself; `dev.ts` speaks the same protocol for tests and for sharing on a local network. The project does not host a relay. See the [relay guide](../relay/README.md).
+
+`tsc` compiles the engine, the shared code and the tests to `dist/`. Vite builds the UI to `dist/ui`.
+
+## How a message travels
+
+1. **The UI sends a command.** The composer posts `{ id, type: 'message.send', payload }` to `/api/commands`. The UI creates the id, so it can safely send the same command again after a dropped connection.
+2. **The store commits it.** `engine/store.ts` validates the command and, in one SQLite transaction, writes the message, its delivery (the queue entry), the events and a receipt. The same id with the same content returns the same receipt. A refusal is a receipt too.
+3. **The scheduler picks it.** After the commit, `engine/scheduler.ts` looks at each **lane**, which is one agent in one conversation. A lane runs one turn at a time. The scheduler also knows about usage limits, fallbacks and messages on hold. When a delivery can run, it writes an **effect**: a database row that says "start this turn".
+4. **The runtime runs the effect.** `engine/runtime.ts` opens or resumes the AI session, takes a restore point of the folder and builds the input. A resumed session gets only what it has not seen. A new one also gets the most recent messages, whole, up to a size limit (`engine/handoff.ts`). The runtime records the send **before** it writes to the AI.
+5. **The adapter translates.** Each AI has an adapter in `engine/providers/` that turns its own protocol into the same small set of `ProviderEvent`s: text, tool, request, usage, end and so on.
+6. **The runtime stores what came back.** Each event becomes a database fact and an engine event. Text is grouped for a moment before it is stored, and secrets are removed from it.
+7. **The UI hears it.** `/api/events` is a server-sent event stream that reads the events table, so live events and a replay after a reconnect come from the same place. A pure reducer (`shared/chat/reduce.ts`) applies them. Text is drawn at most once per animation frame.
+
+When the UI opens a conversation it loads a snapshot and keeps the events that arrive meanwhile. The reducer skips those the snapshot already includes. If the UI is too far behind, the stream sends `reset` and the UI loads everything again.
+
+**Approvals** follow the same path. An AI asks for permission, the engine stores an `attention` row, the UI shows a card, and the answer comes back as a command.
+
+**Messages sent while an AI is working** can wait in the queue or steer the current turn. What steering means depends on the AI: some take new input in the middle of a turn, some only while a tool is running, and for the rest the engine stops the turn and starts another with the new message.
+
+### When something breaks
+
+The hard question is whether a message reached the AI, because sending it twice can repeat real work. The record written in step 4 answers it (`engine/recovery.ts`):
+
+| What the engine knows | What it does |
 |---|---|
-| `model.ts` | Contrato: tipos de linhas, comandos, recibos, `Facts`, adaptador, tempos (`MS`), failpoints; reexporta `shared/views.ts` (visões, eventos, `MAX`). |
-| `db.ts` | Migrações (só acrescentam), `synchronous=FULL`, `tx()` com ouvintes `onCommit`, `decodeEvent` (eventos antigos sempre legíveis). |
-| `engine.ts` | Liga tudo: banco → lease → `recover()` → reaper → worker e `tick` de 1 s. `close()` e `abandon()`. |
-| `store.ts` | Cada comando e cada fato em uma transação (projeções + eventos + recibo + efeitos); leituras `/api/state`, snapshot e uso. |
-| `scheduler.ts` | `pump()`: pessoa primeiro, uma vez por conversa, vagas por agente, descansos, esperas e lotes. |
-| `runtime.ts` | Sessões vivas, worker de efeitos (um por conversa, até 8), agregação de texto (100 ms / 8 KiB), vigia de silêncio (aviso em 90 s, `turn.quiet`), prazos, expiração de pedidos, fechar ocioso, chip de compactar. |
-| `recovery.ts` | Lease (um motor por pasta de dados), `recover()` no boot e `onLost()`: a única leitura de "o processo sumiu sem fim". |
-| `handoff.ts`, `failure.ts`, `usage.ts` | Funções puras: passagem de contexto orçada, classificação de falhas e descansos, linha de uso e preço (`shared/prices.json`). |
-| `procs.ts`, `reaper.ts`, `redact.ts` | Achar CLIs e versões, ambiente limpo, spawn sem shell, matar árvore; o reaper; apagar segredos (`redact` nos dados, `forLog` em todo log, `hidePaths` no que outra pessoa lê). |
-| `secretFile.ts` | Nossos segredos em repouso (tokens de conectores, chaves coladas, links em compartilhamentos alheios): só do dono, atômicos e lacrados (AES-256-GCM) com a chave que o app desktop guarda no chaveiro do sistema. |
-| `api.ts`, `server.ts`, `main.ts` | HTTP em `127.0.0.1` (guarda de Host e Origin), SSE, busca, desligar limpo por SIGINT/SIGTERM ou fim do stdin. |
-| `attachments.ts` | Upload em stream (tamanho, hash, parcial apagado), download sempre como anexo, lista, limpeza de 7 dias no boot. |
-| `invariants.ts`, `testkit.ts` | Invariantes conferidos após cada passo dos testes; motor de teste com CLIs falsas, oráculo INLOG e quedas simuladas. |
+| The message was never sent | Puts it back in the queue |
+| It was sent, but the AI never confirmed | Marks it uncertain and lets the person decide |
+| The AI confirmed it | Continues the same session, within a retry limit |
+| It was confirmed, but the session cannot be resumed | Repeats it at most once, and never if the turn already acted on something |
 
-**Uma entrega, do envio à resposta.**
-1. `message.send` grava a mensagem e a entrega (`queued`) numa transação; `pump()` a move para `starting` com um efeito `startTurn`.
-2. O worker reivindica o efeito (`claimStart`: turno `starting`, sessão, entrada orçada), abre ou reaproveita a CLI, grava `sends` (`markSent`) e escreve. A confirmação da CLI deixa turno e entrega `running`.
-3. Texto chega agregado; ferramentas marcam o turno como "agiu"; pedidos de aprovação viram atenção pendente (esperam 24 h; as de dentro de uma ferramenta do app, 60 min).
-4. Só o fim do provedor ou o vigia terminam o turno. Falha sem ter agido volta à fila, troca de provedor ou espera o descanso; turno que agiu nunca roda em outro modelo.
+The same rules apply when an AI process dies and when the engine starts after a crash. A separate small process (the reaper) ends the AI processes if the engine disappears. Only one engine can use a data folder at a time.
 
-**Quedas.** Desligar limpo não grava fatos: turnos ativos ficam ativos e o próximo boot decide (ADR-036). O processo sumido sem fim passa pela mesma `onLost`. Um segundo motor na mesma pasta é recusado com a mensagem de `OPENWIZARD_HOME`.
+## AI adapters
 
-**API (E1).** Toda rota `/api/*` exige `Authorization: Bearer <token>` do lançamento (ADR-039), senão 401. `POST /api/commands` (`{id, type, payload}` → `{receipt, replayed}`; 409 id reaproveitado, 400 comando inválido, 503 desligando), `GET /api/state`, `GET /api/conversations/:id?before=`, `GET /api/usage?days&tzOffsetMin`, `GET /api/events?conversation=` (SSE com `Last-Event-ID`; `event: reset` quando atrasado demais).
+The registry is `engine/providers/index.ts`.
 
-## Motor do E2
+- **Own adapter:** Claude Code, Codex, OpenCode, and any API compatible with OpenAI's.
+- **Shared adapter (`acp.ts`), over the Agent Client Protocol:** Gemini, Cursor, Copilot, Grok, Kiro, Antigravity, Qwen, Goose, Auggie and Droid.
 
-- **Apagar e limpar** (ADR-040): `message.delete`, `conversation.clear` e `message.restore` mexem só em `messages.deleted_batch`; toda leitura esconde o lote. Limpar grava `cleared_at`; o próximo envio aposenta as sessões abertas (`cleared`), e desfazer antes disso mantém a sessão.
-- **Anexos** (ADR-041): `<dados>/attachments/<conversa>/<id>/<nome>`. `message.send {attachments}` liga quantos forem da mesma conversa, sem limite de total; o agente recebe os caminhos no fim do texto (`handoff.ts`, chave `agent.attachments`) e a pasta em `OpenOpts.attachDir`.
-- **Ferramentas** (ADR-042): `Facts.tool` grava `tool_calls` (verbo, alvo e estatísticas por `shared/chat/tools.ts`; entrada e saída redigidas, 8 KiB); fim do turno marca as abertas como `cut`. `tool.changed` leva só a visão.
-- **Projetos** (ADR-043): `project.create` liga a conversa à pasta dela ou abre uma pasta que já existe; `conversation.create {projectId}` trabalha na pasta do projeto.
-- **Lidas:** `conversation.read {n}` só avança `read_n`. Não lidas = respostas de agente em texto, visíveis, com `n > read_n` (`countsAsUnread` em `shared/views.ts`, o mesmo critério em SQL).
-- **Snapshot:** mensagens visíveis com anexos (a da pessoa diz o primeiro turno que a levou, `deliveredIn` de `deliveries.first_turn_id`: ela aparece logo antes dele, e uma repetição ou outro provedor fica depois), `turns` (um resumo por turno da página: âncora, contagens por verbo, falhas, recusas, `lastTextAt`, arquivos mudados), `tools` só de turnos ativos ou com falha, perguntas pendentes e as fechadas da página, `project`; a fila inclui entregas que falharam sem agir e não foram reenviadas.
-- **Eventos novos:** `message.deleted`, `message.restored`, `project.changed`; visões antigas ganham os campos novos por upcaster em `db.ts`.
+Each adapter declares its **capabilities** (`caps`): whether it can resume, steer, ask for approval, plan and more. Use these to decide behavior instead of checking the AI's name. `caps.verified` is true only for adapters checked against the real tool. Keep it honest: today only Claude Code, Codex, OpenCode, Gemini and Antigravity are.
 
-**API (E2).** `POST /api/attachments?conversation=&name=[&draft=1]` (binário; 411 sem tamanho, 413 acima de 500 MiB por arquivo ou 30 MiB por imagem, antes de ler), `GET /api/attachments/:id`, `GET /api/conversations/:id/attachments`, `GET /api/conversations/:id/search?q=&lang=` (texto como aparece, sem acento nem caixa, `shared/chat/find.ts`; até 1.000 ocorrências), `GET /api/turns/:id` (ferramentas e perguntas), `GET /api/turns/:id/tools/:toolId` (entrada e saída).
+An adapter only translates. Queueing, retries, storage and permissions belong to the engine.
 
+The app also gives the AIs its own tools (read a file open in the panel, use the built-in browser, delegate a task) through an MCP server in the engine. Those tools call the same local API, with a token that belongs to that agent in that conversation.
 
-## Motor do E3
+## Where data lives
 
-Trabalho à vista: guiar e enfileirar, pontos de volta por turno, voltar conversa e arquivos, Git do chat. Esquema 4 (uma migração nova; `engine/fixtures/schema-v3.sql` é o banco do E2 que a versão nova abre).
+There are two folders by default:
 
-| Módulo | Faz |
+| Folder | Contents |
 |---|---|
-| `store.ts` (`route()`) | Decide cada envio com o agente ocupado: fila, guiar nativo ou reiniciar (abaixo). Comandos novos da fila, da volta, da bifurcação e do worktree. |
-| `scheduler.ts` | `pump()` com a ordem da fila (`front DESC, pos, rowid`), lotes só com o mesmo modo plano, linha em edição segura a fila, pasta em volta segura outras conversas que se sobrepõem. |
-| `gitexec.ts` | O único jeito de rodar git: `createGit()` (sem shell, reaper, prazos, ambiente limpo, hooks desligados, caminhos literais), `repoOf()` (repositório ou repositório-sombra), travas por chave, `drain()` e `killAll()`. |
-| `checkpoint.ts` | Fotos da pasta antes e depois de cada turno e depois de ferramentas que mexem para fora (ADR-045). |
-| `diff.ts` | Rotas de diff por turno, ferramenta, conversa e não commitado; patch por arquivo; prévia de arquivo. |
-| `rewind.ts` | Prévia e execução de "Editar a partir daqui" com arquivos, desfazer, escrita byte a byte (ADR-046). |
-| `git.ts` | Estado do Git da conversa, commit, push, PR pelo `gh` (ADR-047). |
-| `worktree.ts` | Cria o worktree de uma conversa nova (ADR-048). |
-| `actions.ts` | Scripts do `package.json` rodados pelo gerenciador do lockfile, sem PTY (ADR-049). |
-| `gitkit.ts`, `testbin/fake-gh.mjs` | Testes: repositórios temporários com Git isolado, origem nua local, comparação do estado do Git antes e depois; o `gh` falso. |
-| `shared/chat/gitaction.ts`, `shared/chat/diff.ts` | Puros: o próximo passo do Git (13 linhas, a primeira que bate) e o parse do patch, dobras, árvore de arquivos e o texto dos comentários de linha. |
+| Data folder: `%LOCALAPPDATA%\openwizard-next` on Windows, `~/Library/Application Support/openwizard-next` on macOS, `$XDG_DATA_HOME/openwizard-next` or `~/.local/share/openwizard-next` on Linux | `engine.db`, attachments, restore points for folders without Git, indexes, keys and connector secrets, the desktop shell's profile |
+| `~/openwizard-next` | Folders of chats without a project, notes, worktrees, extra AI accounts |
 
-**Roteamento de um envio com o agente ocupado** (`route()`, ADR-044). A interface manda `message.send {mode}`: `steer` (Enter) ou `queue` (Ctrl/Cmd+Enter; o ajuste "Enter durante o trabalho" troca as teclas).
-1. `queue`, ou o turno ativo não está `running`, não foi confirmado ou é de compactação → fica na fila (`pos = agora`).
-2. Anexos, nota, ou modo plano diferente do turno → reinicia.
-3. Provedor `native` (Codex), ou `tool` (Claude) com ferramenta aberta e nenhuma atenção pendente no turno → entrega `starting` + efeito de guiar no mesmo turno.
-4. Senão → reinicia: a entrega vai para a frente da fila e o turno é interrompido com o motivo `steered`.
+Setting `OPENWIZARD_HOME` puts both in one folder. Always set it during development.
 
-Se a CLI recusa ou descarta a linha (`steerRefused`), a entrega volta para a frente, presa como `steer_failed` (ou `stopped`, se a pessoa pediu para parar).
+- **`engine.db`** is SQLite and the source of truth for conversations. Tables hold the current state; the `events` table feeds the UI.
+- **Notes** are Markdown files, and the files are the source of truth. The SQLite files next to them are indexes and history.
+- **Project chats** run in the project's own folder, or in a worktree if you choose one.
+- **Restore points** are Git commits under the hidden ref `refs/openwizard/cp/<conversation>`. They use a temporary index, so your branch, staging area and history stay as they were. Likely secrets that Git does not track yet and very large files are left out. If a restore point is too slow or fails, the turn runs without it.
+- **AI logins** stay with each AI's own tool.
+- **Settings** of the engine are in the database. Preferences of one device, such as the theme, are in that browser's local storage.
 
-**Fila.** As entregas são a fila; `pos REAL` dá a ordem (mover = ponto médio entre vizinhas, renumera abaixo de 1e-6). Editar prende a linha (`editing`, 10 min) e **segura a fila da conversa** até salvar, cancelar ou expirar. Apagar esconde a mensagem e cancela a entrega; Desfazer (`delivery.restore`) recria na mesma posição e no mesmo modo. Parar segura a fila até a próxima mensagem da pessoa (E1) ou até **Retomar fila** (`queue.resume`). A ordem da fila é a do pedido que chega à CLI (`claimStart` ordena por `pos`) e sobrevive a reinício.
+Backups leave secrets out. Restoring one never gives access back to a person or device that was removed.
 
-**Pontos de volta** (`checkpoint.ts`). Antes de cada turno (5 s de espera depois de pegar a trava), no fim dele e, agrupado, depois de ferramentas que mexem para fora. Cada foto: índice real copiado para um índice temporário, `add -A` com filtros, `write-tree`, `commit-tree` com identidade própria, `update-ref refs/openwizard/cp/<conversa>`. Bytes que diferem da forma limpa do Git ficam em `cp_raw`. Pasta sem Git usa um repositório nu em `<dados>/checkpoints/`. O fim do turno grava `turn_files` (o que o turno mudou) e os totais; no boot, uma foto `pending` sem envio vira `ok` com `after = before`, as outras `skipped/late`. Nenhuma foto falha um turno.
+## Security boundaries
 
-**Volta** (`rewind.ts`). `conversation.rewind {files:false}` esconde as mensagens desde a escolhida numa transação. Com arquivos, o comando grava a linha `checking` e o executor (uma conversa por vez, com a trava da pasta) faz: conferências (nada escrito) → foto de segurança → escreve só os caminhos dos turnos desfeitos com os bytes exatos (temporário + `rename`, apagar só arquivo ou link) → confere byte a byte → `rewindDone` (esconde, `cleared_at`, aviso `rewound`). Falha volta a partir da foto de segurança. `rewind.undo` recusa como a volta (`busy`, `rewinding`, `busy_folder`; fila esperando não impede), confere que cada arquivo é o que a volta escreveu, o que ia escrever ou a foto de segurança, e restaura a foto de segurança. No boot: `checking` vira `refused {interrupted}`, `restoring` e `undoing` continuam. Failpoints `cp.after_backup`, `rewind.mid_restore`, `rewind.before_done`.
+The engine can run commands on your computer, so every request must prove who sent it. There are four kinds of caller:
 
-**Executor do Git** (`gitexec.ts`). Toda chamada: `-c core.hooksPath=<dados>/empty-hooks -c core.fsmonitor=false -c gc.auto=0 -c core.longpaths=true -c core.quotepath=off --no-optional-locks`, saída `-z`, prazo e limite de bytes, ambiente sem `GIT_*` herdado (menos SSH, askpass e config global/sistema), `GIT_TERMINAL_PROMPT=0`, `GIT_LITERAL_PATHSPECS=1`, `LC_ALL=C`. Erros: `missing`, `timeout`, `untrusted`, `failed`. Travas: `cp:<common dir>` (fotos) e `root:<pasta>` (ações do Git e volta). O `idle()` do motor espera `drain()`; fechar chama `killAll()` e para as ações do projeto.
+| Caller | How it is identified | What it can do |
+|---|---|---|
+| Owner's app | Random token, new at each start of the desktop app | Everything |
+| Owner's paired device | Cookie, plus a header on every write | Almost everything; a few actions need the owner's own app |
+| Agent (the app's tools) | Token tied to one conversation and one agent | Only the routes listed in `engine/agentGate.ts` |
+| Guest | Their own session for one shared project | Only what the share allows: view, chat, team, run |
 
-**Bifurcar** (`conversation.fork`): copia as mensagens visíveis até a escolhida (respostas com `turn_id = fork:<nova>:<antiga>`, arquivos dos anexos copiados), mesma pasta, agente, projeto e worktree; aviso `forked`. O primeiro envio leva a passagem de contexto orçada.
+By default the engine listens only on `127.0.0.1`. `openwizard serve` can listen on other addresses, and then you should put HTTPS in front of it ([server guide](user/remote-server.md)). The engine also refuses unknown `Host` names and requests from other sites.
 
-**Perguntas e plano.** Atenção `kind='question'` com `detail.questions` normalizado; `attention.answer {answers, attachments}` confere as respostas (ADR-051). `message.send {plan}` grava o modo na entrega e no turno; o Claude reabre com `--permission-mode plan` e o adaptador responde `ExitPlanMode` (ADR-050). Tarefas do agente (`turns.todos`, até 50) vêm do evento `todos` do provedor.
+A few routes have no normal session because they do their own check: pairing, joining a share, links between shared computers, webhooks and the connector sign-in return.
 
-**Eventos novos:** `message.edited`, `checkpoint.changed`, `rewind.changed`, `action.changed` (só início e fim). Mudaram: `turn.changed` (+plan, todos), `delivery.changed` (+mode, pos, plan), `conversation.changed` (+worktree), `attention.changed` (+questions, answers), `message.deleted` (+fromN). Não há evento do Git: a interface relê o estado ao focar (10 s no mínimo entre leituras), em `checkpoint.changed` e depois das próprias ações.
+**Sharing** covers one project, not the whole app. What a guest receives is filtered in `engine/shareApi.ts`: no local paths, costs or settings. If a guest without the `run` permission writes to one of the owner's AIs, the message waits for the owner. When a guest starts a turn, the AI must ask before acting, the owner answers, and the owner's connectors are not available.
 
-**API (E3).** Todas atrás das mesmas guardas (Bearer, Host, Origin); POST com JSON de até 64 KiB.
+A guest can also **lend an AI**. It runs on the guest's computer with the guest's login and only sends its answer back. It gets no tools.
 
-| Rota | Faz |
+**Through the relay**, both computers connect outwards and encrypt everything between them. The host then replays each request to its own engine as that guest, so the same checks apply. The relay is transport, not a permission system.
+
+**In the desktop app**, every window is sandboxed. `desktop/access.cjs` lists which page (local, paired server or shared project) may call each shell function. A channel that is not listed cannot be registered.
+
+Two limits to know: other programs running as the same user are outside this protection, and on a server without a system keychain, stored secrets rely on file permissions. To report a problem, see [SECURITY.md](../SECURITY.md).
+
+## Rules that are easy to break
+
+**Engine**
+- A database transaction is synchronous and cannot be nested. Never wait for a process or the network inside one. Write an effect and let the runtime do the work.
+- Do not write to an AI before the send is recorded, and do not send again when you are not sure it arrived.
+- An AI process that exits did not necessarily finish its turn. Only an `end` event says so.
+- Migrations are only added at the end, never edited. The same goes for the saved databases in `engine/fixtures`, which prove that old data still opens.
+- If the shape of a stored event changes, old events need an upcaster in `engine/db.ts`.
+- Run Git through `engine/gitexec.ts`. A repository can name programs for Git to run; this is where hooks are turned off and unknown filters are blocked.
+- Start AI tools with the cleaned environment from `engine/procs.ts`. It removes provider API keys on purpose, so the subscription login is used.
+
+**Access**
+- New routes are closed to agents and guests until you open them. That is intended. Decide for each caller, and test the refusal.
+- New event types also reach the guest filter. Check what they reveal.
+- A change to the relay's limits or protocol must be made in both `relay/worker.js` and `shared/relay.ts`.
+
+**UI**
+- Text arrives many times per second. `useConv` redraws on every piece; use `useConvMeta` or `useStore` when you do not need the messages.
+- Every visible text exists in Portuguese and English in `shared/i18n`, including text the engine writes. Portuguese is the source and the types require the English one.
+- The app's name and links come from `shared/brand.json`.
+- A new setting must be read somewhere. A test fails if it is not.
+
+## Where to start
+
+You need Node.js 24 or newer.
+
+```bash
+npm ci --ignore-scripts
+OPENWIZARD_HOME=./.openwizard-dev npm run dev
+```
+
+This starts the engine and the UI with reload. Open the address with `#token=` that it prints. The example is for a POSIX shell; in others, set the variable first. For the desktop shell, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+To learn the code, follow one message: `ui/src/store.ts`, `engine/store.ts`, `engine/scheduler.ts`, `engine/runtime.ts`, then one adapter. The types they share are in `engine/model.ts` and `shared/views.ts`.
+
+| You want to | Start at |
 |---|---|
-| `GET /api/conversations/:id/diff?scope=turn\|tool\|conversation\|uncommitted&turn=&tool=` | Arquivos mudados (`DiffView`): status, linhas, blob, `notTracked` (grandes, com cara de segredo, ignorados pelo Git), `unavailable` com o motivo. |
-| `GET /api/conversations/:id/diff/file?...&path=&full=1&ws=1` | Patch unificado de um arquivo (`PatchView`, corta em 1 MiB, 4 MiB com `full`); `ETag` pelos dois commits, 304 com `If-None-Match`. |
-| `GET /api/conversations/:id/file?path=` | Prévia (`FileView`): caminho real dentro da pasta, até 1 MiB, binário recusado; `rev` = hash do conteúdo. |
-| `POST /api/conversations/:id/file` | Salvar do editor `{ path, text, rev, force? }`: só arquivo de texto que já existe dentro da pasta, nunca segredo; 409 `conflict` se mudou no disco desde `rev`. |
-| `GET /api/conversations/:id/rewind?messageId=` | Prévia da volta (`RewindPreview`): arquivos, não acompanhados, bloqueios. Não escreve nada (nem objetos). |
-| `GET /api/conversations/:id/git[?files=1]` | `GitView` (ramo, remoto, à frente/atrás, LFS, `gh`, PR, ocupado); com `files=1`, cada caminho não commitado e se esta conversa o mudou. |
-| `POST /api/conversations/:id/git/commit {paths, message}` | Commit só dos caminhos marcados (`--pathspec-from-file`, NUL). Erros `bad_path`, `busy_agent`, `git_busy`, `in_progress`, `no_identity`, `signing`. |
-| `POST /api/conversations/:id/git/push {confirmDefault?}` | Push (ou `push -u origin HEAD`); `confirm_default` no ramo principal sem confirmar, `lfs` recusado; erros classificados pelo próprio Git. |
-| `POST /api/conversations/:id/git/pr` | PR existente ou `gh pr create --fill --repo <dono/nome> --head <ramo>`; com `{ title, body?, base?, draft? }` (formulário do painel) usa esses campos, e numa origem GitLab conectada roda `glab mr create`. |
-| `POST /api/conversations/:id/git/pr-draft` | O que o formulário abre: serviço, ramo, ramos de destino e o padrão; com `{ ai: true }`, título e descrição escritos pelo modelo do controle de versão. |
-| `GET /api/projects/:id/git` | `{repo, branch, head7, unborn}` para o "Onde roda" do rascunho. |
-| `POST /api/worktrees {projectId, conversationId, text}` | Cria (ou devolve, se já existe) o worktree: `{cwd, branch, base, deps}`; `no_commits` sem commit. |
-| `GET /api/conversations/:id/actions` | Scripts e `install` com o estado de cada um (`ActionView`). |
-| `POST /api/conversations/:id/actions/:name/run`, `.../stop` | Roda ou para uma ação (até 4 por conversa). |
-| `GET /api/conversations/:id/actions/:name/output?after=` | Saída redigida do anel de 64 KiB: `{text, next}`. |
+| Change a screen | `ui/src/`, with its texts in `shared/i18n/` |
+| Add an action | The `Command` type in `engine/model.ts`, then its validation and handler in `engine/store.ts` |
+| Add something the UI must hear about | The event types in `shared/views.ts`, then the reducer |
+| Add or fix an AI | `engine/providers/`, with a recording of the real tool |
+| Give the AIs a new tool | `engine/agentTools.ts` and `engine/mcpTools.ts`, then `engine/agentGate.ts` |
 
-Comandos novos em `POST /api/commands`: `delivery.edit`, `delivery.move`, `delivery.steer`, `delivery.restore`, `queue.resume`, `conversation.rewind`, `rewind.undo`, `conversation.fork`; mudaram `message.send` (+`mode`, `plan`), `delivery.cancel` (+`batchId`), `delivery.resend` (copia o plano), `attention.answer` (+`answers`, `attachments`), `conversation.create` (+`worktree`), `settings.update` (+`worktreePrefix`). `turn.rewind` continua recusado.
-
-## Interface
-
-- Rotas por `location.hash`: `#/` (shell), `#/configuracoes/<aba>` (8 páginas com abas; a lista, as seções de cada aba e os endereços antigos ficam em `shared/settingsDefs.ts`; `rotinas` abre `#/rotinas`).
-- E1: faixas calmas (versão da CLI não testada, turnos cortados no reinício), linha de descanso com "Voltar agora" e a lista de provedores, tudo lido de `/api/state` e atualizado pelo SSE.
-- `<html>` leva `lang`, `data-theme` (tema resolvido), `data-theme-source` (a escolha) e `data-motion`. As escolhas ficam no `localStorage` (`openwizard.theme`, `.lang`, `.motion`) e mudam sem recarregar; "Sistema" segue o sistema ao vivo.
-- Tokens por papel de cor nos dois temas (`tests/theme.test.ts` confere contraste e nomes).
-- E3, no composer (de baixo para cima): a caixa (Enter guia, Ctrl/Cmd+Enter enfileira com o agente ocupado; Parar com a caixa vazia; chip Plano; "Onde roda" no rascunho de projeto Git; chips de comentário), o painel de perguntas, a bandeja da fila e a faixa de atividade (tarefas, subagentes, comandos, ações). Na linha do tempo: bolha "Guiou", linha de reinício, "Editar a partir daqui", "Bifurcar daqui", cartão do plano, cartão do worktree e a linha "Você voltou a conversa aqui". No painel: abas Mudanças (escopo, árvore, unificado ou lado a lado, revisado, comentário na linha, prévia do arquivo) e Terminal (saída das ações do projeto); "+" lista as abas. No cabeçalho: chip do Git e o botão do próximo passo, com o motivo quando não dá.
-- Larguras: até 900 px só a conversa estreita (Mudanças fica ao lado até 600 px, no máximo metade da área; abaixo disso abre por cima, com "← Conversa"); abaixo de 600 px o trilho some e Configurações vai para o topo da lateral; até 480 px as colunas laterais abrem por cima do conteúdo (fecham no X, no Esc ou fora delas).
-
-## Desktop
-
-- A janela abre na hora, no último tema escolhido; o motor sobe como filho (o próprio Electron em modo Node) e a página carrega quando ele responde. Se o motor não sobe, a janela mostra o motivo e "Tentar de novo".
-- O motor usa sempre a mesma porta, guardada em `<dados>/electron/port`: a origem da página não muda e as escolhas no `localStorage` continuam. Se a porta estiver ocupada, pega outra e guarda.
-- O desktop segura o stdin do motor: fechar o app fecha o stdin e o motor desliga limpo; depois de 5 s, a árvore é morta.
-- `window.desktop` (`preload.cjs`) é a única ponte; `access.cjs` diz quem pode chamar cada canal. A barra de título segue o tema da página.
-- Toda sessão nasce sem permissões do navegador (câmera, microfone, abrir outro programa…): só copiar e tela cheia (`session-created` em `main.cjs`); a do próprio app, só copiar e mostrar avisos (notificações).
-- Quem pode chamar cada canal da ponte está em `desktop/access.cjs` (página local, servidor pareado, máquina de outra pessoa). Canal fora da lista não registra.
-
-## Provedor falso
-
-Cada gravação é um JSONL: cabeçalho (CLI, versão, modelo, argumentos, cenário), eventos em ordem e a saída. `fake-cli.ts` toca a gravação: escreve o que a CLI escreveu, espera cada linha de entrada e confere o formato, e troca os ids escolhidos pelo cliente pelos que chegaram. Gravações HTTP sobem um servidor com senha que responde o que foi gravado e transmite os eventos SSE.
-
-A limpeza (`sanitize`) tira caminhos da pasta pessoal, usuário, máquina, e-mails, tokens, dados de conta, plano e cota, servidores MCP, plugins e ajustes do dono. `leaks()` falha o teste se uma gravação ainda tiver algo que a limpeza mudaria.
+Tests do not call real AIs. Fake tools replay recorded sessions, and the test kit can stop the engine at exact points to check recovery. Add a test that fails without your change. [TESTING.md](TESTING.md) explains the suites, and [DECISIONS.md](DECISIONS.md) keeps the reasons behind older choices (both in Portuguese).

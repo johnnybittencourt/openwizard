@@ -13,13 +13,14 @@ const { forLog } = require('../dist/engine/redact.js')
 const { lostFiles, mayWrite, readKept, setAside, writeDurable } = require('../dist/engine/durable.js')
 const { format, resolveLang } = require('../dist/shared/i18n/index.js')
 const { resolvePackagingIdentity, resolvePackagingVariant } = require('../dist/shared/packaging.js')
-const { channelsFor, closeSession, envsFor, guardIpc, guestPartition, levelOf, may, PARTITION_OK, refusedAction } = require('./access.cjs')
-const { attachBrowserGuest, interruptBrowserGuest, mayOpenTab, runBrowserCdp } = require('./browserCdp.cjs')
+const { appMay, recording, ARM_MS, channelsFor, closeSession, envsFor, guardIpc, guestPartition, levelOf, may, PARTITION_OK, refusedAction } = require('./access.cjs')
+const { attachBrowserGuest, capturePage, interruptBrowserGuest, mayOpenTab, runBrowserCdp } = require('./browserCdp.cjs')
 const { askBeforeClose, restartDelay, startOnSavedPort, stopEngine } = require('./engine.cjs')
 const { shellEnv } = require('./shell-env.cjs')
 const { lookAt } = require('./look.cjs')
 const { chordToAccelerator, DEFAULT_SNAPSHOT_SHORTCUT, formatSnapShotFilename } = require('../dist/shared/snapshots.js')
 const { keepAwake } = require('./awake.cjs')
+const { folderPicker } = require('./pick-folder.cjs')
 
 const identity = resolvePackagingIdentity(brand, resolvePackagingVariant(process.env, pkg.openwizardVariant))
 
@@ -448,7 +449,7 @@ ipc.handle('desktop:browser-capture', async (e, id) => {
   const view = webContents.fromId(id)
   if (!view || view.hostWebContents !== e.sender) return null
   try {
-    return (await view.capturePage()).toDataURL()
+    return (await capturePage(view)).toDataURL()
   } catch {
     return null
   }
@@ -505,7 +506,7 @@ ipc.handle('desktop:browser-pip', async (e, id, on) => {
       pw.webContents.send('pip:frame', img.toJPEG(80).toString('base64'))
     })
     // The first frame now: a still page paints nothing until it changes.
-    const first = await guest.capturePage()
+    const first = await capturePage(guest)
     if (!pw.isDestroyed()) pw.webContents.send('pip:frame', first.toJPEG(80).toString('base64'))
     pw.showInactive()
     return true
@@ -519,7 +520,6 @@ ipc.handle('desktop:browser-pip', async (e, id, on) => {
 // The page asks for display media right after arming; the handler hands it exactly the armed guest, once, and only to
 // this window's own frame. Pages never capture on their own. The video is saved by the main process (Videos folder).
 let armed = null // { guest, frameId, at }
-const ARM_MS = 5_000
 const mediaSessions = new WeakSet()
 ipc.handle('desktop:browser-record-arm', (e, id) => {
   if (!Number.isInteger(id)) return false
@@ -602,7 +602,8 @@ function toFront() {
   win.focus()
 }
 ipc.on('desktop:to-front', toFront)
-ipc.handle('desktop:pick-folder', async () => (await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'] })).filePaths[0] ?? null)
+const pickFolder = folderPicker((options) => dialog.showOpenDialog(win, options), path.join(userData, 'last-folder'))
+ipc.handle('desktop:pick-folder', () => pickFolder())
 ipc.handle('desktop:awake-get', () => awake.state())
 ipc.on('desktop:awake-set', (_e, mode) => awake.set(mode))
 
@@ -708,7 +709,7 @@ async function captureScreenSnapShot(fromGlobalShortcut = false) {
     }
     if (!img && win && !win.isDestroyed()) {
       try {
-        img = await win.webContents.capturePage()
+        img = await capturePage(win.webContents)
         sourceName = win.getTitle() || identity.productName
       } catch {}
     }
@@ -1060,8 +1061,7 @@ app.on('second-instance', (_e, argv) => {
   deliverJoin(joinLinkIn(argv))
 })
 
-// The app's own session is stricter than closeSession: copy buttons and system notices only, and only on the page the window is on.
-const ALLOWED = new Set(['clipboard-sanitized-write', 'notifications']) // copy buttons (navigator.clipboard.writeText), system notices
+// The app's own session is stricter than closeSession (appMay), and only for the page the window is on.
 app.whenReady().then(() => {
   powerMonitor.on('shutdown', () => { shuttingDown = true })
   Menu.setApplicationMenu(appMenu())
@@ -1070,10 +1070,10 @@ app.whenReady().then(() => {
   // Invite links open this app. Packaged only: a development run never takes the link from the installed app.
   if (app.isPackaged) app.setAsDefaultProtocolClient(brand.id)
   session.defaultSession.setPermissionRequestHandler((_wc, perm, cb, details) => {
-    cb(ALLOWED.has(perm) && fromApp(details.requestingUrl))
+    cb(appMay(perm, recording(armed, onLocalPage())) && fromApp(details.requestingUrl))
   })
   session.defaultSession.setPermissionCheckHandler((_wc, perm, requestingOrigin) =>
-    ALLOWED.has(perm) && fromApp(`${requestingOrigin}/`))
+    appMay(perm, recording(armed, onLocalPage())) && fromApp(`${requestingOrigin}/`))
   createWindow()
   if (lostFiles(userData).includes('environments.json')) void dialog.showMessageBox(win, { type: 'warning', message: format(lang(), 'desk.serversLost') })
   void open()

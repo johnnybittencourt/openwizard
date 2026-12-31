@@ -86,6 +86,13 @@ const refusedAction = (level, req) => (level !== 'local' && req?.op === 'upload'
 // Web pages get no permission (camera, microphone, location, reading the clipboard, starting another program...) beyond copy
 // buttons and full screen, and no file of this computer.
 const PAGE_PERMISSIONS = new Set(['clipboard-sanitized-write', 'fullscreen'])
+// The app's own page: copy buttons, system notices, and the video of a panel page while a recording is armed (main.cjs hands
+// it that page). The permission alone would reach the whole screen, so it lasts seconds and never goes to a server's page (recording).
+const APP_PERMISSIONS = new Set(['clipboard-sanitized-write', 'notifications'])
+const ARM_MS = 5_000
+const recording = (armed, local, now = Date.now()) => !!armed && local && now - armed.at <= ARM_MS
+const appMay = (perm, armed) => APP_PERMISSIONS.has(perm) || (perm === 'display-capture' && armed)
+
 /** Every session there is or will be starts closed (main.cjs, 'session-created'); without handlers Electron grants all. */
 function closeSession(s) {
   s.setPermissionRequestHandler((_wc, perm, cb) => cb(PAGE_PERMISSIONS.has(perm)))
@@ -93,4 +100,4 @@ function closeSession(s) {
   s.protocol.handle('file', () => new Response('', { status: 403 }))
 }
 
-module.exports = { ACCESS, channelsFor, closeSession, envsFor, guardIpc, guestPartition, levelOf, may, PARTITION_OK, refusedAction }
+module.exports = { ACCESS, appMay, recording, ARM_MS, channelsFor, closeSession, envsFor, guardIpc, guestPartition, levelOf, may, PARTITION_OK, refusedAction }

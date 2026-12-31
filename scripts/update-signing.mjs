@@ -77,6 +77,9 @@ function armFirst(text) {
   return dump({ ...feed, files: [arm, ...feed.files.filter((f) => f !== arm)], path: arm.url, sha512: arm.sha512 }, { lineWidth: -1 })
 }
 
+// The app needs macOS 13. The updater compares this with os.release(), so it is macOS 13's kernel version: older Macs keep what they have.
+const MAC_MINIMUM = '22.0.0'
+
 /** Signs every feed in `dir`. The key must be one the app carries, or every installed app would refuse the release. */
 export async function signRelease(dir, keyFile, keys = readKeys()) {
   const privateKey = createPrivateKey(readFileSync(outsideRepo(keyFile)))
@@ -85,7 +88,7 @@ export async function signRelease(dir, keyFile, keys = readKeys()) {
   const signed = []
   for (const [name, at] of feedsIn(files)) {
     const raw = readFileSync(at, 'utf8').replace(/^signature:.*\r?\n?/gm, '')
-    const text = platformOf(name) === 'darwin' ? armFirst(raw) : raw
+    const text = platformOf(name) === 'darwin' ? `${armFirst(raw.replace(/^minimumSystemVersion:.*\r?\n?/gm, '')).trimEnd()}\nminimumSystemVersion: ${MAC_MINIMUM}\n` : raw
     const feed = load(text)
     await checkFiles(feed, name, files)
     writeFileSync(at, `${text.trimEnd()}\nsignature: ${sign(null, signedBytes(feed, platformOf(name)), privateKey).toString('base64')}\n`)

@@ -79,7 +79,7 @@ const CUSTOM_SEARCH_SPECS: readonly SearchSpec[] = [
   { id: 'wtPrefix', pageSlug: 'worktrees', title: 'settings.wtPrefix.title', target: 'wtPrefix', terms: ['settings.wtPrefix.desc'] },
   { id: 'servers', pageSlug: 'servidores', title: 'sp.page.servidores', target: 'set-servers', terms: ['env.servers', 'env.add', 'sp.env.add'] },
   { id: 'sharing', pageSlug: 'compartilhar', title: 'sp.page.compartilhar', target: 'set-sharing', terms: ['share.desc', 'share.new', 'share.invite', 'share.peerLinks', 'share.audit'] },
-  { id: 'devices', pageSlug: 'compartilhar', title: 'team.title', target: 'set-devices', terms: ['team.desc', 'team.invite', 'devices.list'] },
+  { id: 'devices', pageSlug: 'compartilhar', title: 'team.title', target: 'set-devices', terms: ['team.desc', 'team.pairOwn', 'devices.list'] },
   { id: 'connectors', pageSlug: 'conectores', title: 'conn.title', target: 'set-connectors', terms: ['conn.desc', 'conn.new', 'conn.kindLocal', 'conn.kindRemote'], extra: ['mcp'] },
   { id: 'backupAuto', pageSlug: 'manutencao', title: 'backup.auto.title', target: 'backupAuto', terms: ['backup.auto.desc', 'backup.title'] },
   { id: 'backupFolder', pageSlug: 'manutencao', title: 'backup.folder.title', target: 'backupFolder', terms: ['backup.folder.desc'] },
@@ -606,21 +606,25 @@ function PageBody({ slug, sub, isOwner }: { slug: string; sub?: string; isOwner:
 /** The app language (also written to the engine: text it writes for the AI follows the app). */
 function LanguageRow() {
   const t = useT()
+  return <Row searchId="lang" title={t('lang.title')} desc={t('lang.desc')}><LanguageSelect /></Row>
+}
+
+/** `quiet`: on the first screen, where it is there for whoever needs it and out of the way of everyone else. */
+export function LanguageSelect({ quiet }: { quiet?: boolean }) {
+  const t = useT()
   const prefs = usePrefs()
   return (
-    <Row searchId="lang" title={t('lang.title')} desc={t('lang.desc')}>
-      <span className="select">
-        <select data-testid="lang" value={prefs.lang} aria-label={t('lang.title')} onChange={(e) => {
-          const lang = e.target.value === 'en' ? 'en' : 'pt-BR'
-          setLang(lang)
-          void command('settings.update', { lang })
-        }}>
-          <option value="pt-BR">Português (Brasil)</option>
-          <option value="en">English</option>
-        </select>
-        <ChevronDownIcon size={14} />
-      </span>
-    </Row>
+    <span className={quiet ? 'select select-quiet' : 'select'}>
+      <select data-testid={quiet ? 'first-lang' : 'lang'} value={prefs.lang} aria-label={t('lang.title')} onChange={(e) => {
+        const lang = e.target.value === 'en' ? 'en' : 'pt-BR'
+        setLang(lang)
+        void command('settings.update', { lang })
+      }}>
+        <option value="pt-BR">Português (Brasil)</option>
+        <option value="en">English</option>
+      </select>
+      <ChevronDownIcon size={14} />
+    </span>
   )
 }
 

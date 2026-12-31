@@ -305,7 +305,13 @@ export function createCheckpoints(d: { db: Db; facts: CpFacts; clock: Clock; git
     const ch = await changes(git, repo, prev, r.commit)
     if (gone()) return
     keepRaw(r)
-    facts.toolCp(ids, { c: r.commit, ...sum(ch), n: ids.length })
+    const cwd = real(t.cwd)
+    // ponytail: the first 500 files of one step; a branch switch may change more.
+    const wrote = ch.slice(0, 500).flatMap((x) => {
+      const file = path.join(repo.root, x.path), st = x.status === 'D' ? undefined : lstat(file)
+      return st ? [{ path: path.relative(cwd, file), at: st.mtimeMs }] : []
+    })
+    facts.toolCp(ids, { c: r.commit, ...sum(ch), n: ids.length }, wrote)
   }
 
   // Tracked, so the engine's idle() (git.drain) waits for every capture, not only the tool ones.

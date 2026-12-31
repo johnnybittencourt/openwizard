@@ -100,7 +100,7 @@ export const pt = {
   'where.locked': 'O lugar fica fixo depois do primeiro envio.',
 
   'planc.label': 'Plano',
-  'planc.title': 'Modo plano: o agente estuda e propõe, sem mudar arquivos.',
+  'planc.title': 'Modo plano: a IA estuda e propõe, sem mudar arquivos.',
   'planc.placeholder': 'O que planejar?',
   'planc.refine': 'Refinar plano',
 
@@ -209,7 +209,7 @@ export const en: { [K in keyof typeof pt]: string } = {
   'where.locked': 'The place is fixed after the first send.',
 
   'planc.label': 'Plan',
-  'planc.title': 'Plan mode: the agent studies and proposes, without changing files.',
+  'planc.title': 'Plan mode: the AI studies and proposes, without changing files.',
   'planc.placeholder': 'What should it plan?',
   'planc.refine': 'Refine plan',
 

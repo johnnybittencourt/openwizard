@@ -83,9 +83,6 @@ export function Devices() {
   return (
     <>
       <div className="card">
-        <Row title={t('team.invite')} desc={t('team.inviteDesc')}>
-          <a className="btn primary" data-testid="team-invite-btn" href="#/configuracoes/compartilhar">{t('team.inviteGo')}</a>
-        </Row>
         {local ? (
           <Row title={t('team.pairOwn')} desc={t('team.pairLocal')}>
             {window.desktop?.envs?.pair && <a className="btn" data-testid="devices-servers" href="#/configuracoes/servidores">{t('sp.page.servidores')}</a>}

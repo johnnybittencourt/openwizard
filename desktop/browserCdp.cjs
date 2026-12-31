@@ -154,6 +154,49 @@ async function holdFocusEmulation(view, st) {
   }
 }
 
+const hosts = new Map() // window webContents -> { n, wake, css } while captures keep it drawing
+// A browser whose panel is closed is parked off-view (panel.css, browser.css), where nothing is drawn: for the capture it
+// comes into the window, unseen and out of reach.
+const IN_VIEW = '.panel-bg, .br[data-off] { left: 0 !important; opacity: 0 !important; z-index: -1 !important; }'
+
+// A page inside the window only has a picture while the window itself draws, and Chromium stops that when it is covered or
+// minimized: capturePage then fails, or never answers. The window draws in the background just for the capture.
+async function capturePage(view) {
+  const host = view.hostWebContents ?? view
+  let on = hosts.get(host)
+  if (!on) {
+    hosts.set(host, on = { n: 0, wake: host.getBackgroundThrottling() }) // a window made to always draw stays so
+    if (on.wake) host.setBackgroundThrottling(false)
+  }
+  if (host !== view) on.css ??= host.insertCSS(IN_VIEW).catch(() => null) // the window's own picture may have come first
+  on.n++
+  const within = (ms, work) => {
+    let timer
+    return Promise.race([work, new Promise((_, no) => (timer = setTimeout(no, ms, new Error('capture_failed'))))]).finally(() => clearTimeout(timer))
+  }
+  try {
+    await within(1_000, on.css).catch(() => {})
+    for (let tries = 0; ; tries++) {
+      try {
+        // What was drawn before can be an older page: two frames, then the picture.
+        await within(500, view.mainFrame.executeJavaScript('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(0))))')).catch(() => {})
+        const img = await within(1_000, view.capturePage())
+        if (!img.isEmpty()) return img
+        throw new Error('capture_failed')
+      } catch (err) {
+        if (tries === 3 || view.isDestroyed()) throw err
+        await new Promise((r) => setTimeout(r, 100))
+      }
+    }
+  } finally {
+    if (!--on.n) {
+      hosts.delete(host)
+      if (on.wake && !host.isDestroyed()) host.setBackgroundThrottling(true)
+      void on.css?.then((key) => key && !host.isDestroyed() && host.removeInsertedCSS(key)).catch(() => {})
+    }
+  }
+}
+
 async function withAgentInput(st, fn) {
   if (st.inputGraceTimer) {
     clearTimeout(st.inputGraceTimer)
@@ -1034,7 +1077,7 @@ async function runBrowserCdp(view, req, shotsDir) {
       const elements = formatInteractiveElements(Array.isArray(raw?.elements) ? raw.elements : [])
       let screenshot
       if (req.screenshot === true && shotsDir) {
-        const png = (await view.capturePage()).toPNG()
+        const png = (await capturePage(view)).toPNG()
         if (interrupted()) return { ok: false, error: 'interrupted' }
         fs.mkdirSync(shotsDir, { recursive: true })
         screenshot = path.join(shotsDir, `browser-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.png`)
@@ -1104,7 +1147,7 @@ async function runBrowserCdp(view, req, shotsDir) {
 
     if (req.op === 'screenshot') {
       if (interrupted()) return { ok: false, error: 'interrupted' }
-      const png = (await view.capturePage()).toPNG()
+      const png = (await capturePage(view)).toPNG()
       if (interrupted()) return { ok: false, error: 'interrupted' }
       let screenshot
       if (shotsDir) {
@@ -1496,4 +1539,4 @@ async function runBrowserCdp(view, req, shotsDir) {
   }
 }
 
-module.exports = { attachBrowserGuest, interruptBrowserGuest, mayOpenTab, runBrowserCdp }
+module.exports = { attachBrowserGuest, capturePage, interruptBrowserGuest, mayOpenTab, runBrowserCdp }

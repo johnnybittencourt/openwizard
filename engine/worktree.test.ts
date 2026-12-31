@@ -1,7 +1,9 @@
 // "Novo worktree": POST /api/worktrees in temp repos (isolated Git config). The project's HEAD, index, branch and
 // files never change; a repeat is the same folder; the branch slug drops accents.
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -108,7 +110,7 @@ test('worktree refusals: no commits yet, a folder without Git, bad input; the pr
   }
 })
 
-test('a worktree add cut off midway ("locked initializing", empty index) is made again, never handed out', async () => {
+test('a worktree add cut off midway ("locked initializing", empty index) is made again, never handed out', async (t) => {
   const k = await kit()
   const repo = tempRepo({ files: { 'a.txt': 'a\n', 'b.txt': 'b\n' }, commit: true })
   try {
@@ -121,6 +123,12 @@ test('a worktree add cut off midway ("locked initializing", empty index) is made
     fs.rmSync(path.join(admin, 'index'))
     fs.rmSync(path.join(r.body.cwd, 'b.txt'))
     assert.match(git(repo, 'worktree', 'list', '--porcelain'), /locked initializing/)
+    if (process.platform === 'win32') { // a program still in the folder holds it; the engine keeps running while it waits, so it sees that end
+      const holder = spawn(process.execPath, ['-e', 'console.log(1); setInterval(() => {}, 1000)'], { cwd: r.body.cwd, stdio: ['ignore', 'pipe', 'ignore'] })
+      await once(holder.stdout, 'data')
+      const { rm } = fs.promises
+      t.mock.method(fs.promises, 'rm', (...a: Parameters<typeof rm>) => (setTimeout(() => holder.kill(), 150), rm(...a)))
+    }
 
     const again = await k.post({ projectId: p.id, conversationId: 'conv-cut', text: 'primeiro' })
     assert.equal(again.status, 200, JSON.stringify(again.body))

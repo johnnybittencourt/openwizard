@@ -14,6 +14,13 @@
   padding: var(--space-12) var(--space-16);
   border-bottom: 1px solid var(--border);
 }
+/* The header above already draws the line; the invite below needs one. */
+.share-card > .set-fold {
+  border-bottom: 1px solid var(--border);
+}
+.share-card > .set-fold::before {
+  content: none;
+}
 .share-card-icon,
 .share-avatar {
   flex: none;

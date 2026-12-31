@@ -270,7 +270,8 @@ export type Attachment = { id: string; conversation_id: string; message_id: stri
   sha256: string; path: string /* absolute */; created_at: number; attention_id: string | null /* files of a question answer */ }
 export type Project = { id: string; name: string; folder: string /* normalized */; created_at: number; archived_at: number | null
   team: string | null /* JSON TeamConfig; NULL = inherits personal default */ }
-export type ToolCp = { c: string /* commit */; a: number; r: number; f: number; n: number /* coalesced tools */ }
+export type ToolCp = { c: string /* commit */; a: number; r: number; f: number; n: number /* coalesced tools */
+  w?: string[] /* files the turn's commands wrote, relative to the chat's folder; only those no other AI could have written */ }
 export type TurnFileRow = { path: string /* '/'-separated, relative to root */; status: 'A' | 'M' | 'D' | 'R' | 'T'
   old_path: string | null; added: number | null; removed: number | null /* null = binary */ }
 export type Checkpoint = { turn_id: string; git_dir: string; root: string; shadow: 0 | 1; before: string | null; after: string | null
@@ -320,7 +321,8 @@ export interface Facts { // each call = one transaction
   cpSet(turnId: string, p: { before?: string; after?: string; state?: Checkpoint['state']; skip?: string
     big?: { path: string; size: number; mtimeMs: number }[]; secret?: string[]; files?: TurnFileRow[] }): void // checkpoint.changed when final
   cpRaw(commitId: string, rows: { path: string; blob: string }[]): void
-  toolCp(toolIds: string[], cp: ToolCp): void // checkpoint.changed {tools}; each id = its newest tool row
+  /** checkpoint.changed {tools}; each id = its newest tool row. wrote: files that differ from the point before (relative to the chat's folder), at: their last write (ms). */
+  toolCp(toolIds: string[], cp: ToolCp, wrote?: { path: string; at: number }[]): void
   rewindSet(batchId: string, p: { state: RewindState; root?: string; paths?: unknown[]; backup?: string
     error?: { code: string; paths?: string[] } }): void // rewind.changed
   rewindDone(batchId: string): void // one tx: hide n >= from_n, cleared_at, notice rewound, message.deleted {fromN}, state done
