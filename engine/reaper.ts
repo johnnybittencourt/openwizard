@@ -54,7 +54,7 @@ function parseWmi(snapshot: string): Proc[] {
   })
 }
 /** `ps -o pid=,ppid=,pgid=,etime=` ([[dd-]hh:]mm:ss). A process whose parent is gone is still of its group's leader. Ages come in
- *  whole seconds: it may have started up to one earlier than this says, never later. */
+ *  whole seconds: `at` is never late, and early by at most START_SLACK_MS. */
 export function parsePs(out: string, now: number): Proc[] {
   return out.split('\n').flatMap((l) => {
     const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)\s*$/.exec(l)
@@ -71,7 +71,9 @@ export function winTree(roots: Map<number, number>, snapshot: string): number[] 
   const procs = parseWmi(snapshot)
   return procs.length ? treeOf(roots, procs) : null
 }
-export function treeOf(roots: Map<number, number>, procs: readonly Proc[]): number[] {
+/** How early `at` may be. macOS subtracts whole seconds from whole seconds, so its ages may also be one second too long. */
+export const START_SLACK_MS = process.platform === 'darwin' ? 2000 : 1000
+export function treeOf(roots: Map<number, number>, procs: readonly Proc[], slackMs = 1000): number[] {
   const kids = new Map<number, Proc[]>()
   const born = new Map<number, number>()
   for (const p of procs) {
@@ -87,7 +89,7 @@ export function treeOf(roots: Map<number, number>, procs: readonly Proc[]): numb
     const walk = [root]
     for (let p; (p = walk.pop()) !== undefined; )
       for (const k of kids.get(p) ?? [])
-        if (k.at >= Math.max(since - 1000, born.get(p) ?? 0) && !out.has(k.pid)) out.add(k.pid), walk.push(k.pid)
+        if (k.at >= Math.max(since - slackMs, born.get(p) ?? 0) && !out.has(k.pid)) out.add(k.pid), walk.push(k.pid)
   }
   return [...out]
 }

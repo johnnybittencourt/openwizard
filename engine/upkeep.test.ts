@@ -8,7 +8,7 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { createActions } from './actions.js'
 import { readJson, type RouteCtx } from './api.js'
-import { bareOrigin, commit, cpHarness, git, gitEnv, gitRaw, rmTemp, tempRepo, trap, write } from './gitkit.js'
+import { bareOrigin, commit, cpHarness, git, gitEnv, gitRaw, ID, rmTemp, tempRepo, trap, write } from './gitkit.js'
 import { DEFAULT_SETTINGS, type OpenOpts } from './model.js'
 import { worktreeDir } from './rows.js'
 import { accepted, CAPS, row, run, scripted } from './testkit.js'
@@ -187,9 +187,9 @@ test('worktree sweep: what happened while Git was looking counts: a turn, a pin,
 
 test('worktree sweep: a rebase, merge, cherry-pick or bisect stopped halfway stays, even with nothing to commit; finished, the copy may go', async () => {
   const stops: [string, (dir: string) => void, (dir: string) => void][] = [
-    ['rebase', (d) => { gitRaw(d, ['-c', 'sequence.editor=true', 'rebase', '-q', '-i', '--exec', 'exit 1', 'HEAD~1']) }, (d) => void git(d, 'rebase', '--abort')],
-    ['merge', (d) => void git(d, 'merge', '-q', '--no-commit', '-s', 'ours', 'lado'), (d) => void git(d, 'merge', '--abort')],
-    ['cherry-pick', (d) => { gitRaw(d, ['cherry-pick', 'HEAD']) }, (d) => void git(d, 'cherry-pick', '--abort')],
+    ['rebase', (d) => { gitRaw(d, [...ID, '-c', 'sequence.editor=true', 'rebase', '-q', '-i', '--exec', 'exit 1', 'HEAD~1']) }, (d) => void git(d, 'rebase', '--abort')],
+    ['merge', (d) => void git(d, ...ID, 'merge', '-q', '--no-commit', '-s', 'ours', 'lado'), (d) => void git(d, 'merge', '--abort')],
+    ['cherry-pick', (d) => { gitRaw(d, [...ID, 'cherry-pick', 'HEAD']) }, (d) => void git(d, 'cherry-pick', '--abort')],
     ['bisect', (d) => void git(d, 'bisect', 'start'), (d) => void git(d, 'bisect', 'reset')],
   ]
   for (const [name, stop, end] of stops) await withWorktree(async ({ h, dir, sweep }) => {

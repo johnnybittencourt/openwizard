@@ -368,7 +368,7 @@ app.whenReady().then(async () => {
     writeShim()
     fs.writeFileSync(GITENV.GIT_CONFIG_GLOBAL, '')
     await seed()
-    const sys = process.platform === 'win32' ? [path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32'), process.env.SystemRoot ?? 'C:\\Windows'] : ['/usr/bin', '/bin']
+    const sys = process.platform === 'win32' ? [path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32'), process.env.SystemRoot ?? 'C:\\Windows'] : ['/usr/bin', '/bin', '/usr/sbin' /* macOS keeps lsof there */]
     const node = process.env.OO_SMOKE_NODE && path.isAbsolute(process.env.OO_SMOKE_NODE) ? [path.dirname(process.env.OO_SMOKE_NODE)] : []
     const gd = gitDir()
     devRelay = await (await import(url('relay/dev.js'))).startDevRelay()

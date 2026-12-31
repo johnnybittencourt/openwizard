@@ -73,4 +73,6 @@ test('parsePs: ages of every length; a process whose parent left still belongs t
   const procs = parsePs(' 10 1 10 02:00\n 11 10 10 01:30\n 12 1 10 00:30\n 13 1 13 00:30\n 14 1 14 1-02:03:04\njunk\n', now)
   assert.deepEqual(procs.map((p) => [p.pid, p.ppid, (now - p.at) / 1000 - 1]), [[10, 1, 120], [11, 10, 90], [12, 10, 30], [13, 1, 30], [14, 1, 93_784]])
   assert.deepEqual(treeOf(new Map([[10, now - 60_000]]), procs), [10, 12], 'what started before is left out')
+  assert.deepEqual(treeOf(new Map([[10, now - 29_500]]), procs), [10], 'macOS rounds an age up: its child seems 1.5 s older than it is')
+  assert.deepEqual(treeOf(new Map([[10, now - 29_500]]), procs, 2000), [10, 12])
 })

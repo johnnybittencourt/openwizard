@@ -2,11 +2,12 @@
 // web servers that are running (a dev server the agent or the person started). Only the machine the engine runs on: a request
 // that came through a proxy or from another address is refused.
 import { spawn, execFile } from 'node:child_process'
+import fs from 'node:fs'
 import http from 'node:http'
 import { promisify } from 'node:util'
 import type { Route, RouteCtx } from './api.js'
 import { cleanEnv, findCli, killPidTree } from './procs.js'
-import { processes, TELL_MS, treeOf, type Proc } from './reaper.js'
+import { processes, START_SLACK_MS, TELL_MS, treeOf, type Proc } from './reaper.js'
 import { one } from './rows.js'
 import { say } from './git.js'
 
@@ -97,6 +98,11 @@ async function winNames(): Promise<Map<number, string>> {
   } catch (e) { tooSlow(e) }
   return m
 }
+/** Linux: `comm` is the main thread's name, which Node 24 sets to "MainThread"; the program file is the truth. */
+const exeOf = (pid: string): string | null => {
+  if (process.platform !== 'linux') return null
+  try { return fs.readlinkSync(`/proc/${pid}/exe`) } catch { return null } // another user's, or gone
+}
 /** Unix: pid -> program name for the listening pids (one call). */
 async function unixNames(pids: number[]): Promise<Map<number, string>> {
   const m = new Map<number, string>()
@@ -105,7 +111,7 @@ async function unixNames(pids: number[]): Promise<Map<number, string>> {
     const { stdout } = await run('ps', ['-o', 'pid=,comm=', '-p', pids.join(',')], { timeout: TELL_MS, maxBuffer: 4 << 20 })
     for (const line of stdout.split('\n')) {
       const c = /^\s*(\d+)\s+(.+)$/.exec(line)
-      if (c) m.set(Number(c[1]), c[2]!.split('/').pop()!)
+      if (c) m.set(Number(c[1]), (exeOf(c[1]!) ?? c[2]!).split('/').pop()!)
     }
   } catch (e) { tooSlow(e) }
   return m
@@ -165,8 +171,8 @@ function startedBy(dev: Dev[], roots: readonly CliRoot[], procs: Proc[]): Map<nu
   for (const r of roots) {
     const at = born.get(r.pid)
     if (at === undefined || at > r.since) continue // gone, or its number is another program's now
-    // The whole tree: the AI may run below a starter of its own (npm's), older than `since`. Same 1 s slack as treeOf.
-    for (const pid of treeOf(new Map([[r.pid, at]]), procs)) if (pid !== r.pid && born.get(pid)! >= r.since - 1000 && !by.has(pid)) by.set(pid, r.id)
+    // The whole tree: the AI may run below a starter of its own (npm's), older than `since`. Same slack as treeOf.
+    for (const pid of treeOf(new Map([[r.pid, at]]), procs, START_SLACK_MS)) if (pid !== r.pid && born.get(pid)! >= r.since - START_SLACK_MS && !by.has(pid)) by.set(pid, r.id)
   }
   return by
 }

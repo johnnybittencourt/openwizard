@@ -10,12 +10,15 @@ import { nextAction } from '../shared/chat/gitaction.js'
 import { createActions } from './actions.js'
 import { HttpError, readJson, type Route, type RouteCtx, type RouteOut } from './api.js'
 import { classifyPush, fetchKey, gitRoutes, githubRepo, linesOf, okPath, gitOut, parseGitVersion, parseStatus, prCreateArgs, prForm, rootKey } from './git.js'
+import { LIMITS } from './checkpoint.js'
 import { fileIndex } from './fileIndex.js'
 import { mrUrl } from './glab.js'
 import { assertGitStateEqual, bareOrigin, commit, cpHarness, git, gitRaw, ID, rmTemp, snapshotGitState, tempRepo, trap, write } from './gitkit.js'
 import type { Bin, GitView } from './model.js'
 import { glabBin, tempDir } from './testkit.js'
 import { worktreeRoutes } from './worktree.js'
+
+LIMITS.beforeMs = LIMITS.otherMs = 60_000 // a busy machine must not turn a restore point into "skipped"; checkpoint.test.ts covers the budgets
 
 const FAKE_GH = fileURLToPath(new URL('../../engine/testbin/fake-gh.mjs', import.meta.url))
 const IDENTITY = { 'user.name': 'Test', 'user.email': 'test@example.invalid', 'commit.gpgsign': 'false' }

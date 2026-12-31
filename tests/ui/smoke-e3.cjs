@@ -268,7 +268,7 @@ app.whenReady().then(async () => {
     waits()
     makeRepo()
     await seed()
-    const sys = process.platform === 'win32' ? [path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32'), process.env.SystemRoot ?? 'C:\\Windows'] : ['/usr/bin', '/bin']
+    const sys = process.platform === 'win32' ? [path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32'), process.env.SystemRoot ?? 'C:\\Windows'] : ['/usr/bin', '/bin', '/usr/sbin']
     const node = process.env.OO_SMOKE_NODE && path.isAbsolute(process.env.OO_SMOKE_NODE) ? [path.dirname(process.env.OO_SMOKE_NODE)] : []
     const gd = gitDir()
     // Only the fake claude and gh, the system git and node (npm for project actions) are found; Git config isolated.
