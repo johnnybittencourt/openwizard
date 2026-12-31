@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -81,7 +83,7 @@ test('default provider enable/disable persists across DB reopen and blocks messa
   db.close()
 })
 
-test('account.delete detaches active agents, preserves chat history, cleans leftovers, and allows immediate re-add', (t) => {
+test('account.delete detaches active agents, preserves chat history, cleans leftovers, and allows immediate re-add', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prov-del-'))
   t.after(() => { try { db.close() } catch {} fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
   const db = openDb(path.join(dir, 'engine.db'))
@@ -108,6 +110,19 @@ test('account.delete detaches active agents, preserves chat history, cleans left
   assert.ok(snap?.messages.some((m) => m.text === 'historico importante'), 'chat history preserved')
   assert.equal(db.prepare(`SELECT count(*) n FROM kv WHERE key LIKE 'import:account%'`).get()?.n, 0, 'import leftovers cleared')
   assert.equal(fs.existsSync(accountHome(ctx, 'acc-work')), false, 'account folder removed')
+
+  if (process.platform === 'win32') { // a program still in the folder holds it; its login goes once that program ends
+    assert.equal(run('h1', 'account.create', { accountId: 'acc-held', provider: 'claude', label: 'Preso' }).status, 'accepted')
+    const home = accountHome(ctx, 'acc-held')
+    const holder = spawn(process.execPath, ['-e', 'console.log(1); setInterval(() => {}, 1000)'], { cwd: home, stdio: ['ignore', 'pipe', 'ignore'] })
+    t.after(() => { holder.kill() })
+    await once(holder.stdout, 'data')
+    assert.equal(run('h2', 'account.delete', { accountId: 'acc-held' }).status, 'accepted')
+    assert.equal(fs.existsSync(home), true, 'held')
+    holder.kill()
+    for (let i = 0; i < 100 && fs.existsSync(home); i++) await new Promise((r) => setTimeout(r, 50))
+    assert.equal(fs.existsSync(home), false, 'gone after the program ended')
+  }
 
   // Re-adding with the same id and label succeeds cleanly with no duplicates
   assert.equal(run('a6', 'account.create', { accountId: 'acc-work', provider: 'claude', label: 'Trabalho' }).status, 'accepted')

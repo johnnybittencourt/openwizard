@@ -2763,6 +2763,136 @@ test("an untrusted folder changes the start of the person's own Claude, not of a
   }
 })
 
+test('a file written by a terminal command counts for the same-file warning only when no other AI could have written it', (t) => {
+  const s = setup(t)
+  s.base()
+  const dir = path.join(s.dir, 'repo')
+  fs.mkdirSync(dir)
+  let n = 0
+  const chat = (cwd = dir) => {
+    const id = `t${++n}`
+    s.ok('conversation.create', { conversationId: id, agentId: 'a1', title: id, cwd })
+    s.ok('message.send', { conversationId: id, messageId: `m-${id}`, text: 'faça' })
+    return { id, turn: s.start(id).turnId }
+  }
+  type Chat = ReturnType<typeof chat>
+  type Step = { file?: string; name?: string; kind?: 'command' | 'file_change' | 'mcp' | 'subagent'; ms?: number; input?: object; open?: true; denied?: true }
+  /** One step of ms; returns when it ran and its id. */
+  const step = (c: Chat, o: Step = {}) => {
+    const e = { t: 'tool' as const, id: `x${++n}`, name: o.name ?? (o.file ? 'Edit' : 'Bash'), kind: o.kind ?? (o.file ? 'file_change' as const : 'command' as const) }
+    const input = o.input ?? (o.file ? { file_path: path.join(dir, o.file) } : { command: 'node gen.js' })
+    s.f.tool(c.turn, { ...e, phase: 'start', input })
+    const at = s.clock.now() + 1
+    s.clock.advance(o.ms ?? 10)
+    if (!o.open) s.f.tool(c.turn, { ...e, phase: 'end', ok: !o.denied, ...(o.denied && { denied: true }), input })
+    return { id: e.id, at }
+  }
+  const wrote = (x: { id: string; at: number }, file = 'a.ts', at = x.at) => s.f.toolCp([x.id], { c: 'c'.repeat(40), a: 1, r: 0, f: 1, n: 1 }, [{ path: file, at }])
+  const told = (...cs: Chat[]) => cs.map((c) => s.rows(`SELECT 1 FROM messages WHERE conversation_id = ? AND json_extract(meta, '$.code') = 'same_file'`, c.id).length)
+  const later = () => s.clock.advance(5000)
+  const done = (...cs: Chat[]) => (cs.forEach((c) => s.f.ended(c.turn, { outcome: 'completed' })), later())
+  /** The other AI edits a.ts, `between` happens, this one's command writes it. */
+  const after = (between: (a: Chat, b: Chat) => void, cwd?: string) => {
+    const a = chat(), b = chat(cwd)
+    step(a, { file: 'a.ts' })
+    later()
+    between(a, b)
+    const r = told(a, b)
+    done(a, b)
+    s.clock.advance(3_600_000) // what this case left in the background is forgotten
+    return r
+  }
+  assert.deepEqual(after((_, b) => (wrote(step(b)), later(), wrote(step(b)))), [1, 1], 'said once')
+  assert.deepEqual(after((_, b) => wrote(step(b), 'b.ts')), [0, 0], 'another file')
+  assert.deepEqual(after((_, b) => wrote(step(b), 'a.ts', s.clock.now() - 5000)), [0, 0], "in the restore point, written before the command: the other's edit")
+  assert.deepEqual(after((_, b) => wrote(step(b, { denied: true }))), [0, 0], 'it never ran')
+  assert.deepEqual(after((_, b) => wrote(step(b)), path.join(s.dir, 'copy')), [0, 0], 'its own copy of the project')
+  assert.deepEqual(after((a, b) => (step(a, { open: true }), later(), wrote(step(b)))), [0, 0], 'both ran a command then: nobody is named')
+  assert.deepEqual(after((a, b) => (step(a, { input: { command: 'npm run watch', run_in_background: true } }), later(), wrote(step(b)))), [0, 0], 'left running in the background')
+  assert.deepEqual(after((a, b) => (step(a, { input: { command: 'x'.repeat(9000), run_in_background: true } }), later(), wrote(step(b)))), [0, 0], 'the same, with an input cut before the flag')
+  assert.deepEqual(after((a) => {
+    step(a, { input: { command: 'npm run watch', run_in_background: true } })
+    s.f.ended(a.turn, { outcome: 'completed' })
+    later()
+    const c = chat(), d = chat()
+    step(c, { file: 'a.ts' })
+    later()
+    wrote(step(d))
+    assert.deepEqual(told(c, d), [0, 0])
+    done(c, d)
+  }), [0, 0], 'left in the background by a turn that already ended')
+  assert.deepEqual(after((a, b) => {
+    step(a, { name: 'apply_patch', kind: 'file_change', open: true, input: { patchText: Array.from({ length: 60 }, (_, i) => `*** Update File: p${i}.ts`).join('\n') } })
+    wrote(step(b))
+  }), [0, 0], 'an edit of more files than its step names')
+  const up = path.join(s.dir, 'other')
+  assert.deepEqual(after((a, b) => {
+    s.f.tool(a.turn, { t: 'tool', phase: 'start', id: 'up', name: 'Edit', kind: 'file_change', input: { file_path: path.join(up, 'z.ts') } })
+    s.f.tool(a.turn, { t: 'tool', phase: 'end', id: 'up', name: 'Edit', kind: 'file_change', ok: true, input: { file_path: path.join(up, 'z.ts') } })
+    later()
+    wrote(step(b), '../other/z.ts')
+    for (const c of [a, b]) assert.equal(s.rows<{ f: string }>(`SELECT json_extract(meta, '$.params.file') f FROM messages WHERE conversation_id = ? AND json_extract(meta, '$.code') = 'same_file'`, c.id)[0]?.f, '../other/z.ts')
+  }), [1, 1], 'outside the folder: no full path')
+  const link = path.join(s.dir, 'link')
+  fs.symlinkSync(dir, link, 'junction')
+  assert.deepEqual(after(() => {
+    const a = chat(link), b = chat(link)
+    step(a, { file: 'a.ts', input: { file_path: path.join(fs.realpathSync.native(dir), 'a.ts') } }) // by its real path
+    later()
+    wrote(step(b))
+    assert.deepEqual(told(a, b), [1, 1])
+    for (const c of [a, b]) assert.equal(s.rows<{ f: string }>(`SELECT json_extract(meta, '$.params.file') f FROM messages WHERE conversation_id = ? AND json_extract(meta, '$.code') = 'same_file'`, c.id)[0]?.f, 'a.ts')
+    done(a, b)
+  }), [0, 0], 'a folder opened through a link')
+  if (process.platform === 'win32') assert.deepEqual(after((a, b) => {
+    for (const c of [a, b]) {
+      s.f.tool(c.turn, { t: 'tool', phase: 'start', id: 'far', name: 'Edit', kind: 'file_change', input: { file_path: 'Q:\\private\\y.ts' } })
+      s.f.tool(c.turn, { t: 'tool', phase: 'end', id: 'far', name: 'Edit', kind: 'file_change', ok: true, input: { file_path: 'Q:\\private\\y.ts' } })
+    }
+    for (const c of [a, b]) assert.equal(s.rows<{ f: string }>(`SELECT json_extract(meta, '$.params.file') f FROM messages WHERE conversation_id = ? AND json_extract(meta, '$.code') = 'same_file'`, c.id)[0]?.f, 'y.ts')
+  }), [1, 1], 'on another drive: only its name')
+  assert.deepEqual(after((a, b) => (step(a, { file: 'a.ts', open: true }), wrote(step(b)))), [0, 0], 'the other was editing it at that moment')
+  assert.deepEqual(after((a, b) => (step(a, { file: 'b.ts', open: true }), wrote(step(b)))), [1, 1], 'the other was editing another file')
+  assert.deepEqual(after((_, b) => wrote(step(b, { name: 'mcp__openwizard__terminal_send', kind: 'mcp' }))), [1, 1], "the app's terminal")
+  assert.deepEqual(after((a, b) => (step(a, { name: 'subAgent', kind: 'subagent', open: true }), later(), wrote(step(b)))), [0, 0], "the other's subagent may have written it")
+  for (const name of ['mcp__openwizard__browser_wait', 'openwizard/browser_wait'])
+    assert.deepEqual(after((a, b) => (step(a, { name, kind: 'mcp', open: true }), later(), wrote(step(b)))), [1, 1], `${name} writes no file`)
+  assert.deepEqual(after((_, b) => {
+    const x = step(b, { name: 'openwizard/terminal_send', kind: 'mcp', open: true })
+    s.db.prepare(`INSERT INTO attention (id, conversation_id, turn_id, kind, provider_request_id, summary, level, state, decision, created_at, expires_at, closed_at)
+      VALUES (?, ?, ?, 'approval', 'mcp:1', 'x', 'ask', 'answered', 'allow', ?, ?, ?)`).run(`q-${b.id}`, b.id, b.turn, s.clock.now(), s.clock.now() + 60_000, s.clock.now() + 60_000)
+    s.clock.advance(60_000)
+    wrote(x)
+  }), [0, 0], "written while the app's terminal still waited for a yes")
+
+  assert.deepEqual(after((a, b) => {
+    const files = Array.from({ length: 12 }, (_, i) => `f${i}.ts`)
+    for (const file of files) step(a, { file })
+    later()
+    const x = step(b)
+    s.f.toolCp([x.id], { c: 'c'.repeat(40), a: 1, r: 0, f: 12, n: 1 }, files.map((f) => ({ path: f, at: x.at })))
+  }), [8, 8], 'a command that rewrites everything does not fill the chat')
+
+  const asked = new Set<string>(), prepare = s.db.prepare.bind(s.db)
+  s.db.prepare = (sql: string) => (asked.add(sql), prepare(sql))
+  after((_, b) => wrote(step(b)))
+  s.db.prepare = prepare
+  const reads = [...asked].filter((q) => q.includes('run_in_background'))
+  assert.equal(reads.length, 1)
+  const plan = prepare(`EXPLAIN QUERY PLAN ${reads[0]}`).all(...reads[0]!.match(/\?/g)!.map(() => '')).map((r) => String(r.detail))
+  assert.ok(!plan.some((x) => /^SCAN (x|t|c)\b/.test(x)), `reads the whole history: ${plan.join('; ')}`)
+
+  // The command came first, the edit after; then two commands, one after the other.
+  for (const second of [(c: Chat) => void step(c, { file: 'a.ts' }), (c: Chat) => wrote(step(c))]) {
+    const a = chat(), b = chat()
+    wrote(step(a))
+    later()
+    second(b)
+    assert.deepEqual(told(a, b), [1, 1])
+    done(a, b)
+  }
+})
+
 test('two AIs in one folder: the second knows who is there and what they changed; the same file twice is said once, in both places', (t) => {
   const s = setup(t)
   s.base()

@@ -55,6 +55,7 @@ Nenhum teste gasta tokens. O provedor falso toca **gravações reais** de cada C
 | `tests/ui/smoke-e3.cjs` | Passeio do E3 (trabalho à vista): um passo por linha do plano de teste, lista abaixo |
 | `tests/ui/smoke-e2.cjs` | Passeio do E2 (chat do dia a dia): um passo por linha do plano de teste, lista abaixo |
 | `tests/ui/look-redirect.cjs` | Leitura oculta de páginas em Electron real: redirecionamento e navegação nunca saem do site aprovado (`npx electron tests/ui/look-redirect.cjs desktop/look.cjs`) |
+| `tests/ui/capture-covered.cjs` | Captura da página do painel em Electron real, com a janela minimizada e coberta: a imagem é a de agora e a janela volta a não desenhar (`npx electron tests/ui/capture-covered.cjs`) |
 | `tests/ui/smoke.cjs` | Passeio no Electron: temas, idioma, movimento reduzido, larguras, reabrir; E1: faixa de versão não testada, faixa de recuperação, linha de descanso com "Voltar agora", lista de provedores |
 
 ### As 17 regras (`engine/rules.test.ts`)

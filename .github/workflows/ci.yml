@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        # 24 = what the app runs on (system Node and Electron 41) and the minimum: on 22 the test runner exits under unref'd timers
+        # 24 = what the app runs on (system Node and Electron 45) and the minimum: on 22 the test runner exits under unref'd timers
         node: [24]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -74,6 +74,8 @@ jobs:
       - run: node node_modules/electron/install.js
       - if: matrix.tour.name == 'e1'
         run: npx --no -- electron tests/ui/look-redirect.cjs desktop/look.cjs
+      - if: matrix.tour.name == 'e1' && runner.os == 'Windows'
+        run: npx --no -- electron tests/ui/capture-covered.cjs
       - run: node tests/ui/${{ matrix.tour.file }}.cjs
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

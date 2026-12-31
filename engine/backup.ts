@@ -125,7 +125,7 @@ async function copyBlanked(live: string, to: string): Promise<void> {
     })
   } finally {
     making.delete(dir)
-    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) } catch { /* held by another program: the next copy or start removes it */ }
+    try { await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 }) } catch { /* held by another program: the next copy or start removes it */ }
   }
 }
 function keepSecrets(file: string): Kept {

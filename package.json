@@ -1,6 +1,6 @@
 {
   "name": "openwizard",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "private": true,
   "type": "module",
   "description": "Workspace multiagente local-first: agentes de IA em conversas, rodando nas assinaturas e CLIs que você já usa.",
@@ -44,13 +44,17 @@
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.5.0",
     "concurrently": "^9.2.5",
-    "electron": "^41.10.7",
+    "electron": "^45.8.3",
     "electron-builder": "^26.18.0",
     "tsx": "^4.20.0",
     "typescript": "^5.8.0",
     "vite": "^6.3.0"
   },
   "overrides": {
+    "minimatch@^9.0.3": "^11.0.31",
+    "minimatch@^10.2.5": "^11.0.31",
+    "semver@~7.7.3": "7.8.6",
+    "tar": "^8.2.3",
     "electron-updater": {
       "semver": "7.8.6"
     }

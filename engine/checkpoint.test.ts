@@ -245,6 +245,26 @@ test('tool captures are coalesced (at most one waits) and give each tool its num
   assert.deepEqual(files(h, s.turnId).map((f) => f.path), ['a.txt', 'b.txt'])
 })
 
+test('a file another AI edited and a terminal command wrote again is said in both chats, from the restore point of that step', async () => {
+  const { dir, h, conv } = await setup({ files: { 'README.md': 'ok\n', 'web/a.txt': '1\n', 'web/b.txt': '1\n' }, commit: true })
+  const web = h.conv(path.join(dir, 'web'))
+  const [a, b] = [h.start(conv), h.start(web)]
+  for (const s of [a, b]) await h.cp.beforeTurn(s.turnId)
+  const put = (file: string, text: string) => {
+    write(dir, file, text)
+    fs.utimesSync(path.join(dir, file), h.clock.now() / 1000, h.clock.now() / 1000)
+  }
+  const told = (id: string) => h.q<{ file: string }>(`SELECT json_extract(meta, '$.params.file') file FROM messages WHERE conversation_id = ? AND json_extract(meta, '$.code') = 'same_file'`, id).map((x) => x.file)
+  put('web/a.txt', '2\n')
+  put('web/b.txt', '2\n')
+  for (const target of ['web/a.txt', 'web/b.txt']) h.tool(a.turnId, { target })
+  h.clock.advance(5000)
+  put('web/a.txt', '3\n')
+  h.cp.afterTool(b.turnId, h.tool(b.turnId, { name: 'Bash', verb: 'command', target: 'sed -i s/2/3/ a.txt' }))
+  await h.git.drain()
+  assert.deepEqual([told(web), told(conv)], [['a.txt'], ['web/a.txt']], "b.txt is in the same restore point, and is the other AI's")
+})
+
 test('a shutdown cuts captures quietly: nothing logged, nothing written (the next boot settles them)', async (t) => {
   const logged = t.mock.method(console, 'error', () => {})
   const said = () => logged.mock.calls.map((c) => c.arguments.join(' ')).join('\n')

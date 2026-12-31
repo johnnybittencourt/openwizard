@@ -115,7 +115,9 @@ const hold = Number(knobs.HOLD) || Infinity
 delete knobs.FS, delete knobs.HOLD
 const file = path.isAbsolute(rec) ? rec : path.join(${JSON.stringify(RECS)}, rec + '.jsonl')
 const once = JSON.stringify(process.cwd()).slice(1, -1)
-const text = fs.readFileSync(file, 'utf8').split('<cwd>').join(JSON.stringify(once).slice(1, -1))
+// Recorded on Windows: elsewhere a file's path takes that system's separator.
+const raw = fs.readFileSync(file, 'utf8'), own = process.platform === 'win32' ? raw : raw.replace(/<cwd>(\\\\\\\\)+(?=[\\w.])/g, '<cwd>/')
+const text = own.split('<cwd>').join(JSON.stringify(once).slice(1, -1))
 const flag = text.split('\\n')[0].includes('"--resume"') ? '--resume' : '--session-id'
 const out = path.join(__dirname, 'run-' + process.pid + '.jsonl')
 fs.writeFileSync(out, text)
@@ -958,11 +960,22 @@ app.whenReady().then(async () => {
       }
       const ready = await works('Texto da página inicial', 'claude-turn', 'Responda só: ok')
       await turnDone(ready)
-      // Two chats change the same file of the project's folder and go on working.
+      // Two chats change the same file of the project's folder, one with an edit tool and one from the terminal, and go on working.
       const edit = `claude-edit-file STALL_AT=27`
       const one = await works('Cabeçalho do site', edit, 'Edite o arquivo')
       await until(`${all('tool-row')}.length > 0`, 'primeiro chat editou', 15_000)
-      const two = await works('Rodapé do site', edit, 'Edite o arquivo')
+      const input = { command: 'echo oi > a.txt' }
+      const shell = derive('claude-bash-write', 'claude-edit-file', (events) => events.map((e) => {
+        if (e.dir !== 'out') return e
+        const m = JSON.parse(e.line), use = m.event?.content_block ?? m.message?.content?.[0]
+        if (use?.type === 'tool_use') Object.assign(use, { name: 'Bash' }, m.message && { input })
+        if (m.event?.delta?.partial_json) m.event.delta.partial_json = JSON.stringify(input)
+        return { ...e, line: JSON.stringify(m) }
+      }))
+      const two = await works('Rodapé do site', `${shell} STALL_AT=27 HOLD=27 ${fsOps(24, { 'a.txt': 'oi' })}`, 'Edite o arquivo')
+      await until(`${all('tool-row')}.length > 0`, 'comando do segundo chat na tela', 15_000)
+      ok(!(await state()).conversations.some((c) => c.sameFile), 'aviso antes de o comando terminar')
+      letGo()
       const same = async (id) => (await state()).conversations.find((c) => c.id === id)?.sameFile
       for (const end = Date.now() + 15_000; Date.now() < end && !((await same(one)) && (await same(two))); await sleep(200));
       ok((await same(one))?.chat === 'Rodapé do site' && (await same(two))?.chat === 'Cabeçalho do site', `aviso do mesmo arquivo: ${JSON.stringify([await same(one), await same(two)])}`)

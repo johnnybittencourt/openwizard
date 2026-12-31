@@ -124,3 +124,10 @@ test('library bots and ready-made teams come whole in the person\'s language, wi
   assert.match(lia.instructions, /^You are Lia[^]*\n\nYour skills:\n- Error diagnosis/)
   assert.equal(lia.persona.template, 'support')
 })
+
+test('the first-use path speaks plain words', () => {
+  const path = /^(cmp\.ai\.|proj\.(openFolder|folder)|hdr\.(level|modelDefault)|mdl\.empty|onb\.moreAis|bots\.noProvider|notice\.exhausted|error\.(provider_disabled|account|sign_in_unsupported)|mp\.desc\.default|mp\.access\.|providers\.(desc|add|provider|presets|label|none|delete|installHint|st\.)|chat\.(placeholder|heroNone)|sp\.share\.|share\.(mode|new|what|scopeDesc))/
+  for (const [lang, all] of [['pt-BR', ptBR], ['en', en]] as const)
+    for (const k of keys.filter((x) => path.test(x)))
+      assert.doesNotMatch(all[k], /\bCLIs?\b|skills|worktree|PowerShell|inst[aâ]ncia|\binstance\b|provedor|provider|preset|autenticad|authenticated|par a par|peer to peer/i, `${lang} ${k}`)
+})

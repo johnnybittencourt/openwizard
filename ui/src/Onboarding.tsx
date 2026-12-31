@@ -16,6 +16,7 @@ import { getJson, postJson } from './engine.js'
 import { useT } from './i18n.js'
 import { WizardMark } from './icons.js'
 import { adoptAll } from './settingsStore.js'
+import { LanguageSelect } from './Settings.js'
 import { ImportOutcome } from './ImportSettings.js'
 import './onboarding.css'
 
@@ -190,6 +191,8 @@ export function Onboarding() {
         <header className="onb-head">
           <WizardMark size={22} />
           <span className="onb-brand">{BRAND.name}</span>
+          <span className="rt-gap" />
+          <LanguageSelect quiet />
         </header>
         <section className="onb-body" data-testid="onb-import">
           <p className="onb-kicker">{t('import.onbKicker')}</p>

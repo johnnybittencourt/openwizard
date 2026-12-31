@@ -1157,11 +1157,12 @@ export function Connectors() {
     </div>
   )
 
-  const renderSavedRow = (c: ConnectorView) => {
+  /** `waitingAbove`: on a service's own page the band at the top already says it is waiting, with the one Cancel. */
+  const renderSavedRow = (c: ConnectorView, waitingAbove = false) => {
     const scopeText = scopeSummary(c)
     const testingThis = testingId === c.id
-    const waitingOAuth = activeFlow?.connectorId === c.id && !activeFlow.createdFresh
-    const waitingCli = activeCliFlow?.connectorId === c.id && !activeCliFlow.createdFresh
+    const waitingOAuth = !waitingAbove && activeFlow?.connectorId === c.id && !activeFlow.createdFresh
+    const waitingCli = !waitingAbove && activeCliFlow?.connectorId === c.id && !activeCliFlow.createdFresh
     const missingCli = cliMissingTarget === c.id
     const rowErr = flowError?.targetId === c.id ? flowError.message : null
     const isOAuth = c.auth === 'oauth'
@@ -1283,8 +1284,11 @@ export function Connectors() {
     const connectedRows = entry.id === 'custom' ? [] : visibleSaved.filter((c) => matchesCatalog(c, entry))
     const isConnected = connectedRows.some(isRowSignedIn)
     const pendingSignInRow = !isConnected ? connectedRows[0] : undefined
-    const isOAuthWaiting = activeFlow?.catalogId === entry.id
-    const isCliWaiting = activeCliFlow?.catalogId === entry.id
+    // A sign-in started here, for a new connector or for a saved one that needs it again.
+    const waitingHere = (flow: { connectorId: string; catalogId?: string } | null) =>
+      !!flow && (flow.catalogId === entry.id || connectedRows.some((c) => c.id === flow.connectorId))
+    const isOAuthWaiting = waitingHere(activeFlow)
+    const isCliWaiting = waitingHere(activeCliFlow)
     const isWaiting = isOAuthWaiting || isCliWaiting
     const isCliMissing = cliMissingTarget === entry.id
     const detailErr = flowError?.targetId === entry.id ? flowError.message : null
@@ -1325,15 +1329,7 @@ export function Connectors() {
             </div>
           </div>
           <div className="conn-detail-actions">
-            {isWaiting ? (
-              <button
-                type="button"
-                className="conn-pill-btn"
-                onClick={() => void cancelFlow()}
-              >
-                {t('common.cancel')}
-              </button>
-            ) : isConnected ? (
+            {isWaiting ? null /* the waiting band below has Cancel */ : isConnected ? (
               <>
                 <span className="conn-pill-status">
                   <CheckIcon size={14} />
@@ -1397,7 +1393,7 @@ export function Connectors() {
 
         {isOAuthWaiting && (
           <div className="conn-banner" role="status">
-            <span className="conn-banner-text">{t('conn.oauthWaiting')}</span>
+            <span className="conn-banner-text">{activeFlow?.handsTo ? t('conn.oauthWaitingTo', { host: activeFlow.handsTo }) : t('conn.oauthWaiting')}</span>
             <button type="button" className="btn conn-small-btn" onClick={() => void cancelFlow()}>
               {t('common.cancel')}
             </button>
@@ -1447,7 +1443,7 @@ export function Connectors() {
         {connectedRows.length > 0 && (
           <section className="conn-detail-sec" aria-label={t('conn.saved')}>
             <h3 className="conn-detail-heading">{t('conn.saved')}</h3>
-            <div className="conn-saved-list">{connectedRows.map(renderSavedRow)}</div>
+            <div className="conn-saved-list">{connectedRows.map((c) => renderSavedRow(c, true))}</div>
           </section>
         )}
 
@@ -1575,7 +1571,7 @@ export function Connectors() {
           {visibleSaved.length > 0 && (
             <section className="conn-sec conn-sec-saved" aria-label={t('conn.saved')}>
               <h3 className="conn-sec-title">{t('conn.saved')}</h3>
-              <div className="conn-saved-list">{visibleSaved.map(renderSavedRow)}</div>
+              <div className="conn-saved-list">{visibleSaved.map((c) => renderSavedRow(c))}</div>
             </section>
           )}
 

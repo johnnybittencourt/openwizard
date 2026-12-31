@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
@@ -117,5 +118,30 @@ test('desktop sessions: each one starts closed, with copy and full screen only',
     assert.equal(check(null, perm), want, perm)
   }
   assert.equal(file().status, 403)
+  // The app's own page: its panel recording asks for the screen, granted only once armed.
+  for (const [perm, armed, want] of [['notifications', false, true], ['clipboard-sanitized-write', false, true], ['display-capture', false, false],
+    ['display-capture', true, true], ['media', true, false], ['fullscreen', true, false]] as const) assert.equal(access.appMay(perm, armed), want, `${perm} ${armed}`)
+  for (const [armed, local, want] of [[null, true, false], [{ at: 1000 }, true, true], [{ at: 1000 }, false, false], [{ at: -5000 }, true, false]] as const)
+    assert.equal(access.recording(armed, local, 2000), want)
   assert.match(read('main.cjs'), /^app\.on\('session-created', closeSession\)/m)
+})
+
+test('the folder window opens where the last folder was picked, also after a restart; closing it or losing that place changes nothing', async (t) => {
+  const { folderPicker } = createRequire(import.meta.url)(path.join(desktop, 'pick-folder.cjs'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ow-pick-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const projects = path.join(dir, 'projects')
+  fs.mkdirSync(projects)
+  const file = path.join(dir, 'last-folder')
+  const pick = async (answer: string[]) => {
+    let from: string | undefined
+    const got = await folderPicker(async (o: { defaultPath?: string }) => (from = o.defaultPath, { filePaths: answer }), file)()
+    return { got, from }
+  }
+  const picked = path.join(projects, 'site')
+  assert.deepEqual(await pick([picked]), { got: picked, from: undefined })
+  assert.deepEqual(await pick([]), { got: null, from: projects })
+  assert.deepEqual(await pick([]), { got: null, from: projects })
+  fs.rmdirSync(projects)
+  assert.deepEqual(await pick([]), { got: null, from: undefined })
 })

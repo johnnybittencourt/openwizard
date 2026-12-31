@@ -38,6 +38,36 @@ export interface EmbeddedReleaseEntry {
  * still see "What's new" on first launch even when the previous updater did not save notes.
  */
 export const EMBEDDED_RELEASE_NOTES: Readonly<Record<string, EmbeddedReleaseEntry>> = {
+  '1.1.5': {
+    en: [
+      '### Improved',
+      '- The warning about two AIs in the same file now also counts what they change through terminal commands. When it is not clear who made a change, it names no one.',
+      '- You can pick the language on the first screen, and the first-use texts are simpler.',
+      '- The sharing page is shorter, and still shows the safety notes when you create a share.',
+      '### Fixed',
+      '- The app runs on a newer base (Electron 45) with the latest security fixes. We recommend updating.',
+      '- An AI can take a screenshot of the app\'s browser also with the panel closed, or with the window covered or minimized.',
+      '- Recording a page open in the panel works again.',
+      '- When you open a folder, the window starts at the last place you used.',
+      '- When you connect a service, there is a single Cancel button while the app waits for the sign-in.',
+      '### Good to know',
+      '- On a Mac, this version needs macOS 13 or newer. macOS 12 stays on 1.1.4.',
+    ].join('\n'),
+    'pt-BR': [
+      '### Melhorado',
+      '- O aviso de duas IAs no mesmo arquivo agora também conta o que elas mudam por comandos de terminal. Na dúvida sobre quem mudou, ele não aponta ninguém.',
+      '- O idioma pode ser escolhido já na primeira tela, e os textos do primeiro uso ficaram mais simples.',
+      '- A página de compartilhamento ficou mais curta, sem esconder os avisos de segurança ao criar um compartilhamento.',
+      '### Corrigido',
+      '- O programa roda sobre uma base mais nova (Electron 45), com as correções de segurança mais recentes. Recomendamos atualizar.',
+      '- Uma IA consegue tirar print do navegador do app também com o painel fechado, ou com a janela coberta ou minimizada.',
+      '- Gravar uma página aberta no painel volta a funcionar.',
+      '- Ao abrir uma pasta, a janela começa no último lugar que você usou.',
+      '- Ao conectar um serviço, há um só botão Cancelar enquanto o app espera o login.',
+      '### Bom saber',
+      '- No Mac, esta versão precisa do macOS 13 ou mais novo. Quem está no macOS 12 continua na 1.1.4.',
+    ].join('\n'),
+  },
   '1.1.4': {
     en: [
       '### New',

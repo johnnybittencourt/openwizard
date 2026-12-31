@@ -436,6 +436,19 @@ a.seg-opt:focus-visible {
   background: var(--surface);
   color: var(--text);
 }
+/* Two classes: it also has to win over .card select, which leaves no room for the arrow. */
+.select.select-quiet select {
+  field-sizing: content;
+  min-width: 0;
+  padding: 0 var(--space-32) 0 var(--space-12);
+  border-color: transparent;
+  background: none;
+  color: var(--text-2);
+}
+.select.select-quiet select:hover {
+  background: var(--hover);
+  color: var(--text);
+}
 .select svg {
   position: absolute;
   right: var(--space-12);

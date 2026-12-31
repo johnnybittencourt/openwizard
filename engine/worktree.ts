@@ -74,7 +74,7 @@ export async function create(c: RouteCtx, body: unknown): Promise<RouteOut> {
     // branch when that exists.
     if (!whole && onDisk && !getConv(c.db, conversationId)) {
       try {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
+        await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 }) // rmSync would stop the engine while it waits for a held folder
       } catch (e) {
         return say(409, { error: 'other', text: tail(String((e as Error).message ?? e)) })
       }

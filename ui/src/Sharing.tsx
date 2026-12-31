@@ -17,6 +17,7 @@ import { defaultDeviceName } from './Pair.js'
 import { usePrefs } from './prefs.js'
 import { SelectMenu, type SelectOption } from './SelectMenu.js'
 import { Row, Switch } from './Settings.js'
+import { Advanced } from './SettingsPages.js'
 import { getClientSetting, setSetting } from './settingsStore.js'
 import { errorKey, useTime } from './status.js'
 import { failed, useEngineState, useStore } from './store.js'
@@ -175,8 +176,12 @@ export function Sharing() {
         )}
       </div>
 
-      <h3 className="group-title">{t('share.peerLinks')}</h3>
-      <PeerLinks links={links} onChange={reload} />
+      {links?.length ? (
+        <>
+          <h3 className="group-title">{t('share.peerLinks')}</h3>
+          <PeerLinks links={links} onChange={reload} />
+        </>
+      ) : <Advanced name={t('share.peerLinks')} what={t('share.peerLinksWhat')} testid="peer-links-fold"><PeerLinks links={links} onChange={reload} /></Advanced>}
     </>
   )
 }
@@ -283,7 +288,9 @@ function ShareCard({ sh, fresh, onChange }: { sh: ShareView; fresh: boolean; onC
         </button>
       </header>
 
-      <ScopeRows kind={sh.kind} scopes={sh.scopes} prefix="share-scope" onChange={(scopes) => void post(`${base}/scopes`, { scopes }).then(onChange)} />
+      <Advanced inCard name={t('share.can')} what={sh.scopes.map((x) => t(`share.scope.${x}`)).join(' · ')} testid="share-card-scopes">
+        <ScopeRows kind={sh.kind} scopes={sh.scopes} prefix="share-scope" onChange={(scopes) => void post(`${base}/scopes`, { scopes }).then(onChange)} />
+      </Advanced>
 
       <Row title={t('share.invite')} desc={sh.invites.length ? t('share.invitesOpen', { n: sh.invites.length }) : t('share.inviteDesc')}>
         <span className="share-invite">

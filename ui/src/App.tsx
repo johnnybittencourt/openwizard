@@ -44,7 +44,7 @@ import { useWorkspaceSync } from './workspaceSync.js'
 import { handleBrowserAction } from './browserControl.js'
 import { noteGuest, PairPage, UnpairedPage } from './Pair.js'
 import { GuestBand, JoinPage, PeerPage } from './Sharing.js'
-import { Settings, settingsPath } from './Settings.js'
+import { LanguageSelect, Settings, settingsPath } from './Settings.js'
 import { initSnapShots } from './snapshots.js'
 import { SkillDialog } from './SkillDialog.js'
 import { useSideOverlay } from './side.js'
@@ -1090,6 +1090,7 @@ function NewDraft({ scope }: { scope: string | null }) {
         )}
       </div>
       <Composer key={newDraftKey(scope)} draftKey={newDraftKey(scope)} projectId={scope} />
+      {s && !s.caller?.guest && !s.conversations.length && <LanguageSelect quiet />}
       <HomeCards scope={scope} />
     </div>
   )

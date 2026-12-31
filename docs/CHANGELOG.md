@@ -2,6 +2,18 @@
 
 Formato inspirado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/). Versões seguem [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.1.5] - 2026-12-31
+
+- O programa roda sobre uma base mais nova (Electron 45), com as correções de segurança mais recentes. Recomendamos atualizar.
+- O aviso de duas IAs no mesmo arquivo agora também conta o que elas mudam por comandos de terminal. Na dúvida sobre quem mudou, ele não aponta ninguém.
+- O idioma pode ser escolhido já na primeira tela, e os textos do primeiro uso ficaram mais simples.
+- A página de compartilhamento ficou mais curta, sem esconder os avisos de segurança ao criar um compartilhamento.
+- Uma IA consegue tirar print do navegador do app também com o painel fechado, ou com a janela coberta ou minimizada.
+- Gravar uma página aberta no painel volta a funcionar.
+- Ao abrir uma pasta, a janela começa no último lugar que você usou.
+- Ao conectar um serviço, há um só botão Cancelar enquanto o app espera o login.
+- No Mac, esta versão precisa do macOS 13 ou mais novo. Quem está no macOS 12 continua na 1.1.4.
+
 ## [1.1.4] - 2026-12-31
 
 - Em um projeto compartilhado, quem pode conversar também cria e edita notas do Segundo Cérebro e cartões do Kanban, e todos veem na hora. Quem só pode ver continua só lendo, e excluir continua com o dono.

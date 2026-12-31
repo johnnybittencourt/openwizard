@@ -1705,7 +1705,7 @@ app.whenReady().then(async () => {
       try {
         await openConv(CONV.arquivo)
         const ed = `document.querySelector('.panel-col [data-testid=file-preview]')`
-        clipboard.writeText('sentinel-nao-copiar')
+        await clipboard.writeText('sentinel-nao-copiar')
 
         // 1. Markdown file link with :line -> opens codigo.ts in Monaco
         await until(`!!document.querySelector('[data-testid=md-file-link]')`, 'link de arquivo no markdown')
@@ -1742,7 +1742,7 @@ app.whenReady().then(async () => {
         await until(`!${tid('chat-target-menu')}`, 'menu de contexto fechou')
 
         // Clipboard was never overwritten by any left-click
-        ok(clipboard.readText() === 'sentinel-nao-copiar', `área de transferência mudou no clique: ${JSON.stringify(clipboard.readText())}`)
+        ok((await clipboard.readText()) === 'sentinel-nao-copiar', `área de transferência mudou no clique: ${JSON.stringify(await clipboard.readText())}`)
         await click('panel-toggle')
       } finally {
         srv.close()
@@ -1803,16 +1803,16 @@ app.whenReady().then(async () => {
       await reload()
       await openConv(CONV.md)
       await until(`!!${tid('table-copy-csv')}`, 'tabela com Copiar como CSV')
-      clipboard.writeText('')
+      await clipboard.writeText('')
       await press('table-copy-csv')
-      for (let i = 0; i < 20 && !clipboard.readText(); i++) await sleep(100)
-      ok(clipboard.readText().replace(/\r\n/g, '\n').trim() === 'Fruta,Preço\nlaranja,"2,50"\n"""uva, verde""",4', `CSV: ${JSON.stringify(clipboard.readText())}`)
+      for (let i = 0; i < 20 && !(await clipboard.readText()); i++) await sleep(100)
+      ok((await clipboard.readText()).replace(/\r\n/g, '\n').trim() === 'Fruta,Preço\nlaranja,"2,50"\n"""uva, verde""",4', `CSV: ${JSON.stringify(await clipboard.readText())}`)
       await press('table-copy-md')
       await sleep(400)
-      ok(clipboard.readText().includes('| Fruta | Preço |') && clipboard.readText().includes('|:--|--:|'), `Markdown: ${JSON.stringify(clipboard.readText())}`)
+      ok((await clipboard.readText()).includes('| Fruta | Preço |') && (await clipboard.readText()).includes('|:--|--:|'), `Markdown: ${JSON.stringify(await clipboard.readText())}`)
       await press('code-copy', 0)
       await sleep(400)
-      ok(clipboard.readText().trim() === 'console.log("oi")', `código: ${JSON.stringify(clipboard.readText())}`)
+      ok((await clipboard.readText()).trim() === 'console.log("oi")', `código: ${JSON.stringify(await clipboard.readText())}`)
       // Drawn, with its own letters and stylesheet: a new version of the library changes all three.
       await until(`!!document.querySelector('[data-testid=msg-agent] .md-math-block .mfrac') && [...document.fonts].some((f) => /KaTeX_Main/.test(f.family) && f.status === 'loaded')
         && getComputedStyle(document.querySelector('[data-testid=msg-agent] .katex-mathml')).position === 'absolute'`, 'fórmula desenhada')
@@ -1958,11 +1958,11 @@ app.whenReady().then(async () => {
       await openConv(c)
       scenario(slowWriter(70))
       await sendText('Escreva bastante.')
-      await until(said('Depois 5'), 'a resposta crescendo', 15_000)
+      await until("!!" + said('Depois 5'), 'a resposta crescendo', 15_000)
       ok(await js(`${TL}.scrollHeight - ${TL}.scrollTop - ${TL}.clientHeight <= 4`), 'a conversa não acompanhou o fim')
       // A small move up stays where the person left it, however much is written below.
       const small = await js(`${TL}.scrollTop -= 30, ${TL}.scrollTop`)
-      await until(said('Depois 12'), 'mais texto')
+      await until("!!" + said('Depois 12'), 'mais texto')
       const after = await js(`${TL}.scrollTop`)
       ok(Math.abs(after - small) < 2, `a leitura voltou para o fim: ${small} -> ${after}`)
       await until(`!!${tid('to-bottom')}`, 'botão de ir ao fim quando o texto se afasta')
@@ -1987,10 +1987,10 @@ app.whenReady().then(async () => {
       await openConv(c2)
       scenario(slowWriter(30))
       await sendText('Escreva um pouco.')
-      await until(said('Depois 5'), 'a resposta crescendo', 15_000)
+      await until("!!" + said('Depois 5'), 'a resposta crescendo', 15_000)
       // Text can land before the page hears of the scroll (a slow machine): the person who went up stays there.
       await js(`window.__hold = (e) => e.stopImmediatePropagation(), addEventListener('scroll', window.__hold, true), ${TL}.scrollTop = 0`)
-      try { await until(said('Depois 9'), 'texto antes do aviso de rolagem') } finally { await js(`removeEventListener('scroll', window.__hold, true)`) }
+      try { await until("!!" + said('Depois 9'), 'texto antes do aviso de rolagem') } finally { await js(`removeEventListener('scroll', window.__hold, true)`) }
       ok(await js(`${TL}.scrollTop < 40`), 'o texto novo levou de volta ao fim quem tinha subido')
       await js(`${TL}.dispatchEvent(new Event('scroll'))`)
       await until(`!!${tid('to-bottom')}`, 'botão de ir ao fim')
@@ -3341,6 +3341,27 @@ app.whenReady().then(async () => {
       const actions = await js(`${all('share-audit-row')}.map((e) => e.dataset.action)`)
       ok(JSON.stringify(actions.slice(0, 5)) === JSON.stringify(['held', 'held', 'joined', 'invited', 'created']), `registro: ${actions.join(', ')}`)
       ok((await js('document.documentElement.scrollWidth')) <= W + 1, 'rolagem horizontal no Compartilhamento')
+      // What each person may do and lending AIs are folded: the names of what is on stay in sight, the rest one click away.
+      ok((await js(`${tid('share-card-scopes')}.open`)) === false && (await text('share-card-scopes')).includes(T('share.scope.team')), 'permissões resumidas no cartão')
+      ok(await js(`${tid('peer-links-fold')}.open === false`), 'Minhas IAs em projetos de outros recolhido')
+      await click('share-new-target')
+      await js(`document.querySelector('.pop:popover-open')?.hidePopover()`)
+      for (const w of [900, W]) {
+        await width(w)
+        for (const theme of ['dark', 'light']) {
+          await js(`document.documentElement.dataset.theme = '${theme}'`)
+          for (const [at, id] of [['topo', 'sharing-intro'], ['novo', 'share-new'], ['aparelhos', 'set-devices']]) {
+            await js(`${tid(id)}.scrollIntoView({ block: 'start', behavior: 'instant' })`)
+            await shot(`compartilhar-${at}-${theme === 'light' ? 'claro' : 'escuro'}-${w}`)
+          }
+        }
+        await js(`delete document.documentElement.dataset.theme`)
+      }
+      await js(`${tid('share-card-scopes')}.open = true`)
+      await js(`${tid('share-card')}.scrollIntoView({ block: 'start' })`)
+      ok(await visible('share-scope-run'), 'permissões abertas no cartão')
+      await shot('compartilhar-permissoes')
+      await js(`${tid('share-card-scopes')}.open = false`)
       await sleep(200)
       await shot('compartilhamento')
       await js(`document.documentElement.dataset.theme = 'light'`)
@@ -3758,6 +3779,53 @@ app.whenReady().then(async () => {
       await click('connector-connect')
       await until(`/não aceitou/.test(document.querySelector('.conn-detail-err')?.innerText ?? '')`, 'recusa em palavras simples')
       await shot('conector-recusa')
+      await js(`document.querySelector('.conn-crumb-btn').click()`)
+      // Waiting for the browser: one Cancel, and it takes back the connector that was only waiting.
+      await click('connector-cat-notion')
+      await until(`!!${tid('connector-connect')}`, 'detalhe do Notion')
+      const savedConns = async () => (await api('/api/connectors')).body.connectors.length
+      const connsBefore = await savedConns()
+      await js(`(() => { const real = window.fetch, open = window.open; window.open = () => null
+        window.__undo = () => { window.fetch = real; window.open = open }
+        const say = (x) => Promise.resolve(new Response(JSON.stringify(x), { status: 200, headers: { 'content-type': 'application/json' } }))
+        window.fetch = (u, o) => /\\/connectors\\/signin\\/cancel$/.test(String(u)) ? (window.__cancelled = true, say({ ok: true }))
+          : /\\/connectors\\/signin$/.test(String(u)) ? say({ flowId: 'tour', url: 'about:blank', handsTo: '' })
+          : /\\/connectors\\/signin\\//.test(String(u)) ? say({ phase: 'waiting' }) : real(u, o) })()`)
+      await click('connector-connect')
+      const cancels = `[...${tid('connector-detail')}.querySelectorAll('button')].filter((b) => b.innerText.trim() === ${JSON.stringify(T('common.cancel'))})`
+      await until(`!!${tid('connector-detail')}.querySelector('.conn-banner')`, 'aguardando o navegador')
+      ok((await js(`${cancels}.length`)) === 1, `botões Cancelar na espera: ${await js(`${cancels}.length`)}`)
+      ok((await savedConns()) === connsBefore + 1, 'conector à espera do login')
+      for (const w of [W, 900]) {
+        await width(w)
+        await shot(`conector-aguardando-${w}`)
+        nativeTheme.themeSource = 'light'
+        await sleep(400)
+        await shot(`conector-aguardando-claro-${w}`)
+        nativeTheme.themeSource = 'dark'
+        await sleep(400)
+      }
+      await width(W)
+      await js(`${cancels}[0].click()`)
+      await until(`!!${tid('connector-connect')} && !${tid('connector-detail')}.querySelector('.conn-banner') && window.__cancelled`, 'Cancelar volta ao Conectar')
+      for (let i = 0; (await savedConns()) !== connsBefore; i++) ok(i < 50, 'o conector cancelado ficou salvo'), await sleep(100)
+      // A saved one signing in again: still one Cancel, and cancelling keeps the connector.
+      const again = await api('/api/connectors', { method: 'POST', body: JSON.stringify({ name: 'Notion', kind: 'remote', brand: 'notion', catalogId: 'notion', auth: 'oauth', url: 'https://mcp.notion.com/mcp', enabled: true, projects: null, agents: null }) })
+      await js(`location.hash = '#/configuracoes/memoria'`)
+      await until(`!${tid('connector-detail')}`, 'saiu dos conectores')
+      await js(`location.hash = '#/configuracoes/conectores'`)
+      await until(`!!${tid('connector-cat-notion')}`, 'de volta aos conectores')
+      await click('connector-cat-notion')
+      await until(`!!${tid('connector-detail')}?.querySelector('[data-testid=connector-item]')`, 'Notion salvo no detalhe')
+      await click('connector-connect')
+      await until(`${cancels}.length > 0`, 'aguardando o novo login')
+      ok((await js(`${cancels}.length`)) === 1, `botões Cancelar no novo login: ${await js(`${cancels}.length`)}`)
+      await shot('conector-novo-login')
+      await js(`${cancels}[0].click()`)
+      await until(`${cancels}.length === 0`, 'novo login cancelado')
+      ok((await savedConns()) === connsBefore + 1, 'cancelar o novo login apagou o conector salvo')
+      await api('/api/connectors/remove', { method: 'POST', body: JSON.stringify({ id: again.body.connector.id }) })
+      await js(`window.__undo()`)
       await js(`document.querySelector('.conn-crumb-btn').click()`)
       await click('connector-cat-monday')
       await until(`/monday MCP/.test(${tid('connector-note')}?.innerText ?? '')`, 'aviso do monday.com')

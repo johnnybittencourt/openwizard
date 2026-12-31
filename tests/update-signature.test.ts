@@ -91,6 +91,21 @@ test('the Mac feed lists the Apple Silicon zip first: apps up to 1.0.21 take the
   assert.equal(reasonOf(() => checkRelease(feed, '1.1.0', r.keys, 'darwin')), 'accepted')
 })
 
+test('the Mac feed carries the oldest system the app runs on, signed with the rest: an older Mac is not offered a version it cannot open', async (t) => {
+  const r = await release(t)
+  await signRelease(r.out, r.key.file, r.keys)
+  await signRelease(r.out, r.key.file, r.keys)
+  const feed = r.feed('latest-mac.yml')
+  assert.equal(feed.minimumSystemVersion, '22.0.0') // macOS 13
+  assert.equal(r.feed('latest.yml').minimumSystemVersion, undefined)
+  const { AppUpdater } = createRequire(import.meta.url)('electron-updater/out/AppUpdater.js')
+  const offered = (system: string): boolean => {
+    t.mock.method(os, 'release', () => system)
+    return AppUpdater.prototype.checkIfUpdateSupported.call({ _logger: { info() {}, warn() {} } }, feed)
+  }
+  assert.deepEqual(['21.6.0', '22.0.0', '25.1.0'].map(offered), [false, true, true])
+})
+
 test('signed update: an old release dressed up as a new one is refused', async (t) => {
   const r = await release(t, '1.1.0')
   await signRelease(r.out, r.key.file, r.keys)

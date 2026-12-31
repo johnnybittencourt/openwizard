@@ -9,6 +9,7 @@ import type { Clock } from './clock.js'
 import { type Db, tx } from './db.js'
 import type { AuthContext } from './devices.js'
 import { decideAfterEnd, MAYBE_WRITTEN } from './failure.js'
+import { real } from './gitexec.js'
 import { type BuiltInput, buildInput, type Msg } from './handoff.js'
 import { BOT_TOOLS, type BotPreamble, buildBotPreamble, projectIndex } from './botPreamble.js'
 import { helperUsageReport } from './helperUsage.js'
@@ -1668,8 +1669,10 @@ const HANDLERS: { [K in CommandType]: Handler<K> } = {
     // Clean up any import metadata pointing to this account so re-adding or re-importing leaves no stale mapping.
     run(w.db, `DELETE FROM kv WHERE key IN (?, ?, ?, ?) OR (key LIKE 'import:%' AND (value = ? OR value = ?))`,
       `import:account_home:${x.id}`, `import:antigravity_auth:${x.id}`, `import:account:${x.id}`, `import:provider_instance:${x.id}`, x.id, JSON.stringify(x.id))
-    // The login goes with it: its folder holds the credentials. Best effort; a locked file stays until the next delete.
-    try { fs.rmSync(accountHome(w.ctx, x.id), { recursive: true, force: true, maxRetries: 3 }) } catch { /* see above */ }
+    // The login goes with it: its folder holds the credentials. Best effort; one still held (a sign-in ending) is tried again
+    // in the background, because rmSync's own retries would stop the engine.
+    const home = accountHome(w.ctx, x.id)
+    try { fs.rmSync(home, { recursive: true, force: true }) } catch { void fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 1000 }).catch(() => {}) }
     for (const a of detached) agentChanged(w, a.id)
     emit(w, 'engine', 'account.changed', { accountId: x.id, provider: x.provider })
     return { accountId: x.id }
@@ -2620,9 +2623,52 @@ function shrunkNote(w: W, ln: string, c: Conversation): { text: string; skip: Se
 
 /** When a worker sub-chat's turn settles, delivers its final result back to the parent conversation once per turn. */
 type Neighbour = { id: string; conversation_id: string; title: string; name: string; cwd: string; created_at: number; ended_at: number | null }
-export const editedBy = (db: Db, turnId: string, cwd: string): Map<string, string> => new Map(many<{ target: string }>(db, `SELECT DISTINCT target FROM tool_calls
-  WHERE turn_id = ? AND target IS NOT NULL AND verb IN ('edit','create') AND state = 'ok'`, turnId)
-  .flatMap((r) => r.target.split(', ')).map((f) => [folderKey(path.resolve(cwd, f)), path.resolve(cwd, f)]))
+/** One file, one key: a folder opened through a link has two spellings, and each tool picks its own. Gives [key, path as this chat spells it]. */
+const fileIn = (cwd: string) => {
+  const there = real(cwd)
+  return (f: string): readonly [string, string] => {
+    const file = path.resolve(cwd, f), sub = within(file, cwd) ? path.relative(cwd, file) : within(file, there) ? path.relative(there, file) : null
+    return sub === null ? [folderKey(file), file] : [folderKey(path.join(there, sub)), path.join(cwd, sub)]
+  }
+}
+export const editedBy = (db: Db, turnId: string, cwd: string, except = ''): Map<string, string> => new Map(many<{ target: string }>(db, `SELECT DISTINCT target FROM tool_calls
+  WHERE turn_id = ? AND id <> ? AND target IS NOT NULL AND verb IN ('edit','create') AND state = 'ok'`, turnId, except)
+  .flatMap((r) => r.target.split(', ')).map(fileIn(cwd)))
+/** editedBy, plus what its terminal commands wrote. */
+const changedBy = (db: Db, turnId: string, cwd: string, except?: string): Map<string, string> => new Map([...editedBy(db, turnId, cwd, except),
+  ...many<{ f: string }>(db, `SELECT DISTINCT j.value f FROM tool_calls x, json_each(x.cp, '$.w') j WHERE x.turn_id = ? AND x.cp IS NOT NULL`, turnId)
+    .map((r) => r.f).map(fileIn(cwd))])
+/** Of the files a restore point found changed, those this turn's own commands wrote. The folder is shared, so the last write must
+ *  fall inside one of its commands and inside no step of another AI that could have written that file; in doubt, nobody is named. */
+function writtenByCommands({ db, now }: W, t: Turn, cwd: string, wrote: { path: string; at: number }[]): string[] {
+  const terminal = `x.name LIKE '%terminal\\_send' ESCAPE '\\'`
+  // ponytail: an hour back finds what an ended turn left in the background; an older watcher is missed.
+  // A step that waited for a yes only began when it came (the app's terminal asks without naming its step). A second of slack: a CLI may announce it late.
+  const span = `coalesce((SELECT max(coalesce(a.closed_at, ${now})) FROM attention a WHERE a.conversation_id = t.conversation_id AND a.turn_id = t.id
+      AND (a.tool_id = x.id OR (${terminal} AND a.tool_id IS NULL AND a.kind = 'approval' AND a.created_at BETWEEN x.started_at AND coalesce(x.ended_at, ${now})))), x.started_at) - 1000 a,
+    coalesce(x.ended_at, t.ended_at, ${now}) b`
+  const command = `(x.verb = 'command' OR ${terminal})`
+  const own = many<{ a: number; b: number }>(db, `SELECT ${span} FROM tool_calls x JOIN turns t ON t.id = x.turn_id WHERE t.id = ? AND x.state <> 'denied' AND ${command}`, t.id)
+  const mine = wrote.filter((f) => own.some((x) => f.at >= x.a && f.at <= x.b))
+  if (!mine.length) return []
+  const others = many<{ a: number; b: number; cwd: string; target: string | null; edit: number; bg: number }>(db, `SELECT ${span}, c.cwd, x.target, x.verb IN ('edit','create') edit,
+      coalesce(x.input LIKE '%"run_in_background": true%' OR (x.verb = 'command' AND length(CAST(x.input AS BLOB)) >= ${MAX.toolInput}), 0) bg /* cut there, the flag may be gone */
+    FROM turns t JOIN conversations c ON c.id = t.conversation_id JOIN agents g ON g.id = t.agent_id JOIN tool_calls x ON x.turn_id = t.id
+    WHERE t.id <> ? AND g.peer_person_id IS NULL AND t.id IN (SELECT id FROM turns WHERE state IN ${ACTIVE} UNION ALL SELECT id FROM turns WHERE ended_at > ?) /* an OR here reads every step ever stored */ AND x.state <> 'denied'
+      AND (${command} OR x.kind IN ('file_change','other','subagent') OR (x.kind = 'mcp' AND x.name NOT LIKE ? AND x.name NOT LIKE ?))`, t.id, Math.min(t.created_at, now - 3_600_000), `mcp__${BRAND.id}__%`, `${BRAND.id}/%`)
+  const first = Math.min(...mine.map((f) => f.at)), near = new Map([...new Set(others.map((x) => x.cwd))].map((d) => [d, overlaps(d, cwd)]))
+  // A subagent counts as a writer: not every CLI reports what it runs inside. An edit of 50 files may have had more (toolTarget).
+  const writers = others.filter((x) => x.bg || x.b >= first).map((x) => {
+    const files = x.edit && x.target ? x.target.split(', ') : []
+    return { ...x, files: files.length && files.length < 50 ? new Set(files.map(fileIn(x.cwd)).map(([k]) => k)) : undefined }
+  })
+  const here = fileIn(cwd)
+  return mine.filter((f) => {
+    const [key, file] = here(f.path)
+    // One left in the background may write at any time after.
+    return !writers.some((x) => f.at >= x.a && (x.bg || f.at <= x.b) && (!x.files || x.files.has(key)) && (near.get(x.cwd) || within(file, x.cwd)))
+  }).map((f) => f.path)
+}
 /** The turns stopped inside delegate_task until this one answers (or answered), all the way up: each asked at its own end. */
 function waitingFor(db: Db, turn: { id: string; conversation_id: string; ended_at: number | null }, now: number): Set<string> {
   const ids = new Set<string>()
@@ -2655,32 +2701,40 @@ function alongside(w: W, t: Turn, c: Conversation): string {
   const lang = w.ctx.settings().lang
   const boss = workerOf(c.channel)?.worker_of
   const list = neighbours(w, t, c).filter((n) => n.ended_at === null).flatMap((n) => {
-    const files = editedBy(w.db, n.id, n.cwd)
+    const files = changedBy(w.db, n.id, n.cwd)
     if (!files.size && n.conversation_id === boss) return [] // the chat that asked, waiting for this one
     return [`${n.name}${files.size ? `, ${format(lang, 'worker.changed', { files: fileList(c.cwd, files.values()) })}` : ''}`]
   })
   return list.length ? format(lang, 'worker.alongside', { list: list.slice(0, 6).join('; ') }) : ''
 }
-/** The file this step just changed was changed by another AI meanwhile: said once per file, in both chats. */
-function sameFile(w: W, t: Turn, toolId: string): void {
-  if (getAgent(w.db, t.agent_id)?.peer_person_id) return // a guest's AI works on their computer, not in this folder
+/** The files this edit just changed. */
+function editedNow(w: W, t: Turn, toolId: string): void {
   const call = one<ToolCall>(w.db, `SELECT * FROM tool_calls WHERE turn_id = ? AND id = ? AND state = 'ok' AND verb IN ('edit','create') AND target IS NOT NULL`, t.id, toolId)
   if (!call) return
   const c = getConv(w.db, t.conversation_id)!
-  const key = (f: string) => folderKey(path.resolve(c.cwd, f))
-  const before = new Set(many<{ target: string }>(w.db, `SELECT target FROM tool_calls WHERE turn_id = ? AND id <> ? AND state = 'ok' AND verb IN ('edit','create') AND target IS NOT NULL`,
-    t.id, toolId).flatMap((r) => r.target.split(', ')).map(key))
-  const files = new Map(call.target!.split(', ').map((f) => [key(f), f] as const).filter(([k]) => !before.has(k)))
-  if (!files.size) return
-  const others = neighbours(w, t, c).map((n) => ({ ...n, files: editedBy(w.db, n.id, n.cwd) }))
+  const before = changedBy(w.db, t.id, c.cwd, toolId)
+  sameFile(w, t, c, new Map(call.target!.split(', ').map(fileIn(c.cwd)).filter(([k]) => !before.has(k))))
+}
+/** Outside the chat's folder (the project may be part of a repository) no full path: guests read these notices. */
+const seenFrom = (file: string, cwd: string): string => {
+  if (within(file, cwd)) return relative(file, cwd)
+  const up = path.relative(cwd, file)
+  return path.isAbsolute(up) ? path.basename(file) : up.replaceAll('\\', '/') // absolute: another drive
+}
+/** Files this turn changed for the first time that another AI changed meanwhile: said once per file, in both chats. */
+function sameFile(w: W, t: Turn, c: Conversation, files: Map<string, string>): void {
+  if (!files.size || getAgent(w.db, t.agent_id)?.peer_person_id) return // a guest's AI works on their computer, not in this folder
+  const others = neighbours(w, t, c).map((n) => ({ ...n, files: changedBy(w.db, n.id, n.cwd) }))
   const me = getAgent(w.db, t.agent_id)?.name ?? ''
+  let left = 8 // ponytail: one command may rewrite every file of the other; past these the chat would be all warnings
   for (const [k, file] of files) {
     const same = others.filter((x) => x.files.has(k))
     if (!same.length) continue
-    notice(w, c.id, { code: 'same_file', params: { file: relative(path.resolve(c.cwd, file), c.cwd), name: same[0]!.name, chat: same[0]!.title || '…' } })
+    if (!left--) return
+    notice(w, c.id, { code: 'same_file', params: { file: seenFrom(file, c.cwd), name: same[0]!.name, chat: same[0]!.title || '…' } })
     // Those that changed it before are told in their chat too. `first`: their coordinator hears it once, from this one.
     for (const n of same) {
-      const theirs = relative(n.files.get(k)!, n.cwd)
+      const theirs = seenFrom(n.files.get(k)!, n.cwd)
       if (n.conversation_id !== c.id && !clashes(w.db, n, true).includes(theirs))
         notice(w, n.conversation_id, { code: 'same_file', params: { file: theirs, name: me, chat: c.title || '…', first: 1 } })
     }
@@ -3446,7 +3500,7 @@ export function facts(ctx: StoreCtx): Facts {
       patch(db, 'turns', t.id, { open_tools: JSON.stringify(open), ...(e.phase === 'start' && { acted: 1,
         acted_outward: t.acted_outward || OUTWARD.has(e.kind), first_output_at: t.first_output_at ?? w.now }), ...(e.undoOutward && { acted_outward: 0 }) })
       const view = toolFact(w, t, e)
-      if (e.phase === 'end') sameFile(w, t, e.id)
+      if (e.phase === 'end') editedNow(w, t, e.id)
       // Built field by field: the event never carries the tool's input or output (ADR-042).
       emit(w, conv(t.conversation_id), 'tool.changed', { turnId: t.id, tool: { phase: e.phase, id: e.id, name: e.name, kind: e.kind,
         ...(e.summary && { summary: redact(e.summary) }), ...(e.ok !== undefined && { ok: e.ok }),
@@ -3633,14 +3687,18 @@ export function facts(ctx: StoreCtx): Facts {
     }),
 
     // ponytail: tool ids are unique per provider session in practice; each id updates its newest row.
-    toolCp: (toolIds, cp) => inTx((w) => {
+    toolCp: (toolIds, cp, wrote = []) => inTx((w) => {
       const rows = toolIds.flatMap((id) => {
         const r = one<{ turn_id: string; rowid: number }>(db, 'SELECT turn_id, rowid FROM tool_calls WHERE id = ? ORDER BY rowid DESC LIMIT 1', id)
         return r ? [{ id, ...r }] : []
       })
       if (!rows.length) return
-      for (const r of rows) run(db, 'UPDATE tool_calls SET cp = ? WHERE rowid = ?', JSON.stringify(cp), r.rowid)
-      const t = getTurn(db, rows[0]!.turn_id)!
+      const t = getTurn(db, rows[0]!.turn_id)!, own = getConv(db, t.conversation_id)!
+      const files = writtenByCommands(w, t, own.cwd, wrote)
+      const before = files.length ? changedBy(db, t.id, own.cwd) : undefined
+      const kept = JSON.stringify({ ...cp, ...(files.length && { w: files }) })
+      for (const r of rows) run(db, 'UPDATE tool_calls SET cp = ? WHERE rowid = ?', kept, r.rowid)
+      sameFile(w, t, own, new Map(files.map(fileIn(own.cwd)).filter(([k]) => !before!.has(k))))
       const c = one<Checkpoint>(db, 'SELECT * FROM checkpoints WHERE turn_id = ?', t.id)
       emit(w, conv(t.conversation_id), 'checkpoint.changed', { conversationId: t.conversation_id, turnId: t.id, cp: c ? cpView(c) : null,
         tools: rows.map((r) => ({ id: r.id, cp: toolCpView(cp) })) })

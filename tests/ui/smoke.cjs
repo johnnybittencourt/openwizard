@@ -319,7 +319,30 @@ app.whenReady().then(async () => {
       nativeTheme.themeSource = 'light'
       await expectHtml({ theme: 'light' }, 'tema claro')
       await shot(`primeira-tela-claro-${W}`)
+      const width = async (w) => {
+        await wc.debugger.sendCommand('Emulation.setDeviceMetricsOverride', { width: w, height: H, deviceScaleFactor: 1, mobile: false })
+        await until(`innerWidth === ${w}`, `janela com ${w}px`)
+        await sleep(300)
+      }
+      await width(900)
+      await shot('primeira-tela-claro-900')
       nativeTheme.themeSource = 'dark'
+      await expectHtml({ theme: 'dark' }, 'tema escuro')
+      await shot('primeira-tela-900')
+      await width(W)
+      // The language is chosen right here: the page and the engine follow, and it is remembered.
+      const engineLang = async () => (await (await fetch(`${BASE}/api/state`, auth())).json()).settings.lang
+      const pickLang = async (lang, title) => {
+        await js(`(() => { const s = ${tid('first-lang')}; s.value = '${lang}'; s.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+        await until(`document.documentElement.lang === '${lang}' && document.querySelector('.hero').innerText === ${JSON.stringify(title)}`, `primeira tela em ${lang}`)
+        for (let i = 0; (await engineLang()) !== lang; i++) ok(i < 50, `o motor não ficou em ${lang}`), await sleep(100)
+        ok((await js("localStorage.getItem('openwizard.lang')")) === lang, `idioma ${lang} não ficou salvo`)
+      }
+      ok(await visible('first-lang') && (await js(`${tid('first-lang')}.value`)) === 'pt-BR', 'idioma do sistema na primeira tela')
+      await pickLang('en', 'What are we working on?')
+      await shot('primeira-tela-en')
+      await pickLang('pt-BR', 'No que vamos trabalhar?')
+      await js("localStorage.removeItem('openwizard.lang')")
       await go('#/configuracoes/projetos', 'set-project-list')
       ok(await js(`!!document.querySelector('[data-testid=set-project-list] [data-testid=open-folder]')`), 'página Projetos vazia sem Abrir pasta')
       await shot(`projetos-vazio-${W}`)
@@ -877,6 +900,7 @@ app.whenReady().then(async () => {
       await until(`!!document.querySelector('.onb-import-done') && !${tid('onb-next')}.disabled`, 'importação terminou')
       ok((await js("localStorage.getItem('openwizard.onboarded')")) === null, 'marcada como feita antes de a pessoa fechar')
       await shot(`boas-vindas-importar-${W}`)
+      ok(await js(`parseFloat(getComputedStyle(${tid('onboarding')}.querySelector('[data-testid=first-lang]')).paddingRight) >= 26`), 'a seta cobre o nome do idioma')
       await js(`addEventListener('openwizard:onboarding-done', () => (window.__done = true))`)
       await click('onb-next')
       await until(`!${tid('onboarding')}`, 'janela de importação fechada')
