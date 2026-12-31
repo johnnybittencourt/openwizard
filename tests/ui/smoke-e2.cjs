@@ -4645,7 +4645,7 @@ app.whenReady().then(async () => {
       await go('#/bots', 'bots-search')
       await until(`document.querySelectorAll('.bot-card-own').length >= 100`, 'cem bots na lista')
       const total = await cards()
-      ok(await js(`[...document.querySelectorAll('.bot-card-own')].some((c) => c.innerText.includes('Theo') && c.querySelector('[data-testid^=bot-delete-]').innerText === 'Excluir')`), 'bot de dois projetos diz "Remover do projeto", mas sai de todos')
+      await until(`[...document.querySelectorAll('.bot-card-own')].some((c) => c.innerText.includes('Theo') && c.querySelector('[data-testid^=bot-delete-]').innerText === 'Excluir')`, 'bot de dois projetos diz "Remover do projeto", mas sai de todos')
       await shot('bots-muitos')
       await choose(projects[0])
       await until(`document.querySelectorAll('.bot-card-own').length === 33`, 'só os bots do projeto Loja')
