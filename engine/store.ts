@@ -9,6 +9,7 @@ import type { Clock } from './clock.js'
 import { type Db, tx } from './db.js'
 import type { AuthContext } from './devices.js'
 import { decideAfterEnd, MAYBE_WRITTEN } from './failure.js'
+import { real } from './gitexec.js'
 import { type BuiltInput, buildInput, type Msg } from './handoff.js'
 import { BOT_TOOLS, type BotPreamble, buildBotPreamble, projectIndex } from './botPreamble.js'
 import { helperUsageReport } from './helperUsage.js'
@@ -2622,13 +2623,21 @@ function shrunkNote(w: W, ln: string, c: Conversation): { text: string; skip: Se
 
 /** When a worker sub-chat's turn settles, delivers its final result back to the parent conversation once per turn. */
 type Neighbour = { id: string; conversation_id: string; title: string; name: string; cwd: string; created_at: number; ended_at: number | null }
+/** One file, one key: a folder opened through a link has two spellings, and each tool picks its own. Gives [key, path as this chat spells it]. */
+const fileIn = (cwd: string) => {
+  const there = real(cwd)
+  return (f: string): readonly [string, string] => {
+    const file = path.resolve(cwd, f), sub = within(file, cwd) ? path.relative(cwd, file) : within(file, there) ? path.relative(there, file) : null
+    return sub === null ? [folderKey(file), file] : [folderKey(path.join(there, sub)), path.join(cwd, sub)]
+  }
+}
 export const editedBy = (db: Db, turnId: string, cwd: string, except = ''): Map<string, string> => new Map(many<{ target: string }>(db, `SELECT DISTINCT target FROM tool_calls
   WHERE turn_id = ? AND id <> ? AND target IS NOT NULL AND verb IN ('edit','create') AND state = 'ok'`, turnId, except)
-  .flatMap((r) => r.target.split(', ')).map((f) => [folderKey(path.resolve(cwd, f)), path.resolve(cwd, f)]))
+  .flatMap((r) => r.target.split(', ')).map(fileIn(cwd)))
 /** editedBy, plus what its terminal commands wrote. */
 const changedBy = (db: Db, turnId: string, cwd: string, except?: string): Map<string, string> => new Map([...editedBy(db, turnId, cwd, except),
   ...many<{ f: string }>(db, `SELECT DISTINCT j.value f FROM tool_calls x, json_each(x.cp, '$.w') j WHERE x.turn_id = ? AND x.cp IS NOT NULL`, turnId)
-    .map((r) => [folderKey(path.resolve(cwd, r.f)), path.resolve(cwd, r.f)] as const)])
+    .map((r) => r.f).map(fileIn(cwd))])
 /** Of the files a restore point found changed, those this turn's own commands wrote. The folder is shared, so the last write must
  *  fall inside one of its commands and inside no step of another AI that could have written that file; in doubt, nobody is named. */
 function writtenByCommands({ db, now }: W, t: Turn, cwd: string, wrote: { path: string; at: number }[]): string[] {
@@ -2651,10 +2660,11 @@ function writtenByCommands({ db, now }: W, t: Turn, cwd: string, wrote: { path: 
   // A subagent counts as a writer: not every CLI reports what it runs inside. An edit of 50 files may have had more (toolTarget).
   const writers = others.filter((x) => x.bg || x.b >= first).map((x) => {
     const files = x.edit && x.target ? x.target.split(', ') : []
-    return { ...x, files: files.length && files.length < 50 ? new Set(files.map((p) => folderKey(path.resolve(x.cwd, p)))) : undefined }
+    return { ...x, files: files.length && files.length < 50 ? new Set(files.map(fileIn(x.cwd)).map(([k]) => k)) : undefined }
   })
+  const here = fileIn(cwd)
   return mine.filter((f) => {
-    const file = path.resolve(cwd, f.path), key = folderKey(file)
+    const [key, file] = here(f.path)
     // One left in the background may write at any time after.
     return !writers.some((x) => f.at >= x.a && (x.bg || f.at <= x.b) && (!x.files || x.files.has(key)) && (near.get(x.cwd) || within(file, x.cwd)))
   }).map((f) => f.path)
@@ -2702,9 +2712,8 @@ function editedNow(w: W, t: Turn, toolId: string): void {
   const call = one<ToolCall>(w.db, `SELECT * FROM tool_calls WHERE turn_id = ? AND id = ? AND state = 'ok' AND verb IN ('edit','create') AND target IS NOT NULL`, t.id, toolId)
   if (!call) return
   const c = getConv(w.db, t.conversation_id)!
-  const key = (f: string) => folderKey(path.resolve(c.cwd, f))
   const before = changedBy(w.db, t.id, c.cwd, toolId)
-  sameFile(w, t, c, new Map(call.target!.split(', ').map((f) => [key(f), f] as const).filter(([k]) => !before.has(k))))
+  sameFile(w, t, c, new Map(call.target!.split(', ').map(fileIn(c.cwd)).filter(([k]) => !before.has(k))))
 }
 /** Outside the chat's folder (the project may be part of a repository) no full path: guests read these notices. */
 const seenFrom = (file: string, cwd: string): string => {
@@ -2722,7 +2731,7 @@ function sameFile(w: W, t: Turn, c: Conversation, files: Map<string, string>): v
     const same = others.filter((x) => x.files.has(k))
     if (!same.length) continue
     if (!left--) return
-    notice(w, c.id, { code: 'same_file', params: { file: seenFrom(path.resolve(c.cwd, file), c.cwd), name: same[0]!.name, chat: same[0]!.title || '…' } })
+    notice(w, c.id, { code: 'same_file', params: { file: seenFrom(file, c.cwd), name: same[0]!.name, chat: same[0]!.title || '…' } })
     // Those that changed it before are told in their chat too. `first`: their coordinator hears it once, from this one.
     for (const n of same) {
       const theirs = seenFrom(n.files.get(k)!, n.cwd)
@@ -3689,7 +3698,7 @@ export function facts(ctx: StoreCtx): Facts {
       const before = files.length ? changedBy(db, t.id, own.cwd) : undefined
       const kept = JSON.stringify({ ...cp, ...(files.length && { w: files }) })
       for (const r of rows) run(db, 'UPDATE tool_calls SET cp = ? WHERE rowid = ?', kept, r.rowid)
-      sameFile(w, t, own, new Map(files.map((f) => [folderKey(path.resolve(own.cwd, f)), f] as const).filter(([k]) => !before!.has(k))))
+      sameFile(w, t, own, new Map(files.map(fileIn(own.cwd)).filter(([k]) => !before!.has(k))))
       const c = one<Checkpoint>(db, 'SELECT * FROM checkpoints WHERE turn_id = ?', t.id)
       emit(w, conv(t.conversation_id), 'checkpoint.changed', { conversationId: t.conversation_id, turnId: t.id, cp: c ? cpView(c) : null,
         tools: rows.map((r) => ({ id: r.id, cp: toolCpView(cp) })) })

@@ -2833,6 +2833,17 @@ test('a file written by a terminal command counts for the same-file warning only
     wrote(step(b), '../other/z.ts')
     for (const c of [a, b]) assert.equal(s.rows<{ f: string }>(`SELECT json_extract(meta, '$.params.file') f FROM messages WHERE conversation_id = ? AND json_extract(meta, '$.code') = 'same_file'`, c.id)[0]?.f, '../other/z.ts')
   }), [1, 1], 'outside the folder: no full path')
+  const link = path.join(s.dir, 'link')
+  fs.symlinkSync(dir, link, 'junction')
+  assert.deepEqual(after(() => {
+    const a = chat(link), b = chat(link)
+    step(a, { file: 'a.ts', input: { file_path: path.join(fs.realpathSync.native(dir), 'a.ts') } }) // by its real path
+    later()
+    wrote(step(b))
+    assert.deepEqual(told(a, b), [1, 1])
+    for (const c of [a, b]) assert.equal(s.rows<{ f: string }>(`SELECT json_extract(meta, '$.params.file') f FROM messages WHERE conversation_id = ? AND json_extract(meta, '$.code') = 'same_file'`, c.id)[0]?.f, 'a.ts')
+    done(a, b)
+  }), [0, 0], 'a folder opened through a link')
   if (process.platform === 'win32') assert.deepEqual(after((a, b) => {
     for (const c of [a, b]) {
       s.f.tool(c.turn, { t: 'tool', phase: 'start', id: 'far', name: 'Edit', kind: 'file_change', input: { file_path: 'Q:\\private\\y.ts' } })
