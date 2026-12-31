@@ -259,12 +259,6 @@ export function openProactive(s: PanelState, kind: 'changes' | 'browser', rev: n
   return { state: add(s, 'browser', { url: o.url }), opened: true }
 }
 
-/** Dev-server ports listening after a turn that were absent from both the turn-start baseline and its retry. */
-export function newPorts(before: readonly number[], retry: readonly number[], after: readonly number[]): number[] {
-  const baseline = new Set<number>([...before, ...retry])
-  return after.filter((p) => !baseline.has(p))
-}
-
 /**
  * Agent-requested panel actions (MCP panel_open / panel_focus / panel_close). They honour `rev`:
  * if the person made any choice since `rev` was captured, the action is refused. Applying one never

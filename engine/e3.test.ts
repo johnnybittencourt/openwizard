@@ -449,13 +449,16 @@ test('snapshot: native steers sit inside their turn (anchor, steered); a restart
   assert.deepEqual([live2('m2'), live2('m4'), live2('m1'), live2('m3')], ['native', 'restart', undefined, undefined])
 })
 
-test('steer: a restart that has to kill a CLI ignoring the interrupt still ends steered; the steer runs next, nothing continues', (t) => {
+for (const how of ['killed', 'exit', 'boot'] as const) test(`steer: a restart whose CLI ignored the interrupt, died on it or went with the app (${how}) still ends steered; the steer runs next, nothing continues`, (t) => {
   const s = setup(t)
   s.base()
   s.send('m1', 'longo')
   const c = s.startNext()!
   s.send('m2', 'pare', { mode: 'steer' }) // no native steer: restart
-  s.f.lost(c.turnId, { stderrTail: '', reason: 'killed' }) // the grace ran out
+  if (how === 'boot') {
+    recover(s.db, { clock: s.clock, settings: DEFAULT_SETTINGS, caps: () => RESTART, prevClean: false })
+    s.live.clear()
+  } else s.f.lost(c.turnId, { stderrTail: '', reason: how }) // killed: the grace ran out
   s.check()
   assert.deepEqual(s.obj('SELECT state, end_reason FROM turns WHERE id = ?', c.turnId), { state: 'interrupted', end_reason: 'steered' })
   assert.deepEqual(s.obj('SELECT state, reason FROM deliveries WHERE message_id = ?', 'm1'), { state: 'interrupted', reason: 'steered' })
@@ -497,6 +500,30 @@ test('questions: answers checked against the questions; files bound to the answe
   const a2 = s.f.request(c.turnId, { t: 'request', id: 'r2', kind: 'question', summary: 'Cor?', questions })
   s.ok('attention.answer', { attentionId: a2, decision: 'deny' }) // Pular
   assert.equal(s.obj('SELECT decision FROM attention WHERE id = ?', a2).decision, 'deny')
+  s.end(c.turnId)
+})
+
+test("a connector's form: each answer must fit its field; optional ones may stay empty; no files", (t) => {
+  const s = setup(t)
+  s.base()
+  s.send('m1', 'crie')
+  const c = s.startNext()!
+  const field = (id: string, field: 'text' | 'integer' | 'choice', required?: true) =>
+    ({ id, text: id, options: field === 'choice' ? [{ label: 'Alta' }] : [], multi: false, field, ...(required && { required }) })
+  const ask = (id: string, questions: any[]) => s.f.request(c.turnId, { t: 'request', id, kind: 'question', summary: 'x', questions })
+  const a = ask('r1', [field('n', 'text', true), field('q', 'integer'), field('p', 'choice')])
+  const bad = (answers: any, more = {}) => s.no('attention.answer', { attentionId: a, decision: 'allow', answers, ...more })
+  const n = { id: 'n', choices: [], text: 'ana' }
+  assert.equal(bad([{ id: 'q', choices: [], text: '3' }]), 'bad_answer', 'a required field is missing')
+  assert.equal(bad([n, { id: 'q', choices: [], text: '3,5' }]), 'bad_answer', 'not a whole number')
+  assert.equal(bad([n, { id: 'p', choices: [], text: 'Urgente' }]), 'bad_answer', 'free text on a closed list')
+  s.upload('f1')
+  assert.equal(bad([{ id: 'n', choices: [], text: 'ghp_' + 'a'.repeat(36) }]), 'answer_secret', 'never swapped for "<redacted>" on its way to the connector')
+  assert.equal(bad([n], { attachments: ['f1'] }), 'bad_answer', 'a form takes no file')
+  s.ok('attention.answer', { attentionId: a, decision: 'allow', answers: [n, { id: 'q', choices: [], text: '3' }] })
+  s.ok('attention.answer', { attentionId: ask('r2', [field('q', 'integer')]), decision: 'allow', answers: [] })
+  const many = { ...field('m', 'choice'), multi: true, options: Array.from({ length: 12 }, (_, i) => ({ label: `o${i}` })) }
+  s.ok('attention.answer', { attentionId: ask('r3', [many]), decision: 'allow', answers: [{ id: 'm', choices: many.options.map((o) => o.label) }] })
   s.end(c.turnId)
 })
 

@@ -15,10 +15,11 @@ import path from 'node:path'
 import type { ChildProcess } from 'node:child_process'
 import { MAX, MS, OUTWARD, type AnswerView, type Caps, type Failure, type Level, type OpenOpts, type ProviderAdapter,
   type ProviderEvent, type ProviderSession, type QuestionView, type TodoView, type ToolKind, type TurnInput, type Usage, type LimitWindow, type McpServer } from '../model.js'
-import { killTree, lines, spawnCli, stderrTail } from '../procs.js'
+import { killTreeSafely, lines, spawnCli, stderrTail } from '../procs.js'
 import { classify, failure } from '../failure.js'
-import { redact } from '../redact.js'
+import { redactEvent } from '../redact.js'
 import { projectNotes } from '../trust.js'
+import { elicitCard, type ElicitAnswer, type ElicitCard } from './elicit.js'
 import { diffCumulative } from '../usage.js'
 import { toolTarget } from '../../shared/chat/tools.js'
 
@@ -158,6 +159,8 @@ const toMs = (v: unknown): number | undefined => {
   }
   return undefined
 }
+/** Only the limits: without skip_behaviors the CLI reads every past transcript. */
+export const CLAUDE_USAGE_ASK = { subtype: 'get_usage', skip_behaviors: true }
 const WINDOW_MINS: Readonly<Record<string, number>> = { five_hour: 300, seven_day: 10_080 }
 /** rate_limit_info.unifiedWindows -> plan usage. utilization is a 0..1 fraction (a little over 1 with extra usage: full); anything else is dropped, never guessed. */
 export function claudeWindows(u: unknown): LimitWindow[] {
@@ -183,19 +186,21 @@ export function claudeRateLimitWindows(info: unknown): LimitWindow[] {
 }
 
 async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<ProviderSession> {
-  const emit = (e: ProviderEvent) => emitRaw(redact(e, o.secrets))
+  const emit = (e: ProviderEvent) => emitRaw(redactEvent(e, o.secrets))
   const nativeId = o.nativeId ?? randomUUID()
   let started = o.started
   let proc: ChildProcess
   let tail = () => ''
   let turn: { id: string /* '' = the CLI's own run */; ids: string[]; line: string; acked: boolean; started: boolean; stop: boolean; compact?: true } | null = null
   let interruptId: string | null = null
+  const usageAsks = new Map<string, (r: unknown) => void>() // get_usage request id -> who waits
   let closing = false
   const pending = new Map<string, Pending>() // steer lines of this turn the CLI has not answered yet
   let held: Extract<ProviderEvent, { t: 'end' }> | null = null // a result's end, kept while a steer line still has to run
   let said = '' // the turn's text so far (a plan already written is not repeated)
   let sep = false // the next text starts a new run of the same turn: a blank line first
   const questions = new Map<string, { input: Record<string, unknown>; qs: QuestionView[]; toolId?: string }>() // AskUserQuestion request id
+  const elicits = new Map<string, ElicitCard['reply']>() // a connector's own question: request id -> its answer
   // In plan mode the CLI lets the model write only its own plan file (outside the folder): bookkeeping, not acting.
   // ponytail: by mode, not by path (the path comes after the tool starts); the CLI refuses any other write in plan mode.
   const kindOf = (name: string): ToolKind => (o.plan && toolKind(name) === 'file_change' ? 'read' : toolKind(name))
@@ -254,7 +259,7 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
     const args = claudeArgs({ model: o.model, effort: o.effort, level: o.level, systemPrompt, promptFile, nativeId, started, attachDir: o.attachDir, plan: o.plan, mcp: o.mcp, untrusted: o.untrusted, lent: o.lent })
     background = 0
     tasks.clear()
-    const p = (proc = spawnCli({ ...o.bin, env: { ...o.bin.env, ...mcpEnv(o.mcp), ...(o.lent && LENT_ENV) } }, args, { cwd: o.cwd, env: o.env }))
+    const p = (proc = spawnCli({ ...o.bin, env: { ...o.bin.env, ...mcpEnv(o.mcp), ...(o.lent && LENT_ENV) } }, args, { cwd: o.cwd, env: o.env, claude: true }))
     const file = promptFile
     if (file) for (const ev of ['error', 'close']) p.once(ev, () => fs.rm(file, { force: true }, () => {}))
     costBase = started ? undefined : 0
@@ -368,16 +373,18 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
           return emit({ t: 'request', id: String(m.request_id), kind: 'approval', summary: `${r.tool_name}: ${input.length > 300 ? input.slice(0, 300) + '…' : input}`,
             detail: { tool: r.tool_name, input: r.input, ...offeredStart(r.permission_suggestions) }, ...(r.tool_use_id ? { toolId: String(r.tool_use_id) } : {}) })
         }
-        // Every request gets an answer; we offer nothing else (hooks, MCP) over this channel.
+        if (r.subtype === 'elicitation') return elicit(String(m.request_id), r)
+        // Every request gets an answer; we offer nothing else (hooks, our own MCP servers) over this channel.
         return void write({ type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: 'unsupported' } }).catch(() => {})
       }
       case 'control_cancel_request': { // answered elsewhere (a hook of the person's), or its tool was cancelled
         const id = String(m.request_id)
-        const had = [questions.delete(id), inputs.delete(id), asked.delete(id)].some(Boolean)
+        const had = [questions.delete(id), inputs.delete(id), asked.delete(id), elicits.delete(id)].some(Boolean)
         return emit(had ? { t: 'requestGone', id } : { t: 'signal' })
       }
       case 'control_response':
         if (m.response?.request_id && m.response.request_id === interruptId) return emit({ t: 'interruptAck' })
+        usageAsks.get(m.response?.request_id)?.(m.response.subtype === 'success' ? m.response.response : null)
         return
       case 'result':
         return onResult(m)
@@ -472,6 +479,16 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
       }
     }
     emit({ t: 'signal' })
+  }
+
+  const answerElicit = (id: string, response: ElicitAnswer) => write({ type: 'control_response', response: { subtype: 'success', request_id: id, response } })
+  /** A connector asks the person in the middle of its call (SDKControlElicitationRequest). Cancel, not decline, when nobody could see it. */
+  function elicit(id: string, r: Line) {
+    const card = elicitCard({ server: r.mcp_server_name, message: r.message, title: r.title, description: r.description, mode: r.mode, url: r.url, schema: r.requested_schema })
+    if (!card || !turn) return void answerElicit(id, { action: 'cancel' }).catch(() => {})
+    if (card.plain && o.level === 'full' && !o.plan) return void answerElicit(id, card.reply({ allow: true })).catch(() => {}) // like every other yes at full
+    elicits.set(id, card.reply)
+    emit({ t: 'request', id, kind: card.kind, summary: card.summary, detail: card.detail, ...(card.questions && { questions: card.questions }) })
   }
 
   /** Plan mode: the plan is the reply (shown once), and the CLI hears a fixed deny that ends the turn. Never an attention. */
@@ -585,6 +602,8 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
       await sendInterrupt()
     },
     async answer(requestId, d) {
+      const reply = elicits.get(requestId)
+      if (reply) return elicits.delete(requestId), answerElicit(requestId, reply(d))
       const q = questions.get(requestId)
       if (q) { // AskUserQuestion: allow with the answers keyed by each question's own text
         questions.delete(requestId)
@@ -615,6 +634,13 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
     async compact(i) {
       await session.send({ ...i, text: "/compact Write the whole summary, headings included, in the same language as the person's own messages (not in English unless they write in English).", compact: true })
     },
+    usage: () => new Promise((ok) => {
+      const id = randomUUID()
+      const done = (r: unknown) => (clearTimeout(t), usageAsks.delete(id), ok(r ?? null))
+      const t = setTimeout(done, MS.usageAsk, null)
+      usageAsks.set(id, done)
+      write({ type: 'control_request', request_id: id, request: CLAUDE_USAGE_ASK }).catch(() => done(null))
+    }),
     busy: () => background > 0,
     async close() {
       if (closing) return
@@ -623,7 +649,7 @@ async function open(o: OpenOpts, emitRaw: (e: ProviderEvent) => void): Promise<P
       if (p.exitCode !== null || p.signalCode !== null) return
       const gone = once(p, 'exit').catch(() => {})
       p.stdin?.end()
-      const t = setTimeout(() => killTree(p), MS.closeGrace)
+      const t = setTimeout(() => void killTreeSafely(p), MS.closeGrace)
       await gone
       clearTimeout(t)
     },

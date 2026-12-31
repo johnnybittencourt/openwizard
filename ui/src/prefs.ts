@@ -7,11 +7,11 @@ import type { SnapShotCapture, SnapShotConfigPatch, SnapShotState } from '../../
 import { isLang, resolveLang, type Lang } from '../../shared/i18n/index.js'
 import { parseThemes, type Theme } from '../../shared/themeFile.js'
 import { applyTheme, freshThemeId } from './themes.js'
+import type { AwakeMode, AwakeState } from '../../shared/awake.js'
 
+export type { AwakeMode, AwakeState }
 export type ThemeSource = 'system' | 'light' | 'dark'
 export type MotionPref = 'system' | 'reduce'
-export type AwakeMode = 'work' | 'always' | 'off'
-export type AwakeState = { mode: AwakeMode; active: boolean }
 export type ReadSpeed = 1 | 1.25 | 1.5 | 2
 export const READ_SPEEDS: readonly ReadSpeed[] = [1, 1.25, 1.5, 2]
 export const parseReadSpeed = (v: string | null | undefined): ReadSpeed =>

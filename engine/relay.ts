@@ -19,6 +19,7 @@ import { BRAND } from '../shared/brand.js'
 import { createLan } from './lan.js'
 import { base32, isRelayUrl, parseRelayBase, RELAY_CLOSE, type RelayBase, ROOM_LEN, roomOfCode } from '../shared/relay.js'
 import { pick, type Values } from '../shared/settings.js'
+import { onSilence } from '../shared/silence.js'
 import type { Clock } from './clock.js'
 import { type Db, tx } from './db.js'
 import { sha256Hex } from './devices.js'
@@ -46,6 +47,11 @@ const CHUNK = 64 * 1024 // well under the relay's frame limit once sealed
 const DIAL_MS = 10_000
 const PICK_MS = 4_000
 const IDLE_MS = 60_000 // a guest tunnel with nothing in flight closes after this
+/** The host looks at its relay every minute. A relay on the internet pings it every 5: past two pings, that connection is dead. */
+const HOST_LOOK_MS = 60_000
+const HOST_QUIET_LOOKS = 11
+const ASLEEP_MS = 3 * HOST_LOOK_MS // a look this late: the computer slept, and the relay may have let go meanwhile
+const UNANSWERED_MS = 5_000
 const MAX_STREAMS = 64
 const MAX_CHANNELS = 64
 const IDENTITY_KEY = 'relay.identity'
@@ -136,6 +142,8 @@ function identity(db: Db): Identity {
 export type RelayHost = {
   /** This host's room: the first half of every invite code it makes. */
   room(): string
+  /** This host's long-term public key, the one guests pin (RelayBase.hostKey). */
+  key(): string
   /** Makes an invite code redeemable through the relay (its scrypt key kept by tag until a week after it expires). */
   register(code: string, expiresAt: number): Promise<void>
   /** Connects while there are live shares and a relay is set, disconnects otherwise. Called when shares change. */
@@ -159,6 +167,7 @@ function createHost(o: RelayOpts): RelayHost {
   let tries = 0
   let retry: NodeJS.Timeout | undefined
   let closed = false
+  let pinger = '' // the relay seen pinging: this computer's own (engine/lan.ts) never does, and its silence means nothing
   const chans = new Map<number, HostChan>()
 
   const live = () => !closed && !!o.target()
@@ -303,7 +312,7 @@ function createHost(o: RelayOpts): RelayHost {
   }
 
   function control(text: string): void {
-    if (text === 'ping') return void ws?.send('pong')
+    if (text === 'ping') return (pinger = at), void ws?.send('pong')
     let m: unknown
     try {
       m = JSON.parse(text)
@@ -334,10 +343,27 @@ function createHost(o: RelayOpts): RelayHost {
     }
     ws = sock
     ready = false
+    const dead = () => {
+      if (ws !== sock) return
+      drop()
+      o.onChange?.()
+      tries = 0
+      connect()
+    }
+    let looked = Date.now()
+    let quiet = 0
+    const look = setInterval(() => {
+      if (ws !== sock) return clearInterval(look)
+      const late = Date.now() - looked > ASLEEP_MS
+      looked = Date.now()
+      if ((late && !o.lan?.()) || (++quiet >= HOST_QUIET_LOOKS && pinger === at)) dead()
+    }, HOST_LOOK_MS)
+    look.unref()
     sock.binaryType = 'arraybuffer'
     sock.addEventListener('open', () => sock.send(JSON.stringify({ t: 'host', token: me().token })))
     sock.addEventListener('message', (e) => {
       if (ws !== sock) return
+      quiet = 0
       if (typeof e.data === 'string') return control(e.data)
       if (!(e.data instanceof ArrayBuffer) || e.data.byteLength < 4) return
       const b = Buffer.from(e.data)
@@ -377,6 +403,7 @@ function createHost(o: RelayOpts): RelayHost {
 
   return {
     room: () => me().room,
+    key: () => b64(me().pub),
     async register(code, expiresAt) {
       const k = await inviteKey(code)
       const now = o.clock.now()
@@ -415,7 +442,10 @@ type LiveTunnel = Tunnel & { recv(data: unknown): void; drop(): void }
 function makeTunnel(sock: WebSocket, p: Pipe, onDrop: () => void): LiveTunnel {
   const streams = new Map<number, Handlers>()
   let next = 1
+  let heard = 0
   let idle: NodeJS.Timeout | undefined
+  // The host pings its event streams, so with one open silence is a dead connection. Any other request may take its time.
+  const pinged = new Map<number, ReturnType<typeof onSilence>>()
   let closed = false
   const send = (kind: number, sid: number, payload?: Buffer) => {
     if (!closed && sock.readyState === WebSocket.OPEN) sock.send(p.seal(frame(kind, sid, payload)))
@@ -429,6 +459,8 @@ function makeTunnel(sock: WebSocket, p: Pipe, onDrop: () => void): LiveTunnel {
   }
   const finish = (sid: number) => {
     streams.delete(sid)
+    pinged.get(sid)?.stop()
+    pinged.delete(sid)
     settle()
   }
   const t: LiveTunnel = {
@@ -444,6 +476,8 @@ function makeTunnel(sock: WebSocket, p: Pipe, onDrop: () => void): LiveTunnel {
         return t.close()
       }
       if (plain.length < 5) return t.close()
+      heard++
+      for (const q of pinged.values()) q.heard()
       const kind = plain[0]
       const sid = plain.readUInt32BE(1)
       const h = streams.get(sid)
@@ -464,6 +498,7 @@ function makeTunnel(sock: WebSocket, p: Pipe, onDrop: () => void): LiveTunnel {
         const headers: Record<string, string | string[]> = {}
         for (const [k, v] of Object.entries(head.headers))
           if (typeof v === 'string' || (Array.isArray(v) && v.every((x) => typeof x === 'string'))) headers[k] = v as string | string[]
+        if (String(headers['content-type']).startsWith('text/event-stream')) pinged.set(sid, onSilence(() => t.close()))
         try {
           h.onHead(Number(head.status), headers)
         } catch { // a header that cannot be one
@@ -486,6 +521,8 @@ function makeTunnel(sock: WebSocket, p: Pipe, onDrop: () => void): LiveTunnel {
         return { write: () => {}, end: () => {}, abort: () => {} }
       }
       const sid = next++
+      const at = Date.now()
+      const before = heard
       streams.set(sid, h)
       clearTimeout(idle)
       send(M.req, sid, Buffer.from(JSON.stringify(head)))
@@ -497,6 +534,8 @@ function makeTunnel(sock: WebSocket, p: Pipe, onDrop: () => void): LiveTunnel {
         abort: () => {
           if (!streams.has(sid)) return
           finish(sid)
+          // Given up on with nothing heard all along: the next request must not wait on this same dead connection.
+          if (!pinged.size && heard === before && Date.now() - at > UNANSWERED_MS) return t.close()
           send(M.abort, sid)
         },
       }
@@ -511,6 +550,7 @@ function makeTunnel(sock: WebSocket, p: Pipe, onDrop: () => void): LiveTunnel {
       if (closed) return
       closed = true
       clearTimeout(idle)
+      for (const q of pinged.values()) q.stop()
       const left = [...streams.values()]
       streams.clear()
       for (const h of left) h.onAbort()
@@ -668,11 +708,12 @@ function createClient(o: Pick<RelayOpts, 'db'>): RelayClient {
       tunnels.delete(p.base)
     }
     const sealed = one<{ session: string }>(o.db, 'SELECT session FROM joined_shares WHERE base = ?', p.base)
-    const row = sealed && { session: unseal(sealed.session) ?? '' } // sealed at rest on the desktop (secretFile.ts)
-    if (!row) throw new RelayError('revoked')
+    if (!sealed) throw new RelayError('revoked')
+    const session = unseal(sealed.session) // sealed at rest on the desktop (secretFile.ts)
+    if (session === null) throw new RelayError('host_offline') // not opened with this start's key: that is not being revoked
     const pid = Buffer.from(p.personId, 'utf8')
     const dialing: Promise<Tunnel> = dial({ relay: p.relay, room: p.room, hostKey: p.hostKey, psk: EMPTY,
-      hello: (g) => Buffer.concat([MAGIC, Buffer.from([HELLO_SESSION]), g, Buffer.from([pid.length]), pid, sessionProof(sha256Hex(row.session), g, p.personId)]),
+      hello: (g) => Buffer.concat([MAGIC, Buffer.from([HELLO_SESSION]), g, Buffer.from([pid.length]), pid, sessionProof(sha256Hex(session), g, p.personId)]),
       onDrop: () => void (tunnels.get(p.base) === dialing && tunnels.delete(p.base)) }).then((d) => d.t)
     tunnels.set(p.base, dialing)
     dialing.catch(() => void (tunnels.get(p.base) === dialing && tunnels.delete(p.base)))

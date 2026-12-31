@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import os from 'node:os'
 import { test } from 'node:test'
 import { lines, spawnCli } from './procs.js'
-import { startReaper, winTree } from './reaper.js'
+import { parsePs, startReaper, treeOf, winTree } from './reaper.js'
 
 const alive = (pid: number) => {
   try {
@@ -66,4 +66,13 @@ test('winTree: descendants of a registered pid, never a reused pid or an older p
   // 777's real parent (an earlier pid 500) died; our CLI's child later took pid 500: 777 is not ours.
   const reused = '100 4 20261029095959.000000-180\n777 500 20261029103000.000000-180\n500 100 20261029110000.000000-180'
   assert.deepEqual(winTree(new Map([[100, Date.UTC(2026, 9, 29, 13, 0, 0)]]), reused)?.sort(), [100, 500])
+})
+
+test('parsePs: ages of every length; a process whose parent left still belongs to its group', () => {
+  const now = Date.UTC(2026, 0, 10)
+  const procs = parsePs(' 10 1 10 02:00\n 11 10 10 01:30\n 12 1 10 00:30\n 13 1 13 00:30\n 14 1 14 1-02:03:04\njunk\n', now)
+  assert.deepEqual(procs.map((p) => [p.pid, p.ppid, (now - p.at) / 1000 - 1]), [[10, 1, 120], [11, 10, 90], [12, 10, 30], [13, 1, 30], [14, 1, 93_784]])
+  assert.deepEqual(treeOf(new Map([[10, now - 60_000]]), procs), [10, 12], 'what started before is left out')
+  assert.deepEqual(treeOf(new Map([[10, now - 29_500]]), procs), [10], 'macOS rounds an age up: its child seems 1.5 s older than it is')
+  assert.deepEqual(treeOf(new Map([[10, now - 29_500]]), procs, 2000), [10, 12])
 })

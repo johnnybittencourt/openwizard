@@ -53,7 +53,7 @@ export async function openJoined(j: Pick<JoinedShareView, 'id' | 'title' | 'owne
       return toast({ key: 'join.app.revoked', vars: { title: j.title, owner: ownerOf(j) } })
     }
     return toast({ key: r.code === 'host_offline' || r.code === 'offline' ? 'join.app.away' : r.code === 'relay_unavailable' ? 'join.app.err.relay'
-      : 'join.err.failed', vars: { owner: ownerOf(j) } })
+      : r.code === 'secrets_locked' ? 'join.app.err.locked' : 'join.err.failed', vars: { owner: ownerOf(j) } })
   }
   const open = window.desktop?.envs?.openShared
   if (!open) return void window.open(`${r.body.base}/`, '_blank', 'noopener')
@@ -71,7 +71,7 @@ async function setAIs(j: JoinedShareView, on: boolean): Promise<void> {
   const r = await postJson(`/api/joined/${enc(j.id)}/ais`, { on })
   if (r.body) return
   toast({ key: r.code === 'host_offline' ? 'join.app.away' : r.code === 'relay_unavailable' ? 'join.app.err.relay'
-    : r.code === 'not_allowed' ? 'join.app.aisNotAllowed' : 'join.err.failed', vars: { owner: ownerOf(j) } })
+    : r.code === 'not_allowed' ? 'join.app.aisNotAllowed' : r.code === 'secrets_locked' ? 'join.app.err.locked' : 'join.err.failed', vars: { owner: ownerOf(j) } })
 }
 
 // --- "Entrar em projeto compartilhado" ----------------------------------------------------------------------------------
@@ -225,7 +225,7 @@ export function SharedWithMe({ onPick }: { onPick(): void }) {
                   {ownerOf(j)} · {t(j.via === 'relay' ? 'join.via.relay' : 'join.via.direct')}
                 </span>
               </span>
-              {j.peer && <span className="shared-dot" data-state={j.peer} role="img" aria-label={t(PEER_KEY[j.peer])} />}
+              {j.peer && j.aisAllowed && <span className="shared-dot" data-state={j.peer} role="img" aria-label={t(PEER_KEY[j.peer])} />}
             </button>
             <Pop className="icon-btn shared-more" testid="shared-more" label={t('env.actions', { name: j.title })} align="right" width={280}
               button={<MoreIcon size={14} />}>

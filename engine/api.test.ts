@@ -35,9 +35,10 @@ async function setup(t: test.TestContext, opts: Parameters<typeof makeApi>[1] = 
     db.close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
+  // agent: false: a kept connection the server drops after 5 s idle is reused too late when a slow disk or Git holds this process.
   const req = (method: string, p: string, o: { headers?: http.OutgoingHttpHeaders; body?: string | Buffer } = {}): Promise<Res> =>
     new Promise((resolve, reject) => {
-      http.request({ host: '127.0.0.1', port, path: p, method, headers: { host: `127.0.0.1:${port}`, ...auth, ...o.headers } }, (res) => {
+      http.request({ agent: false, host: '127.0.0.1', port, path: p, method, headers: { host: `127.0.0.1:${port}`, ...auth, ...o.headers } }, (res) => {
         let body = ''
         res.setEncoding('utf8').on('data', (c: string) => (body += c))
         res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }))
@@ -56,7 +57,10 @@ function sse(port: number, p: string, headers: http.OutgoingHttpHeaders = {}) {
   let raw = ''
   let waiters: (() => void)[] = []
   let ended = false
-  const r = http.get({ host: '127.0.0.1', port, path: p, headers: { host: `127.0.0.1:${port}`, ...headers } }, (res) => {
+  let onReady!: () => void
+  const ready = new Promise<void>((r) => (onReady = r))
+  const r = http.get({ agent: false, host: '127.0.0.1', port, path: p, headers: { host: `127.0.0.1:${port}`, ...headers } }, (res) => {
+    onReady()
     res.setEncoding('utf8').on('data', (c: string) => {
       raw += c
       let i: number
@@ -79,7 +83,7 @@ function sse(port: number, p: string, headers: http.OutgoingHttpHeaders = {}) {
     waiters.push(w)
     w()
   })
-  return { frames, until, ended: () => ended, close: () => r.destroy() }
+  return { frames, ready, until, ended: () => ended, close: () => r.destroy() }
 }
 
 test('token: every /api request needs it (Bearer, constant-time); the static UI does not; it never lands in events', async (t) => {
@@ -101,6 +105,7 @@ test('token: every /api request needs it (Bearer, constant-time); the static UI 
   assert.equal((await s.req('GET', '/api/state')).status, 200, 'right token')
   assert.equal((await s.req('GET', '/api/state', { headers: { origin: 'http://evil.com' } })).status, 403, 'the Origin guard still runs')
   const live = sse(s.port, '/api/events', s.auth)
+  await live.ready
   await s.cmd('agent.create', { agentId: 'a1', name: 'Ana', provider: 'claude' })
   await live.until(() => live.frames.length > 0)
   live.close()
@@ -175,7 +180,7 @@ test('events: replay after Last-Event-ID, conversation filter, live after commit
   assert.equal(a.frames[0]!.event, first.type)
 
   const live = sse(s.port, '/api/events', s.auth) // no cursor: from now on, every stream
-  await new Promise((r) => setTimeout(r, 50))
+  await live.ready
   await s.cmd('message.send', { conversationId: 'c1', messageId: 'm3', text: 'três' })
   await s.cmd('message.send', { conversationId: 'c2', messageId: 'm4', text: 'quatro' })
   await live.until(() => live.frames.some((f) => f.data!.includes('quatro')))
@@ -370,6 +375,8 @@ test("an agent never changes an agent nor answers for the person; what it sends 
   }
   const opened = await s.post({ id: 'u7', type: 'project.create', payload: { projectId: 'p9', folder: import.meta.dirname } }, headers)
   assert.deepEqual([opened.status, opened.body], [403, '{"error":"owner_only"}'], 'an agent opens no folder as a project')
+  const check = await s.post({ id: 'u9', type: 'routine.check', payload: { routineId: 'r1', command: 'x' } }, headers)
+  assert.deepEqual([check.status, check.body], [403, '{"error":"owner_only"}'], 'an agent sets no command that runs by itself')
   const moved = await s.post({ id: 'u8', type: 'project.update', payload: { projectId: 'p9', archived: true } }, headers)
   assert.deepEqual([moved.status, moved.body], [403, '{"error":"owner_only"}'])
   const say = (id: string) => s.post({ id, type: 'message.send', payload: { conversationId: 'c2', messageId: id, text: 'oi' } }, headers)
@@ -403,7 +410,7 @@ test("an agent's token stays in its own chat and project: no other chat's termin
     ['GET', '/api/conversations/c2'], ['GET', '/api/conversations/c2/notepad'], ['GET', '/api/conversations/c1/notepad'], ['GET', '/api/conversations/c1/file'], ['GET', '/api/conversations/c2/workspace'],
     ['POST', '/api/conversations/c1/workspace', {}], ['POST', '/api/conversations/c1/actions/test/run', {}], ['POST', '/api/conversations/c1/skill/save', { where: 'personal', name: 'x', content: 'x' }], ['POST', '/api/conversations/c1/skill/draft', {}],
     ['POST', '/api/conversations/c1/open', {}], ['POST', '/api/conversations/c1/rewind', {}], ['POST', '/api/projects/p2/git/checkout', {}], ['POST', '/api/worktrees', {}], ['GET', '/api/backups'], ['POST', '/api/backups', {}],
-    ['POST', '/api/providers/update', {}], ['POST', '/api/import/run', {}], ['GET', '/api/connectors'], ['GET', '/api/events'], ['GET', '/api/usage'], ['GET', '/api/turns/t1'], ['GET', '/api/routines/r2/webhook'], ['POST', '/api/browser/result', {}],
+    ['POST', '/api/providers/update', {}], ['POST', '/api/import/run', {}], ['GET', '/api/connectors'], ['GET', '/api/events'], ['GET', '/api/usage'], ['GET', '/api/turns/t1'], ['GET', '/api/routines/r2/webhook'], ['POST', '/api/routines/r2/check-test', {}], ['POST', '/api/conversations/c1/prs/wake', { on: true }], ['POST', '/api/browser/result', {}],
     ['POST', '/api/look', { url: 'https://example.com', conversationId: 'c2' }], ['GET', '/api/brain/search?scope=p2&q=x'], ['GET', '/api/brain/tasks'], ['POST', '/api/brain/note', { scope: 'p2', path: 'a.md', text: 'x' }],
     ['POST', '/api/brain/note', { scope: 'geral', path: 'a.md', text: 'x', agentId: 'outro' }], ['POST', '/api/brain/proposal/approve', { scope: 'geral', id: 1 }], ['GET', '/api/memory?agent=outro'], ['POST', '/api/memory/tidy', {}],
     ['POST', '/api/commands', { id: 'x1', type: 'message.send', payload: { conversationId: 'c2', messageId: 'x1', text: 'oi' } }],
@@ -431,6 +438,9 @@ test("an agent's token stays in its own chat and project: no other chat's termin
   assert.equal((await s.req('GET', '/api/memory?agent=a1', bot)).status, 403)
   const routine = (agentId: string) => s.req('POST', '/api/commands', { ...bot, body: JSON.stringify({ id: `r-${agentId}`, type: 'routine.create', payload: { routineId: `r-${agentId}`, name: 'x', agentId, prompt: 'x', schedule: '0 9 * * *' } }) })
   assert.deepEqual([(await routine('a1')).status, (await routine('')).status, (await routine('b1')).status], [403, 403, 200])
+  await make('routine.check', { routineId: 'r-b1', command: 'node segredo.js' })
+  const own = await ask('GET', '/api/state')
+  assert.deepEqual([JSON.parse(own.body).routines.map((r: { id: string }) => r.id), own.body.includes('segredo.js')], [['r-b1'], false], "it sees its routine, not the person's command")
   assert.equal((await ask('POST', '/api/memory/remove', { id: '1' })).status, 403)
   assert.equal(JSON.stringify(st).includes('segredo'), false, "another agent's instructions stay out")
 })
@@ -488,7 +498,7 @@ test('search messages: accent- and case-blind, words in any order, excludes arch
   const add = s.db.prepare("INSERT INTO messages (id, conversation_id, author, text, created_at) VALUES (?, ?, 'person', ?, ?)")
   await s.cmd('conversation.create', { conversationId: 'c-old', agentId: 'a1', title: 'Importado' })
   add.run('old-0', 'c-old', 'falava de cometa e de xaxim', 1000)
-  for (let i = 1; i <= 120; i++) add.run(`old-${i}`, 'c-old', 'nada', 1000 + i)
+  tx(s.db, () => { for (let i = 1; i <= 120; i++) add.run(`old-${i}`, 'c-old', 'nada', 1000 + i) }) // one disk write, not 120
   assert.deepEqual((await search('xaxim')).map((h) => h.chatId), ['c-old'])
   assert.equal((await search('cometa')).some((h) => h.chatId === 'c-old'), false, 'older than the 20 newest')
   add.run('hit-old', 'c-old', 'pitanga antiga', 2000)

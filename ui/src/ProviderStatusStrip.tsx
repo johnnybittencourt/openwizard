@@ -1,12 +1,11 @@
 // Sidebar provider status strip: one circular ring per installed provider above the footer, plus a refresh button.
 // Zero idle CPU: no polling timer, no continuous animation; updates ride the SSE state and on-demand refresh.
-import { useState } from 'react'
 import { liveWindows } from '../../shared/usage.js'
 import type { ProviderStatus } from '../../shared/views.js'
 import { useT } from './i18n.js'
 import { ProviderMark, RefreshIcon } from './icons.js'
-import { left, name, windowLabel } from './status.js'
-import { refreshState, useEngineState } from './store.js'
+import { left, name, shownInBar, useReadUsage, windowLabel } from './status.js'
+import { useEngineState } from './store.js'
 
 const MAX_ICONS = 5
 const RING_RADIUS = 9.5
@@ -23,24 +22,14 @@ function providerTone(p: ProviderStatus, maxPercent: number | null, now: number)
 export function ProviderStatusStrip({ onNavigate }: { onNavigate?(): void }) {
   const t = useT()
   const s = useEngineState()
-  const [refreshing, setRefreshing] = useState(false)
+  const [refreshing, refresh] = useReadUsage()
   const now = Date.now()
 
-  const providers = (s?.providers ?? []).filter((p) => p.found && p.enabled !== false && p.id !== 'openai')
+  const providers = (s?.providers ?? []).filter(shownInBar)
   if (providers.length === 0) return null
 
   const shown = providers.slice(0, MAX_ICONS)
   const hidden = providers.length - shown.length
-
-  const handleRefresh = async () => {
-    if (refreshing) return
-    setRefreshing(true)
-    try {
-      await refreshState()
-    } finally {
-      setRefreshing(false)
-    }
-  }
 
   return (
     <div className="provider-strip" data-testid="provider-strip" role="region" aria-label={t('side.providerStrip')}>
@@ -51,7 +40,7 @@ export function ProviderStatusStrip({ onNavigate }: { onNavigate?(): void }) {
           const pct = maxPercent === null ? 0 : Math.min(100, Math.max(0, maxPercent))
           const tone = providerTone(p, maxPercent, now)
           const displayName = name(p.id)
-          const statusLine = p.status !== 'ok' ? t(`providers.${p.status}`) : null
+          const statusLine = p.status !== 'ok' && !p.checking ? t(`providers.${p.status}`) : null
           const windowLines = ws.map((w) =>
             `${windowLabel(t, w)}: ${w.usedPercent}%${w.resetsAt !== null ? ` · ${t('usage.resetsIn', { left: left(w.resetsAt - now) })}` : ''}`,
           )
@@ -113,7 +102,8 @@ export function ProviderStatusStrip({ onNavigate }: { onNavigate?(): void }) {
         aria-label={t('side.refreshProviders')}
         title={t('side.refreshProviders')}
         disabled={refreshing}
-        onClick={() => void handleRefresh()}
+        aria-busy={refreshing}
+        onClick={() => void refresh()}
       >
         <RefreshIcon size={13} />
       </button>

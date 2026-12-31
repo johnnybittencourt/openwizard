@@ -1,18 +1,13 @@
 // Code block frame for chat Markdown: language/title header, wrap toggle, copy button, line numbers, and lightweight token highlighting.
-import { Children, isValidElement, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { isValidElement, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Key } from '../../shared/i18n/index.js'
 import { useT } from './i18n.js'
 import { CheckIcon, CopyIcon } from './icons.js'
 import { getClientSetting } from './settingsStore.js'
 import { toast } from './store.js'
 
-const CODE_FENCE_LANGUAGE_RE = /(?:^|\s)language-([^\s]+)/
 const FENCE_TITLE_ATTR_RE = /(?:^|\s)(?:title|file(?:name)?)=(?:"([^"]+)"|'([^']+)'|(\S+))/i
 const FENCE_FILENAME_TOKEN_RE = /^[\w@][\w@./-]*\.[A-Za-z0-9]+$/
-
-export function extractFenceLanguage(className: string | undefined): string {
-  return className?.match(CODE_FENCE_LANGUAGE_RE)?.[1]?.toLowerCase() ?? ''
-}
 
 export function extractFenceTitle(meta: string | undefined): string | null {
   if (!meta) return null
@@ -22,45 +17,11 @@ export function extractFenceTitle(meta: string | undefined): string | null {
   return meta.split(/\s+/).find((candidate) => FENCE_FILENAME_TOKEN_RE.test(candidate)) ?? null
 }
 
-export function extractPreCodeMeta(node: unknown): string | undefined {
-  const children = (
-    node as
-      | {
-          children?: Array<{
-            type?: string
-            tagName?: string
-            data?: { meta?: unknown }
-            properties?: { dataCodeMeta?: unknown }
-          }>
-        }
-      | undefined
-  )?.children
-  const codeNode = children?.find((child) => child?.type === 'element' && child.tagName === 'code')
-  const meta = codeNode?.properties?.dataCodeMeta ?? codeNode?.data?.meta
-  return typeof meta === 'string' && meta.trim().length > 0 ? meta.trim() : undefined
-}
-
 export function nodeToPlainText(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node)
   if (Array.isArray(node)) return node.map((child) => nodeToPlainText(child)).join('')
   if (isValidElement<{ children?: ReactNode }>(node)) return nodeToPlainText(node.props.children)
   return ''
-}
-
-export function extractCodeBlock(
-  children: ReactNode,
-): { className: string | undefined; code: string } | null {
-  const childNodes = Children.toArray(children)
-  if (childNodes.length !== 1) return null
-  const onlyChild = childNodes[0]
-  if (!isValidElement<{ className?: string; children?: ReactNode; node?: { tagName?: string } }>(onlyChild)) {
-    return null
-  }
-  if (onlyChild.type !== 'code' && onlyChild.props.node?.tagName !== 'code') return null
-  return {
-    className: onlyChild.props.className,
-    code: nodeToPlainText(onlyChild.props.children),
-  }
 }
 
 /** "Copiar" -> "Copiado" for 1.5 s; each button keeps its own state and clears its timer on unmount. */

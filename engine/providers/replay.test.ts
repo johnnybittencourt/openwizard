@@ -154,6 +154,33 @@ const stdioHeader = { kind: 'header', cli: 'claude', cliVersion: '1', model: 'm'
 const five = [stdioHeader, { dir: 'in', dt: 0, line: '{"type":"go"}' }, ...[1, 2, 3, 4, 5].map((n) => ({ dir: 'out', dt: 0, line: `{"n":${n}}` })), { kind: 'exit', code: 0, signal: null }]
 const inlogOf = (f: string) => readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, any>)
 
+test('the plan usage asked in the middle of a turn is answered beside the recording, which goes on', async (t) => {
+  for (const [ask, answer] of [
+    ['{"type":"control_request","request_id":"u1","request":{"subtype":"get_usage","skip_behaviors":true}}', '{"type":"control_response","response":{"subtype":"success","request_id":"u1","response":{"rate_limits_available":false}}}'],
+    ['{"id":9,"method":"account/rateLimits/read","params":null}', '{"id":9,"result":{"rateLimits":null}}'],
+  ] as const) {
+    const { file, inlog } = tmpRec(t, five)
+    const r = await run(file, [], [ask, '{"type":"go"}'], { [KNOB + 'INLOG']: inlog })
+    assert.equal(r.code, 0, r.err)
+    assert.deepEqual(r.out, [answer, '{"n":1}', '{"n":2}', '{"n":3}', '{"n":4}', '{"n":5}'])
+    assert.equal(inlogOf(inlog).filter((e) => e.kind === 'in').length, 2)
+  }
+})
+
+test('the plan usage read by its own process takes no queued recording', async (t) => {
+  const q = mkdtempSync(path.join(tmpdir(), 'fake-cli-'))
+  t.after(() => rmSync(q, { recursive: true, force: true }))
+  writeFileSync(path.join(q, '00000.json'), JSON.stringify({ recording: path.resolve(dir, 'claude-turn.jsonl') }))
+  const p = spawn(process.execPath, [fileURLToPath(new URL('../testkit.js', import.meta.url)), q, '-p', '--settings', '{"disableAllHooks":true}', '--strict-mcp-config'], { stdio: 'pipe' })
+  let out = ''
+  p.stdout.on('data', (d) => (out += d))
+  p.stdin.on('error', () => {})
+  p.stdin.end('{"type":"control_request","request_id":"u1","request":{"subtype":"get_usage"}}\n')
+  await new Promise((ok) => p.on('close', ok))
+  assert.match(out, /"rate_limits_available":false/)
+  assert.deepEqual(readdirSync(q), ['00000.json'])
+})
+
 test('DUP_AT writes that line twice; INLOG has argv, every stdin line and eof', async (t) => {
   const { file, inlog } = tmpRec(t, five)
   const r = await run(file, ['--flag', 'x'], ['{"type":"go"}'], { [KNOB + 'DUP_AT']: '2', [KNOB + 'INLOG']: inlog })

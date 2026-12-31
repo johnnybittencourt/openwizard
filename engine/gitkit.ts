@@ -37,12 +37,12 @@ export function isolateProcessGit(): void {
 
 export function gitRaw(dir: string, args: string[], input?: string | Buffer): { code: number; out: Buffer; err: string } {
   const r = spawnSync('git', args, { cwd: dir, env: testEnv(), input, maxBuffer: 256 * 1024 * 1024, windowsHide: true })
-  return { code: r.status ?? -1, out: r.stdout ?? Buffer.alloc(0), err: String(r.stderr ?? '') }
+  return { code: r.status ?? -1, out: r.stdout ?? Buffer.alloc(0), err: String(r.stderr ?? '') || (r.error?.message ?? r.signal ?? '') }
 }
 /** git in dir; throws on a non-zero exit; stdout trimmed. */
 export function git(dir: string, ...args: string[]): string {
   const r = gitRaw(dir, args)
-  if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${r.err}`)
+  if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${r.err || 'no message'} (exit ${r.code})`)
   return r.out.toString('utf8').trim()
 }
 export function write(dir: string, rel: string, data: string | Buffer): void {

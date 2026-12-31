@@ -6,7 +6,7 @@ import type { Clock } from './clock.js'
 import { tx, type Db } from './db.js'
 import { failpoint, KV, type Delivery, type DeliveryReason, type DeliveryState, type HoldReason, type Notice, type ProviderId,
   type Rest, type TurnKind } from './model.js'
-import { ACTIVE, conv, emit, kvGet, notice, OPEN_REWIND, overlaps, queueView, type W } from './rows.js'
+import { ACTIVE, conv, emit, GUEST_GONE, KEPT, kvGet, notice, OPEN_REWIND, overlaps, queueView, type W } from './rows.js'
 
 export type Target = { provider: ProviderId; model?: string | null; accountId?: string | null }
 export const targetKey = (t: Target): string => `${t.provider}/${t.model ?? ''}`
@@ -38,7 +38,7 @@ export const turnKind = (d: Pick<Delivery, 'kind' | 'attempt' | 'tried'>, target
   d.kind === 'continue' ? 'continue' : d.kind === 'compact' ? 'compact' : d.attempt ? 'retry'
     : d.tried === '[]' ? 'normal' : target && (JSON.parse(d.tried) as string[]).includes(target) ? 'retry' : 'fallback'
 
-type Row = Delivery & { a_provider: ProviderId | ''; a_model: string | null; a_account_id: string | null; c_agent_id: string; c_account_id: string | null; peer_person_id: string | null; c_model: string | null; c_provider: ProviderId | null; fallbacks: string; memo: string | null }
+type Row = Delivery & { a_archived: number | null; kept: number | null; a_provider: ProviderId | ''; a_model: string | null; a_account_id: string | null; c_agent_id: string; c_account_id: string | null; peer_person_id: string | null; c_model: string | null; c_provider: ProviderId | null; fallbacks: string; memo: string | null; gone: number }
 
 /** Starts what can start (delivery -> 'starting' + a pending startTurn effect), records why the rest waits.
  *  Priority: person and system first, then front, then age. Returns how many turns it queued to start. */
@@ -49,11 +49,12 @@ export function pump(db: Db, clock: Clock, o: { closing?: boolean; fallback?: Ta
   const w: W = { db, clock, now }
   const all = <T>(sql: string, ...p: (string | number)[]) => db.prepare(sql).all(...p) as T[]
   // Editing rows come too (whatever their hold_until): an unexpired one keeps its whole lane waiting.
-  const rows = all<Row & { cwd: string }>(`SELECT d.*, a.provider a_provider, a.model a_model, a.account_id a_account_id, c.agent_id c_agent_id, c.account_id c_account_id, a.peer_person_id, c.model c_model, c.provider c_provider, a.fallbacks, c.cwd,
-      (SELECT json_extract(m.meta, '$.memo') FROM messages m WHERE m.id = d.message_id) memo FROM deliveries d
+  const rows = all<Row & { cwd: string }>(`SELECT d.*, a.archived_at a_archived, ${KEPT} kept, a.provider a_provider, a.model a_model, a.account_id a_account_id, c.agent_id c_agent_id, c.account_id c_account_id, a.peer_person_id, c.model c_model, c.provider c_provider, a.fallbacks, c.cwd,
+      (SELECT json_extract(m.meta, '$.memo') FROM messages m WHERE m.id = d.message_id) memo,
+      ${GUEST_GONE} gone FROM deliveries d
       JOIN conversations c ON c.id = d.conversation_id JOIN agents a ON a.id = d.agent_id
-      WHERE d.state = 'queued' AND c.archived_at IS NULL AND a.archived_at IS NULL AND d.hold_reason IS NOT 'stopped'
-        AND (d.hold_until IS NULL OR d.hold_until <= ? OR d.hold_reason = 'editing')
+      LEFT JOIN messages m ON m.id = d.message_id WHERE d.state = 'queued' AND c.archived_at IS NULL AND (a.archived_at IS NOT NULL OR d.hold_reason IS NOT 'stopped'
+        AND (d.hold_until IS NULL OR d.hold_until <= ? OR d.hold_reason = 'editing') OR ${GUEST_GONE})
       ORDER BY d.sender_kind IN ('person','system') DESC, d.front DESC, d.pos, d.rowid`, now)
   if (!rows.length) return 0
   const disabledLogins = new Set(all<{ login: string }>('SELECT login FROM login_prefs WHERE enabled = 0').map((r) => r.login))
@@ -82,7 +83,7 @@ export function pump(db: Db, clock: Clock, o: { closing?: boolean; fallback?: Ta
   const hold = (d: Delivery, reason: HoldReason, until: number | null) => {
     if (d.hold_reason !== reason || d.hold_until !== until) set(d, { hold_reason: reason, hold_until: until })
   }
-  const end = (d: Delivery, state: DeliveryState, reason: DeliveryReason, n?: Notice) => {
+  const end = (d: Delivery, state: DeliveryState, reason: DeliveryReason | null, n?: Notice) => {
     set(d, { state, reason, hold_reason: null, hold_until: null })
     if (n) writes.push(() => notice(w, d.conversation_id, n))
   }
@@ -90,8 +91,17 @@ export function pump(db: Db, clock: Clock, o: { closing?: boolean; fallback?: Ta
   let started = 0
   for (const d of rows) {
     if (done.has(d.id)) continue
+    if (d.a_archived !== null) { // came back to the queue after its AI was archived, or an older version left it there
+      end(d, 'cancelled', d.kept ? 'closed' : null)
+      if (!d.kept) writes.push(() => o.failed?.(d))
+      continue
+    }
     if (d.kind === 'continue' && d.parent_id && superseded.get(d.lane, d.id, d.parent_id)) {
       end(d, 'cancelled', 'superseded')
+      continue
+    }
+    if (d.gone) { // back in the queue, or passed on, after the guest who asked for it was out (endPerson in shares.ts)
+      set(d, { state: 'cancelled', hold_reason: null, hold_until: null })
       continue
     }
     if (editing(d)) continue // its own hold says why
@@ -136,7 +146,7 @@ export function pump(db: Db, clock: Clock, o: { closing?: boolean; fallback?: Ta
     // the order the tray shows (front, then pos), and the request keeps it. A memo request goes alone: its answer is a note.
     const batch = d.kind === 'message' && d.sender_kind === 'person' && d.mode === 'queue' && !d.memo
       ? rows.filter((x) => x.lane === d.lane && x.kind === 'message' && x.sender_kind === 'person' && x.mode === 'queue'
-        && x.tried === d.tried && x.attempt === d.attempt && x.plan === d.plan && !x.memo && !editing(x) && !done.has(x.id))
+        && x.tried === d.tried && x.attempt === d.attempt && x.plan === d.plan && !x.memo && !x.gone && !editing(x) && !done.has(x.id))
       : [d]
     for (const x of batch) {
       done.add(x.id)

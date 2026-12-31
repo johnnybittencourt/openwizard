@@ -1,48 +1,20 @@
-// Thread details: one card in the header with what this conversation is running on and where it stands. Environment and
-// worktree, project actions, branch and PR, Git next step, changes, its automations, lineage and side chats, plan limits and
-// the context window. Right-click the card (or its "Choose what to show" button when it is empty) to pick the items.
-import { useEffect, useState, type MouseEvent, type ReactNode } from 'react'
+// Thread details: floating panel card at the top-right of the chat with folder/editor actions, Git status,
+// automations, lineage and side chats.
+import { useEffect, useState, type ReactNode } from 'react'
 import { FolderTrustRow } from './FolderTrust.js'
-import { AUTO_COMPACT_PCT, DETAIL_ITEMS, isDefaultDetails, leftPercent, leftTone, paceOf, parseDetailChoices, resolveDetails, setDetail, type DetailId } from '../../shared/threadDetails.js'
-import type { ConversationEntry, LimitWindow, RoutineView } from '../../shared/views.js'
+import type { ConversationEntry, RoutineView } from '../../shared/views.js'
 import { Pop } from './App.js'
 import { BranchPicker } from './ContextStrip.js'
 import { command, enc, postJson } from './engine.js'
-import { Actions, NextButton, Nums, Popover, useGitFlow, type GitFlow, type GitParts } from './GitChip.js'
+import { Actions, NextButton, Nums, useGitFlow } from './GitChip.js'
 import { useT } from './i18n.js'
-import { openIn, OpenInList, ServerList, useEditors } from './LocalTools.js'
-import { ChevronDownIcon, ChevronRightIcon, CopyIcon, FileDiffIcon, FolderIcon, GitBranchIcon, GitForkIcon, PlusIcon, RoutinesIcon, ServerIcon, SlidersIcon, TerminalIcon } from './icons.js'
+import { openIn, OpenInList, useEditors } from './LocalTools.js'
+import { ChevronDownIcon, ChevronRightIcon, CopyIcon, FileDiffIcon, FolderIcon, GitBranchIcon, GitForkIcon, PlusIcon, RoutinesIcon, ServerIcon, TerminalIcon } from './icons.js'
 import { openPullTab } from './panelStore.js'
 import { Switch } from './Settings.js'
-import { setExtra, useExtra, useSetting } from './settingsStore.js'
-import { left, PROVIDER_NAMES, useTime, windowLabel } from './status.js'
-import { bumpGit, runRoutine, toast, useEngineState, useConvMeta, useStore } from './store.js'
+import { useTime } from './status.js'
+import { bumpGit, runRoutine, toast, useEngineState, useStore } from './store.js'
 import './details.css'
-
-const kTokens = (n: number) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
-
-/** The device's choices of items, and what they resolve to. */
-function useDetails() {
-  const usageOn = useSetting('threadDetailsUsageEnabled') === true
-  const choices = useExtra('threadDetailsItems', parseDetailChoices)
-  const visible = resolveDetails(choices, usageOn)
-  const set = (id: DetailId, on: boolean) => setExtra('threadDetailsItems', setDetail(choices, id, on, usageOn), parseDetailChoices)
-  const reset = () => setExtra('threadDetailsItems', {}, parseDetailChoices)
-  return { visible, set, reset }
-}
-
-export function ThreadDetails({ convId, entry, git, onOpenChanges, onOpenTerminal }: { convId: string; entry: ConversationEntry; git: GitFlow
-  onOpenChanges(scope: 'uncommitted'): void; onOpenTerminal?(name: string): void }) {
-  const t = useT()
-  return (
-    <>
-      <Pop className="icon-btn" testid="thread-details" label={t('td.title')} width={320} button={<SlidersIcon size={16} />}>
-        {(close) => <Card convId={convId} entry={entry} git={git} close={close} onOpenChanges={onOpenChanges} onOpenTerminal={onOpenTerminal} />}
-      </Pop>
-      {git.dialogs}
-    </>
-  )
-}
 
 const folderName = (cwd: string) => cwd.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || cwd
 
@@ -197,107 +169,6 @@ export function ThreadPanelCard({ convId, entry, busy, onClose, onOpenChanges, o
   )
 }
 
-function Card({ convId, entry, git, close, onOpenChanges, onOpenTerminal }: { convId: string; entry: ConversationEntry; git: GitFlow; close(): void
-  onOpenChanges(scope: 'uncommitted'): void; onOpenTerminal?(name: string): void }) {
-  const t = useT()
-  const { visible, set, reset } = useDetails()
-  const [choosing, setChoosing] = useState(false)
-  const app = useEngineState()
-  const sess = useConvMeta(convId)?.session
-  const { view } = git
-  const hasGit = !!view && view.repo && !view.shadow
-  const agent = app?.agents.find((a) => a.id === entry.agentId)
-  const routines = (app?.routines ?? []).filter((r) => r.conversationId === convId)
-  const forkNotice = useStore((x) => x.convs[convId]?.messages.find((m) => (m.meta as { code?: string }).code === 'forked'))
-  const from = (forkNotice?.meta as { params?: { from?: string } } | undefined)?.params?.from ?? null
-  const parent = from ? app?.conversations.find((x) => x.id === from && !x.deleted) : undefined
-  const sides = (app?.conversations ?? []).filter((x) => {
-    if (x.deleted || x.archived || !x.channel) return false
-    try {
-      const ch = JSON.parse(x.channel) as { of?: string; side?: string }
-      return ch.of === convId || ch.side === convId
-    } catch {
-      return false
-    }
-  })
-  const limits = (agent?.accountId ? app?.accounts?.find((a) => a.id === agent.accountId)?.limits : app?.providers.find((p) => p.id === agent?.provider)?.limits) ?? []
-  const parts: GitParts = { environment: visible.environment, scripts: visible.scripts, branch: visible.branch, gitActions: visible.gitActions, changes: visible.changes }
-  const show = {
-    git: parts.environment || parts.scripts || (hasGit && (parts.branch || parts.gitActions || parts.changes)),
-    openIn: visible.openIn,
-    servers: visible.servers,
-    automations: visible.automations && routines.length > 0,
-    lineage: visible.lineage && !!parent,
-    sideChats: visible.sideChats && sides.length > 0,
-    usage: visible.usage && limits.length > 0,
-    context: visible.context && !!sess?.contextTokens && !!sess.contextWindow,
-  }
-  const empty = !Object.values(show).some(Boolean)
-  const onContext = (e: MouseEvent<HTMLDivElement>) => {
-    const target = e.target
-    const sel = window.getSelection()
-    if (!(target instanceof Element) || target.closest('input, textarea, [contenteditable], a[href]') || (sel && !sel.isCollapsed)) return
-    e.preventDefault()
-    setChoosing(true)
-  }
-  if (choosing) {
-    return (
-      <div className="td" data-testid="thread-details-choose" role="group" aria-label={t('td.show')}>
-        <h3 className="td-head">{t('td.show')}</h3>
-        {DETAIL_ITEMS.map((i) => (
-          <label key={i.id} className="td-pick">
-            <input type="checkbox" checked={visible[i.id]} data-testid={`td-pick-${i.id}`} onChange={(e) => set(i.id, e.target.checked)} />
-            <span>{t(`td.item.${i.id}` as const)}</span>
-          </label>
-        ))}
-        <div className="td-foot">
-          <button type="button" className="btn" disabled={isDefaultDetails(visible)} onClick={reset}>{t('td.reset')}</button>
-          <button type="button" className="btn" onClick={() => setChoosing(false)}>{t('td.done')}</button>
-        </div>
-      </div>
-    )
-  }
-  return (
-    <div className="td" data-testid="thread-details-card" onContextMenu={onContext}>
-      {show.git && (
-        <Popover convId={convId} entry={entry} view={view} close={close} onOpenChanges={onOpenChanges} onOpenTerminal={onOpenTerminal} show={parts}
-          next={view && <NextButton view={view} work={git.work} agent={git.agent} onRun={git.run} inline />} />
-      )}
-      <FolderTrustRow convId={convId} close={close} />
-      {show.openIn && <Section title={t('td.openIn')} testid="td-open-in"><OpenInList convId={convId} row="td-row" close={close} /></Section>}
-      {show.servers && <Section title={t('td.servers')} testid="td-servers"><ServerList convId={convId} row="td-row" close={close} /></Section>}
-      {show.automations && (
-        <Section title={t('td.automations')} testid="td-automations">
-          {routines.map((r) => <RoutineRow key={r.id} r={r} />)}
-        </Section>
-      )}
-      {show.lineage && parent && (
-        <Section title={t('td.lineage')} testid="td-lineage">
-          <a className="td-row" href={`#/c/${encodeURIComponent(parent.id)}`} onClick={close}>
-            <GitForkIcon size={14} /><span className="td-text">{t('td.forkedFrom', { title: parent.title || t('chat.newTitle') })}</span>
-          </a>
-        </Section>
-      )}
-      {show.sideChats && (
-        <Section title={t('td.sideChats')} testid="td-side-chats">
-          {sides.map((x) => (
-            <a key={x.id} className="td-row" href={`#/c/${encodeURIComponent(x.id)}`} onClick={close}>
-              <span className="td-text">{x.title || t('chat.newTitle')}</span>
-            </a>
-          ))}
-        </Section>
-      )}
-      {show.usage && <Section title={t('td.usage')} testid="td-usage"><Limits provider={agent?.provider ? PROVIDER_NAMES[agent.provider] : ''} limits={limits} /></Section>}
-      {show.context && sess?.contextTokens && sess.contextWindow && <Section title={t('td.context')} testid="td-context"><Context used={sess.contextTokens} total={sess.contextWindow} /></Section>}
-      {empty && (
-        <button type="button" className="git-row git-act" data-testid="td-choose" onClick={() => setChoosing(true)}>
-          <SlidersIcon size={14} /><span className="git-row-text">{t('td.choose')}</span>
-        </button>
-      )}
-    </div>
-  )
-}
-
 function Section({ title, testid, children }: { title: string; testid: string; children: ReactNode }) {
   return (
     <section className="td-sec" data-testid={testid} aria-label={title}>
@@ -319,54 +190,6 @@ function RoutineRow({ r }: { r: RoutineView }) {
       <button type="button" className="btn" onClick={() => void runRoutine(r.id)}>{t('rt.runNow')}</button>
       <Switch testid="td-routine-enabled" label={t('rt.enabled')} on={r.enabled} onChange={(v) => void command('routine.update', { routineId: r.id, enabled: v })} />
       <a className="icon-btn" href="#/rotinas" aria-label={t('td.openAutomations')} title={t('td.openAutomations')}><ChevronRightIcon size={14} /></a>
-    </div>
-  )
-}
-
-/** The agent's plan windows, each reading as room left. */
-function Limits({ provider, limits }: { provider: string; limits: LimitWindow[] }) {
-  const t = useT()
-  const time = useTime()
-  const now = Date.now()
-  const live = limits.filter((w) => w.resetsAt === null || w.resetsAt > now).sort((a, b) => a.mins - b.mins)
-  if (!live.length) return <p className="git-muted td-note">{t('td.noLimits', { provider })}</p>
-  return (
-    <div className="td-bars">
-      {live.map((w) => {
-        const label = windowLabel(t, w)
-        const pct = leftPercent(w.usedPercent)
-        const pace = paceOf(w, now)
-        const tip = [`${label}: ${t('td.left', { pct })}`,
-          w.resetsAt !== null ? `${t('usage.resets', { left: left(w.resetsAt - now) })} · ${time(w.resetsAt)}` : '',
-          pace ? t(`td.pace.${pace}` as const) : ''].filter(Boolean).join('\n')
-        return <Bar key={`${w.mins}:${w.label ?? ''}`} label={label} fill={pct} tone={leftTone(pct)} value={`${pct}%`} tip={tip} aria={`${label}: ${t('td.left', { pct })}`} />
-      })}
-    </div>
-  )
-}
-
-function Context({ used, total }: { used: number; total: number }) {
-  const t = useT()
-  const pct = Math.round(Math.max(0, Math.min(100, (100 * used) / total)))
-  const tip = `${t('td.contextUsed', { pct })}\n${t('hdr.contextOf', { used: used.toLocaleString(), total: total.toLocaleString() })}\n${t('hdr.ctx.compactAt', { pct: AUTO_COMPACT_PCT })}`
-  return (
-    <div className="td-bars">
-      <Bar label={t('td.context')} fill={pct} tone={pct >= 90 ? 'error' : pct >= 80 ? 'warning' : null} tick={AUTO_COMPACT_PCT} muted
-        value={`${kTokens(used)} / ${kTokens(total)}`} tip={tip} aria={t('td.contextUsed', { pct })} />
-    </div>
-  )
-}
-
-function Bar({ label, fill, tone, tick, value, tip, aria, muted }: { label: string; fill: number; tone: 'error' | 'warning' | null; tick?: number
-  value: string; tip: string; aria: string; muted?: boolean }) {
-  return (
-    <div className="td-bar" tabIndex={0} title={tip} aria-label={aria} data-tone={tone ?? undefined} data-muted={muted || undefined}>
-      <span className="td-bar-label">{label}</span>
-      <span className="td-track">
-        {fill > 0 && <span className="td-fill" style={{ width: `max(${fill}%, 6px)` }} />}
-        {tick !== undefined && <span className="td-tick" aria-hidden="true" style={{ left: `${tick}%` }} />}
-      </span>
-      <span className="td-value">{value}</span>
     </div>
   )
 }

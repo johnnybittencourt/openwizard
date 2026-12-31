@@ -557,7 +557,7 @@ function PageBody({ slug, sub, isOwner }: { slug: string; sub?: string; isOwner:
           </Row>
         ),
       }} />)
-    case 'memoria': return <div className="content" data-testid="set-memory"><h2 className="sr-only">{t('memory.title')}</h2><p className="muted page-desc">{t('memory.desc')}</p><Memory /></div>
+    case 'memoria': return <div className="content" data-testid="set-memory"><h2 className="sr-only">{t('memory.title')}</h2><p className="muted page-desc">{t('memory.desc')}</p><Sections page="memoria" /><Memory /></div>
     case 'arquivadas': return page(<Archived />)
     case 'projetos': return page(<Projects initialProjectId={sub} />)
     case 'codigo': return page(<><VersionControl /><Sections page="codigo" controls={{ diffLayout: <DiffLayout />, diffColorScheme: <DiffColors /> }} /></>)

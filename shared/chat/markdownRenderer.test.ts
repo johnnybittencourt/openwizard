@@ -110,7 +110,7 @@ describe('chat markdown pipeline cases', () => {
 
   it('renders angle-bracketed <...> paths with spaces cleanly with no stray brackets', () => {
     const teaser =
-      'C:/Users/ana/Desktop/Passeio de Domingo - Vertical com Final Completo.mp4'
+      'C:/Users/ana/Desktop/Video de Exemplo - Corte Final.mp4'
     const html = renderToStaticMarkup(
       render(`[Baixar o vídeo com o final completo](<${teaser}>)`, false),
     )
@@ -119,13 +119,13 @@ describe('chat markdown pipeline cases', () => {
       `<p><a href="${teaser}">Baixar o vídeo com o final completo</a></p>`,
     )
 
-    const log = 'C:/Users/alice/workspace/Project log.md'
+    const log = 'C:/Users/ana/workspace/Project log.md'
     const logHtml = renderToStaticMarkup(render(`[Diário do projeto](<${log}>)`, false))
     assert.equal(logHtml, `<p><a href="${log}">Diário do projeto</a></p>`)
   })
 
   it('preserves Windows paths with backslashes, parentheses, and :line suffixes', () => {
-    const winTarget = 'C:\\Users\\alice\\My Docs (2)\\Project log.md:42'
+    const winTarget = 'C:\\Users\\ana\\My Docs (2)\\Project log.md:42'
     const html = renderToStaticMarkup(render(`Veja [nota](<${winTarget}>) agora.`, false))
     assert.equal(html, `<p>Veja <a href="${winTarget}">nota</a> agora.</p>`)
 
@@ -164,7 +164,7 @@ describe('chat markdown pipeline cases', () => {
       '- [ ] pendente',
       '- [x] pronto',
       '',
-      '[perigo](javascript:alert(1)) e <script>alert(1)</script>',
+      '[perigo](javascript:alert(1)) e [perigo2](<javascript:alert(1)>) e <script>alert(1)</script>',
     ].join('\n')
     const html = renderToStaticMarkup(render(md, false))
     assert.match(html, /<table>/)

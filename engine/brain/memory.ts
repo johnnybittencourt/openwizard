@@ -9,7 +9,6 @@ import { say } from '../say.js'
 
 export const PERSONAL_MEMORY_CAP = 200
 export const BOT_MEMORY_CAP = 100
-export const DEFAULT_MEMORY_CAP = PERSONAL_MEMORY_CAP
 /** The scope of what is learned in chats without a project (the same name the notes use). */
 export const LOOSE = 'geral'
 export const MAX_FACT_CHARS = 500

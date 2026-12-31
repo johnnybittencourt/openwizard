@@ -1,8 +1,10 @@
 // Segundo Cérebro: the scope's Markdown notes (a project, or 'geral' for chats without one). List + search on the left,
 // the note on the right (read, or edit with Ctrl/Cmd+S). memoria.md is pinned: agents get it once per session.
 import { clockStyle } from '../../shared/chat/rows.js'
+import { brainWriteAllowed } from '../../shared/share.js'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Pop } from './App.js'
+import { Conflict } from './Conflict.js'
 import { EmptyState } from './EmptyState.js'
 import { once } from '../../shared/once.js'
 import { enc, getJson, postBrain } from './engine.js'
@@ -22,7 +24,7 @@ import './brain.css'
 
 type Summary = { path: string; title: string; mtime: number; tags: string[] }
 type Revision = { rev: number; hash: string | null; action: 'import' | 'create' | 'edit' | 'rename' | 'delete' | 'rollback'
-  author: { kind: 'user' | 'agent' | 'external' | 'unknown'; agentId?: string }; createdAt: number }
+  author: { kind: 'user' | 'agent' | 'external' | 'unknown'; name?: string; agentId?: string }; createdAt: number }
 type Note = { path: string; title: string; content: string; hash: string; links: { target: string; path: string | null }[]; backlinks: { path: string; title: string }[] }
 const MEMORY = 'memoria.md'
 const GRAPH_PREFS = 'openwizard.brain.graph'
@@ -131,7 +133,7 @@ const draftKey = (scope: string, path: string) => `${scope}\0${path}`
 type Proposal = { id: number; path: string; content: string; baseHash: string | null; agentId: string; summary?: string; createdAt: number }
 
 /** Propostas: notes agents suggested (propose_note), waiting for the person. Approve as is, edit then approve, or reject. */
-function Proposals({ scope, list, onChanged, onOpen }: { scope: string; list: Proposal[] | null; onChanged(): void; onOpen(path: string): void }) {
+function Proposals({ scope, list, canDecide, onChanged, onOpen }: { scope: string; list: Proposal[] | null; canDecide: boolean; onChanged(): void; onOpen(path: string): void }) {
   const t = useT()
   const { lang } = usePrefs()
   const agents = useEngineState()?.agents
@@ -139,6 +141,7 @@ function Proposals({ scope, list, onChanged, onOpen }: { scope: string; list: Pr
   const [busy, setBusy] = useState<number | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const decide = async (p: Proposal, approve: boolean, text?: string) => {
+    if (!canDecide) return
     setBusy(p.id)
     const r = await post(`/api/brain/proposal/${approve ? 'approve' : 'reject'}`, { scope, id: p.id, ...(text !== undefined && { text }) })
     setBusy(null)
@@ -161,7 +164,7 @@ function Proposals({ scope, list, onChanged, onOpen }: { scope: string; list: Pr
       {err && <p className="pop-error" role="alert">{t(errorKey(err))}</p>}
       {list.map((p) => {
         const who = agents?.find((a) => a.id === p.agentId)?.name ?? p.agentId
-        const draft = editing?.id === p.id ? editing.text : null
+        const draft = canDecide && editing?.id === p.id ? editing.text : null
         const mine = draft !== null
         return (
           <article key={p.id} className="card brain-prop" data-testid="brain-proposal">
@@ -178,14 +181,16 @@ function Proposals({ scope, list, onChanged, onOpen }: { scope: string; list: Pr
             ) : (
               <div className="brain-read brain-prop-body"><Markdown text={p.content} /></div>
             )}
-            <footer className="brain-prop-foot">
-              <button type="button" className="btn primary" data-testid="brain-proposal-approve" disabled={busy === p.id}
-                onClick={() => void decide(p, true, draft ?? undefined)}>{t('brain.prop.approve')}</button>
-              {!mine && <button type="button" className="btn" data-testid="brain-proposal-edit" onClick={() => setEditing({ id: p.id, text: p.content })}>{t('brain.prop.editFirst')}</button>}
-              {mine && <button type="button" className="btn ghost" onClick={() => setEditing(null)}>{t('common.cancel')}</button>}
-              <span className="rt-gap" />
-              <button type="button" className="btn ghost" data-testid="brain-proposal-reject" disabled={busy === p.id} onClick={() => void decide(p, false)}>{t('brain.prop.reject')}</button>
-            </footer>
+            {canDecide ? (
+              <footer className="brain-prop-foot">
+                <button type="button" className="btn primary" data-testid="brain-proposal-approve" disabled={busy === p.id}
+                  onClick={() => void decide(p, true, draft ?? undefined)}>{t('brain.prop.approve')}</button>
+                {!mine && <button type="button" className="btn" data-testid="brain-proposal-edit" onClick={() => setEditing({ id: p.id, text: p.content })}>{t('brain.prop.editFirst')}</button>}
+                {mine && <button type="button" className="btn ghost" onClick={() => setEditing(null)}>{t('common.cancel')}</button>}
+                <span className="rt-gap" />
+                <button type="button" className="btn ghost" data-testid="brain-proposal-reject" disabled={busy === p.id} onClick={() => void decide(p, false)}>{t('brain.prop.reject')}</button>
+              </footer>
+            ) : <footer className="brain-prop-foot muted" data-testid="brain-proposal-owner-only">{t('brain.ownerDecides')}</footer>}
           </article>
         )
       })}
@@ -201,15 +206,19 @@ type Tab = 'notes' | 'graph' | 'board' | 'proposals'
 export function Brain({ scope, initialTab, initialNote }: { scope: string | null; initialTab?: Tab; initialNote?: { scope: string; path: string } }) {
   const t = useT()
   const { lang } = usePrefs()
-  const projects = useEngineState()?.projects
+  const s = useEngineState()
+  const projects = s?.projects
+  const guest = s?.caller?.guest ?? null
+  const canWrite = !guest || brainWriteAllowed(guest.scopes)
+  const canDelete = !guest
   const [, repaint] = useState(0)
   const [open, setOpen] = useState<string | null>(() => {
-    if (initialNote) picked = { from: scope, id: initialNote.scope }
+    if (initialNote && !guest) picked = { from: scope, id: initialNote.scope }
     return initialNote?.path ?? null
   })
-  const sc = picked && picked.from === scope ? picked.id : scope ?? 'geral'
+  const sc = guest?.kind === 'project' ? guest.targetId : picked && picked.from === scope ? picked.id : scope ?? 'geral'
   const pick = (id: string) => (picked = { from: scope, id }, repaint((x) => x + 1))
-  const projName = projects?.find((p) => p.id === sc)?.name
+  const projName = projects?.find((p) => p.id === sc)?.name ?? (guest?.kind === 'project' && guest.targetId === sc ? guest.title : undefined)
   const [notes, setNotes] = useState<Summary[] | null>(null)
   const [q, setQ] = useState('')
   const [hits, setHits] = useState<{ path: string; title: string; snippet: string }[] | null>(null)
@@ -308,7 +317,11 @@ export function Brain({ scope, initialTab, initialNote }: { scope: string | null
     <div className="body brain" data-testid="brain" data-tab={tab}>
       <header className="brain-bar">
         {/* ponytail: no "all projects" aggregate (notes and graph are per vault); the selector switches between vaults */}
-        {scope && sc === scope ? (
+        {guest ? (
+          <span className="btn brain-scope" data-testid="brain-scope-chip">
+            {t('brain.scope.project', { name: projName ?? sc })}
+          </span>
+        ) : scope && sc === scope ? (
           <button type="button" className="btn brain-scope" data-testid="brain-scope-chip" title={t('brain.scope.clear')} onClick={() => pick('geral')}>
             {t('brain.scope.project', { name: projName ?? sc })} ×
           </button>
@@ -390,7 +403,7 @@ export function Brain({ scope, initialTab, initialNote }: { scope: string | null
                 />
               )}
             </div>
-            {naming === null ? (
+            {canWrite && (naming === null ? (
               <button type="button" className="btn brain-new" data-testid="brain-new" onClick={() => setNaming('')}><PlusIcon size={14} />{t('brain.new')}</button>
             ) : (
               <form className="brain-search" onSubmit={(e: FormEvent) => (e.preventDefault(), void once('note', newNote))}>
@@ -398,15 +411,15 @@ export function Brain({ scope, initialTab, initialNote }: { scope: string | null
                 <input autoFocus value={naming} placeholder={t('brain.newAsk')} aria-label={t('brain.newAsk')} data-testid="brain-name"
                   onChange={(e) => setNaming(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setNaming(null)} onBlur={() => !naming.trim() && setNaming(null)} />
               </form>
-            )}
+            ))}
             {err && <p className="pop-error" role="alert">{t(errorKey(err))}</p>}
           </aside>
         )}
         <section className="brain-note">
-          {tab === 'proposals' ? <Proposals key={sc} scope={sc} list={props} onChanged={() => reload((x) => x + 1)} onOpen={(p) => (setOpen(p), setTab('notes'))} />
+          {tab === 'proposals' ? <Proposals key={sc} scope={sc} list={props} canDecide={!guest} onChanged={() => reload((x) => x + 1)} onOpen={(p) => (setOpen(p), setTab('notes'))} />
             : tab === 'board' ? <Board key={sc} scope={sc} /> : tab === 'graph' ? <BrainGraph key={sc} scope={sc} onOpen={(p) => (setOpen(p), setTab('notes'))} />
-            : open ? <NoteView key={`${sc}/${open}`} scope={sc} path={open} exists={open !== MEMORY || !!notes?.some((x) => x.path === MEMORY)} edit={fresh === open}
-              onSaved={() => (setFresh(null), reload((x) => x + 1))} onOpen={(p) => setOpen(p || null)} />
+            : open ? <NoteView key={`${sc}/${open}`} scope={sc} path={open} exists={open !== MEMORY || !!notes?.some((x) => x.path === MEMORY)} edit={canWrite && fresh === open}
+              canWrite={canWrite} canDelete={canDelete} onSaved={() => (setFresh(null), reload((x) => x + 1))} onOpen={(p) => setOpen(p || null)} />
             : (
               <div className="brain-empty-wrap">
                 <EmptyState
@@ -423,21 +436,21 @@ export function Brain({ scope, initialTab, initialNote }: { scope: string | null
   )
 }
 
-function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
-  scope: string; path: string; exists: boolean; edit: boolean; onSaved(): void; onOpen(p: string): void
+function NoteView({ scope, path, exists, edit, canWrite, canDelete, onSaved, onOpen }: {
+  scope: string; path: string; exists: boolean; edit: boolean; canWrite: boolean; canDelete: boolean; onSaved(): void; onOpen(p: string): void
 }) {
   const t = useT()
   const [note, setNote] = useState<Note | null | 'missing'>(null)
   // The draft outlives this view (another note, tab, page or a restart); with the version it started from, a save over
   // someone else's change is refused instead of silent.
   const key = draftKey(scope, path)
-  const [draft, setText] = useState<string | null>(() => drafts.get(key)?.text ?? null)
+  const [draft, setText] = useState<string | null>(() => (canWrite ? drafts.get(key)?.text ?? null : null))
   const setDraft = (text: string | null) => {
     setText(text)
     if (text === null || (note !== null && note !== 'missing' && text === note.content)) drafts.delete(key)
     else drafts.set(key, { text, rev: drafts.has(key) ? drafts.get(key)!.rev : note === null || note === 'missing' ? undefined : note.hash })
   }
-  const [clash, setClash] = useState<string | null>(null) // the hash on disk, when the note changed since the draft began
+  const [clash, setClash] = useState<Note | null>(null) // the note as it is saved, when it changed since the draft began
   const [err, setErr] = useState<string | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle')
@@ -453,7 +466,7 @@ function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
   const load = (first = false, follow = false) => getJson<Note>(`/api/brain/note?scope=${enc(scope)}&path=${enc(path)}`).then((r) => {
     if (!liveRef.current) return
     setNote(r.body ?? 'missing')
-    if (first && edit && r.body) setText((d) => d ?? r.body!.content)
+    if (first && edit && canWrite && r.body) setText((d) => d ?? r.body!.content)
     if (follow && r.body) setText((d) => (d === null ? d : r.body!.content))
   })
   useEffect(() => void (exists ? load(true) : setNote('missing')), [])
@@ -464,7 +477,7 @@ function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
   useEffect(() => onBrainChanged((x) => { if (x === scope && !dirtyNow.current) void load(false, true) }), [scope, path])
   const missing = note === 'missing'
   const save = async (over?: string) => {
-    if (draft === null || note === null) return
+    if (!canWrite || draft === null || note === null) return
     if (savedTimer.current !== null) {
       clearTimeout(savedTimer.current)
       savedTimer.current = null
@@ -474,8 +487,10 @@ function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
     if (!liveRef.current) return
     if (!r.ok) {
       setSaveState('idle')
-      setClash(r.currentHash ?? null)
-      return setErr(r.error ?? 'error')
+      const now = r.currentHash ? (await getJson<Note>(`/api/brain/note?scope=${enc(scope)}&path=${enc(path)}`)).body : null
+      if (!liveRef.current) return
+      setClash(now)
+      return setErr(now ? null : r.error ?? 'error')
     }
     setErr(null)
     setClash(null)
@@ -490,7 +505,7 @@ function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
     }, 2000)
   }
   const doRename = async () => {
-    if (renaming === null) return
+    if (!canWrite || renaming === null) return
     const raw = renaming.trim()
     if (!raw) return setRenaming(null)
     const to = /\.md$/i.test(raw) ? raw : `${raw}.md`
@@ -505,14 +520,17 @@ function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
     onOpen(newPath)
   }
   const remove = async () => {
+    if (!canDelete) return
     if (!confirm(t('brain.deleteAsk', { path }))) return
     const r = await post('/api/brain/remove', { scope, path })
     if (r.ok) onSaved(), onOpen('')
   }
   // History: the note's revisions, newest first; a picked one is previewed and can come back (as a new revision).
-  const agents = useEngineState()?.agents
+  const s = useEngineState()
+  const agents = s?.agents
+  const guest = s?.caller?.guest ?? null
   const [hist, setHist] = useState<Revision[] | null>(null)
-  const [peek, setPeek] = useState<{ rev: number; content: string } | null>(null)
+  const [peek, setPeek] = useState<{ rev: number; content: string | null /* a version only the owner sees */ } | null>(null)
   const toggleHist = async () => {
     if (hist) return setHist(null), setPeek(null)
     const r = await getJson<{ revisions: Revision[] }>(`/api/brain/revisions?scope=${enc(scope)}&path=${enc(path)}`)
@@ -520,10 +538,10 @@ function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
   }
   const showRev = async (rev: number) => {
     const r = await getJson<{ content: string }>(`/api/brain/revisions?scope=${enc(scope)}&path=${enc(path)}&rev=${rev}`)
-    setPeek(r.body ? { rev, content: r.body.content } : null)
+    setPeek(r.body ? { rev, content: r.body.content } : r.status === 403 ? { rev, content: null } : null)
   }
   const restore = async () => {
-    if (!peek || note === null || note === 'missing') return
+    if (!canWrite || !peek || note === null || note === 'missing') return
     const r = await post('/api/brain/rollback', { scope, path, rev: peek.rev, hash: note.hash })
     if (!r.ok) return setErr(r.error ?? 'error')
     setHist(null), setPeek(null), setErr(null)
@@ -531,15 +549,23 @@ function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
     onSaved()
   }
   if (note === null) return null
-  const editing = draft !== null || missing
+  const editing = canWrite && (draft !== null || missing)
   const text = draft ?? (missing ? '' : note.content)
+  const authorLabel = (a: Revision['author']): string =>
+    a.kind === 'agent'
+      ? t('brain.byAgent', { id: agents?.find((x) => x.id === a.agentId)?.name ?? a.agentId ?? '?' })
+      : a.kind === 'user' && a.name
+        ? t('brain.byAgent', { id: a.name })
+        : a.kind === 'user' && guest
+          ? t('brain.byAgent', { id: guest.owner || t('share.owner') })
+          : t(`brain.by.${a.kind}`)
   return (
     <form className="brain-doc" onSubmit={(e) => (e.preventDefault(), void save())} onKeyDown={(e) => {
-      if (e.key.toLowerCase() === 's' && (e.ctrlKey || e.metaKey)) e.preventDefault(), void save()
+      if (canWrite && e.key.toLowerCase() === 's' && (e.ctrlKey || e.metaKey)) e.preventDefault(), void save()
       if (e.key === 'Escape' && draft !== null && !dirty) setDraft(null)
     }}>
       <header className="brain-doc-head">
-        {renaming !== null ? (
+        {renaming !== null && canWrite ? (
           <input className="brain-rename-input" autoFocus value={renaming} aria-label={t('brain.rename')}
             onChange={(e) => setRenaming(e.target.value)}
             onKeyDown={(e) => {
@@ -561,21 +587,23 @@ function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
             <button key="save" className="btn primary" type="submit" data-testid="brain-save" disabled={draft === null || saveState === 'saving'}>{t('brain.save')}</button>
             {!missing && <button className="btn ghost" type="button" onClick={() => setDraft(null)}>{t('common.cancel')}</button>}
           </>
-        ) : (
+        ) : !missing ? (
           <>
-            <button className="btn primary" type="button" data-testid="brain-edit" onClick={() => (setHist(null), setRenaming(null), setDraft(note.content))}>{t('brain.edit')}</button>
-            <Pop className="icon-btn" testid="brain-more" label={t('hdr.menu')} width={180} button={<MoreIcon size={16} />}>
+            {canWrite && (
+              <button className="btn primary" type="button" data-testid="brain-edit" onClick={() => (setHist(null), setRenaming(null), setClash(null), setDraft(note.content))}>{t('brain.edit')}</button>
+            )}
+            <Pop className="icon-btn" testid="brain-more" label={t('hdr.menu')} width={200} button={<MoreIcon size={16} />}>
               {(close) => (
                 <div className="menu" role="menu" aria-label={t('hdr.menu')}>
                   <button className="menu-item" role="menuitem" type="button" data-testid="brain-history" onClick={() => (close(), void toggleHist())}>
                     {t('brain.history')}
                   </button>
-                  {path !== MEMORY && (
+                  {canWrite && path !== MEMORY && (
                     <button className="menu-item" role="menuitem" type="button" data-testid="brain-rename" onClick={() => (close(), setRenaming((v) => (v === null ? path : null)))}>
                       {t('brain.rename')}
                     </button>
                   )}
-                  {path !== MEMORY && (
+                  {canDelete && path !== MEMORY && (
                     <>
                       <div className="menu-sep" role="separator" />
                       <button className="menu-item danger" role="menuitem" type="button" data-testid="brain-delete" onClick={() => (close(), void remove())}>
@@ -583,27 +611,35 @@ function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
                       </button>
                     </>
                   )}
+                  {canWrite && !canDelete && path !== MEMORY && (
+                    <>
+                      <div className="menu-sep" role="separator" />
+                      <p className="muted" style={{ padding: '4px 10px', margin: 0, fontSize: 'var(--text-xs)' }} data-testid="brain-delete-owner-only">
+                        {t('brain.ownerDeletes')}
+                      </p>
+                    </>
+                  )}
                 </div>
               )}
             </Pop>
           </>
-        )}
+        ) : null}
       </header>
       {path === MEMORY && <p className="muted brain-hint">{t('brain.memoryHint')}</p>}
       {err && (
         <p className="pop-error" role="alert">
           {t(errorKey(err))}
-          {clash && (
-            <>
-              {' '}<button type="button" className="link-btn" onClick={() => (setErr(null), setClash(null), setDraft(null), void load())}>{t('preview.reload')}</button>
-              {' · '}<button type="button" className="link-btn" data-testid="brain-overwrite" onClick={() => void save(clash)}>{t('preview.overwrite')}</button>
-            </>
-          )}
         </p>
       )}
+      {clash && editing && <Conflict theirs={clash.content} testids={['brain-theirs', 'brain-overwrite']}
+        onTheirs={() => (setClash(null), setDraft(null), void load())} onMine={() => void save(clash.hash)} />}
       {editing ? (
         <textarea className="brain-editor" autoFocus value={text} spellCheck={false} aria-label={path}
           placeholder={path === MEMORY ? t('brain.memoryPh') : ''} onChange={(e) => setDraft(e.target.value)} />
+      ) : missing ? (
+        <div className="brain-empty-wrap">
+          <EmptyState compact icon={<NoteIcon size={16} />} title={t('brain.empty')} variant="first-use" />
+        </div>
       ) : hist ? (
         <div className="brain-hist" data-testid="brain-hist">
           <ul className="brain-revs">
@@ -611,16 +647,15 @@ function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
               <li key={r.rev}>
                 <button type="button" className="brain-item" data-active={peek?.rev === r.rev || undefined} disabled={r.hash === null} onClick={() => void showRev(r.rev)}>
                   <span className="brain-title">{new Date(r.createdAt).toLocaleString(undefined, { hour12: clockStyle.hour12 })}{i === 0 && ` · ${t('brain.current')}`}</span>
-                  <span className="brain-snip">{t(`brain.act.${r.action}`)} · {r.author.kind === 'agent' ? t('brain.byAgent', { id: agents?.find((a) => a.id === r.author.agentId)?.name ?? r.author.agentId ?? '?' })
-                    : t(`brain.by.${r.author.kind}`)}</span>
+                  <span className="brain-snip">{t(`brain.act.${r.action}`)} · {authorLabel(r.author)}</span>
                 </button>
               </li>
             ))}
           </ul>
           <div className="brain-peek">
-            {peek ? (
+            {peek?.content === null ? <p className="muted" role="status" data-testid="brain-rev-hidden">{t('error.brain_old_secret')}</p> : peek ? (
               <>
-                {peek.rev !== hist[0]?.rev && <button className="btn primary" type="button" data-testid="brain-restore" onClick={() => void restore()}>{t('brain.restore')}</button>}
+                {canWrite && peek.rev !== hist[0]?.rev && <button className="btn primary" type="button" data-testid="brain-restore" onClick={() => void restore()}>{t('brain.restore')}</button>}
                 <div className="brain-read"><Markdown text={peek.content} /></div>
               </>
             ) : <p className="muted">{t('brain.pickRev')}</p>}
@@ -629,7 +664,7 @@ function NoteView({ scope, path, exists, edit, onSaved, onOpen }: {
       ) : (
         <MdNotes.Provider value={onOpen}><div className="brain-read"><Markdown text={wikiLinksToMarkdown(note.content, note.links)} /></div></MdNotes.Provider>
       )}
-      {!editing && note.backlinks.length > 0 && (
+      {!editing && !missing && note.backlinks.length > 0 && (
         <footer className="brain-back">
           <span className="muted">{t('brain.backlinks')}</span>
           {note.backlinks.map((b) => <button key={b.path} type="button" className="btn" onClick={() => onOpen(b.path)}>{b.title || b.path}</button>)}

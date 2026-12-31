@@ -68,7 +68,7 @@ export function createTitler(d: TitlerDeps): { check(): void; idle(): Promise<vo
       return finish(c.id, cached)
     }
     const r = await execBin(bin, [...HELPER_ARGS, '--model', model],
-      { cwd: d.cwd, env, timeoutMs: 60_000, input: prompt, maxOut: 65_536 })
+      { cwd: d.cwd, env, timeoutMs: 60_000, input: prompt, maxOut: 65_536, claude: true })
     const title = r.code === 0 ? cleanTitle(r.out) : null
     if (r.code === 0) {
       const usage = parseClaudeHelperUsage(r.out, prompt, title)

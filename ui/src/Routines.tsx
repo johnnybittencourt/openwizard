@@ -5,7 +5,7 @@ import { nextRun, parseCron } from '../../shared/cron.js'
 import type { Key } from '../../shared/i18n/index.js'
 import { destinationProblem, type NotifyTarget, type NotifyWhen } from '../../shared/routineNotify.js'
 import { once } from '../../shared/once.js'
-import type { RoutineView, StateView } from '../../shared/views.js'
+import type { RoutineCheckLog, RoutineCheckResult, RoutineView, StateView } from '../../shared/views.js'
 import { command, enc, getJson, make, postJson } from './engine.js'
 import { useT } from './i18n.js'
 import { Pop } from './App.js'
@@ -266,6 +266,12 @@ function Week({ list, mode, onEdit }: { list: RoutineView[]; mode: 'week' | 'mon
 const ChevronLeft = () => <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round"><path d="m15 6-6 6 6 6" /></svg>
 const ChevronRight = () => <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round"><path d="m9 6 6 6-6 6" /></svg>
 
+type Tr = (k: Key, v?: Record<string, string | number>) => string
+/** How a check that did not start the AI ended, in the person's words. */
+export function checkText(l: Pick<RoutineCheckLog, 'why' | 'code'> & { n?: number }, t: Tr): string {
+  return `${t(l.why ? `rt.check.${l.why}` : 'rt.check.skipped', { code: l.code ?? '?' })}${(l.n ?? 1) > 1 ? ` · ${l.n}×` : ''}`
+}
+
 function RoutineCard({ r, s, onEdit }: { r: RoutineView; s: StateView | null; onEdit(): void }) {
   const t = useT()
   const time = useTime()
@@ -274,6 +280,7 @@ function RoutineCard({ r, s, onEdit }: { r: RoutineView; s: StateView | null; on
   const latestRun = r.runs?.[0]
   const failed = conv?.lastTurn === 'failed' || latestRun?.state === 'failed'
   const why = latestRun?.state === 'failed' ? latestRun.steps.find((x) => x.state === 'failed')?.result : undefined // a sentence, or a code of old runs
+  const check = r.check?.log[0] && (r.lastAt ?? 0) < r.check.log[0].at ? r.check.log[0] : undefined // the AI has not run since
   const [err, setErr] = useState<string | null>(null)
   const act = async (type: string, payload: Record<string, unknown>) => {
     const res = await command(type, { routineId: r.id, ...payload })
@@ -307,6 +314,12 @@ function RoutineCard({ r, s, onEdit }: { r: RoutineView; s: StateView | null; on
           </div>
           <div className="rt-meta">
             <span className="rt-meta-item">{describe(r.schedule, t)}</span>
+            {agent?.persona && (
+              <>
+                <span className="rt-sep" aria-hidden="true">·</span>
+                <span className="rt-meta-item">{agent.name}</span>
+              </>
+            )}
             {model && (
               <>
                 <span className="rt-sep" aria-hidden="true">·</span>
@@ -376,9 +389,10 @@ function RoutineCard({ r, s, onEdit }: { r: RoutineView; s: StateView | null; on
           </div>
         </div>
       </div>
-      {(r.skipped > 0 || err || why?.includes(' ')) && (
+      {(r.skipped > 0 || err || check || why?.includes(' ')) && (
         <div className="rt-card-foot">
           {why?.includes(' ') && <span className="muted" data-testid="routine-why">{why}</span>}
+          {check && <span className={check.state === 'failed' ? 'pop-error' : 'muted'} data-testid="routine-check-last" title={check.text}>{t('rt.check.last', { time: time(check.at), end: checkText(check, t) })}</span>}
           {r.skipped > 0 && <span className="muted">{t('rt.skipped', { n: r.skipped })}</span>}
           {err && <span className="pop-error" role="alert">{t(errorKey(err))}</span>}
         </div>
@@ -487,6 +501,20 @@ function RoutineForm({ s, routine, initial, done }: { s: StateView | null; routi
   const [changingUrl, setChangingUrl] = useState(!savedNotify)
   const [testing, setTesting] = useState(false)
   const [testRes, setTestRes] = useState<{ at: number; ok: boolean; detail?: string } | null>(null)
+  const savedCheck = routine?.check ?? null
+  const [checkCmd, setCheckCmd] = useState(savedCheck?.command ?? '')
+  const [checkGive, setCheckGive] = useState(savedCheck?.give ?? false)
+  const [checkBusy, setCheckBusy] = useState(false)
+  const [checkRes, setCheckRes] = useState<RoutineCheckResult | null>(null)
+  const checkDirty = checkCmd.trim() !== (savedCheck?.command ?? '') || (!!checkCmd.trim() && checkGive !== (savedCheck?.give ?? false))
+  const saveCheck = (routineId: string) => command('routine.check', { routineId, command: checkCmd, give: checkGive })
+  const testCheck = async () => {
+    if (!routine || checkBusy) return
+    setCheckBusy(true)
+    const r = await postJson<RoutineCheckResult>(`/api/routines/${enc(routine.id)}/check-test`, {})
+    setCheckBusy(false)
+    setCheckRes(r.body?.state ? r.body : { state: 'failed', why: 'start', text: '' })
+  }
   const [webhookOn, setWebhookOn] = useState(Boolean(routine?.webhook))
   const [webhookUrl, setWebhookUrl] = useState<string | null>(null)
   const [webhookBusy, setWebhookBusy] = useState(false)
@@ -607,8 +635,9 @@ function RoutineForm({ s, routine, initial, done }: { s: StateView | null; routi
         ...(agentId && agentId !== conv?.agentId ? { agentId } : {}),
         ...(notify !== undefined ? { notify } : {}),
       })
-      if (r?.ok) return done()
-      setErr(r?.code ?? 'offline')
+      const c = r?.ok && checkDirty ? await saveCheck(routine.id) : r
+      if (c?.ok) return done()
+      setErr(c?.code ?? 'offline')
       return
     }
     if (made.current && made.current.projectId !== projectId) { // a routine stays in the project it was made in: what that try may have made goes
@@ -626,6 +655,10 @@ function RoutineForm({ s, routine, initial, done }: { s: StateView | null; routi
         ...(webhookOn ? { webhook: 'on' } : {}),
       })
       if (!u?.ok) return setErr(u?.code ?? 'offline')
+    }
+    if (checkCmd.trim()) {
+      const c = await saveCheck(newId)
+      if (!c?.ok) return setErr(c?.code ?? 'offline')
     }
     location.hash = `#/rotinas/${encodeURIComponent(newId)}` // straight into its flow
   }
@@ -674,6 +707,38 @@ function RoutineForm({ s, routine, initial, done }: { s: StateView | null; routi
             <span className="muted">{t('rt.quietDesc')}</span>
           </span>
           <Switch testid="routine-quiet" label={t('rt.quiet')} on={quiet} onChange={setQuiet} />
+        </div>
+        <div className="rt-side-block" data-testid="routine-check">
+          <span className="rt-side-label">{t('rt.check.title')}</span>
+          <input className="rt-notify-url" type="text" spellCheck={false} autoComplete="off" value={checkCmd} placeholder={t('rt.check.ph')} aria-label={t('rt.check.command')}
+            data-testid="routine-check-command" onChange={(e) => (setCheckCmd(e.target.value), setCheckRes(null))} />
+          <span className="muted rt-notify-hint">{t('rt.check.hint')}</span>
+          {savedCheck?.off && !checkDirty && (
+            <div className="rt-check-off" role="note">
+              <span>{t('rt.check.off')}</span>
+              <button type="button" className="btn" data-testid="routine-check-allow" onClick={() => void saveCheck(routine!.id).then((r) => setErr(r?.ok ? null : r?.code ?? 'offline'))}>{t('rt.check.allow')}</button>
+            </div>
+          )}
+          {!!checkCmd.trim() && (
+            <>
+              <div className="rt-webhook-toggle">
+                <span className="rt-quiet-title">{t('rt.check.give')}</span>
+                <Switch testid="routine-check-give" label={t('rt.check.give')} on={checkGive} onChange={setCheckGive} />
+              </div>
+              <div className="rt-notify-actions">
+                <button type="button" className="btn" data-testid="routine-check-test" disabled={!savedCheck || checkDirty || checkBusy}
+                  title={!savedCheck || checkDirty ? t('rt.notify.saveFirst') : undefined} onClick={() => void testCheck()}>
+                  {t(checkBusy ? 'rt.check.testing' : 'rt.check.test')}
+                </button>
+              </div>
+              {checkRes && (
+                <div role="status" data-testid="routine-check-result">
+                  <p className={checkRes.state === 'failed' ? 'pop-error rt-notify-last' : 'muted rt-notify-last'}>{checkRes.state === 'passed' ? t('rt.check.passed') : checkText(checkRes, t)}</p>
+                  {checkRes.text && <pre className="rt-webhook-curl rt-check-out">{checkRes.text}</pre>}
+                </div>
+              )}
+            </>
+          )}
         </div>
         <div className="rt-side-block rt-notify" data-testid="routine-notify">
           <span className="rt-side-label">{t('rt.notify.title')}</span>

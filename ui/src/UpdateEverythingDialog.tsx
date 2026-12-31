@@ -9,11 +9,15 @@ import { external } from './GitChip.js'
 import { useT } from './i18n.js'
 import { ExternalLinkIcon, ProviderMark, RefreshIcon, ServerIcon, WizardMark, XIcon } from './icons.js'
 import type { DesktopUpdate, Env, EnvStatus } from './prefs.js'
-import { providerUpdateAll } from './ProviderUpdatePill.js'
 import { name as providerName } from './status.js'
 import { toast, useEngineState } from './store.js'
 import { savePendingWhatsNew } from './WhatsNewDialog.js'
 import './update.css'
+
+export const providerUpdateAll = async (ids: readonly string[]): Promise<boolean> => {
+  const rs = await Promise.all(ids.map((provider) => postJson('/api/providers/update', { provider })))
+  return rs.every((r) => r.status === 200)
+}
 
 const fmtVersion = (version: string | null | undefined): string =>
   version ? (version.startsWith('v') ? version : `v${version}`) : ''

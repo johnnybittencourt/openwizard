@@ -1,16 +1,16 @@
 // E1 status UI: untested-version and recovery bands, rest lines with "Back now", and the providers list.
 import { clockStyle } from '../../shared/chat/rows.js'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Pop } from './App.js'
 import { CheckIcon, MoonIcon, ProviderMark } from './icons.js'
 import type { Key, Vars } from '../../shared/i18n/index.js'
 import { ptBR } from '../../shared/i18n/pt-BR.js'
 import { liveWindows, urgent, weekly } from '../../shared/usage.js'
-import { USAGE_PROBE_PROVIDERS, type ProviderId, type LimitWindow, type ProviderStatus, type RestView } from '../../shared/views.js'
-import { command, useNeedsToken } from './engine.js'
+import { USAGE_PROBE_PROVIDERS, type ProviderId, type ProviderStatus, type LimitWindow } from '../../shared/views.js'
+import { command, postJson, useNeedsToken } from './engine.js'
 import { useT } from './i18n.js'
 import { usePrefs, type AwakeMode, type AwakeState } from './prefs.js'
-import { PROVIDER_NAMES, reconnect, useEngineState, useStore } from './store.js'
+import { PROVIDER_NAMES, reconnect, refreshState, useEngineState, useStore } from './store.js'
 import './usage-pop.css'
 
 export { PROVIDER_NAMES }
@@ -21,7 +21,6 @@ export const name = (p: unknown): string => PROVIDER_NAMES[p as ProviderId] ?? S
  *  (Projects made before E3 keep a lower-cased folder on Windows: only the drive is put back.) */
 export const showPath = (p: string): string => (/^[a-z]:[\\/]/i.test(p) ? p[0]!.toUpperCase() + p.slice(1).replace(/\\/g, '/') : p)
 type T = (k: Key, v?: Vars) => string
-const restText = (t: T, time: (ms: number) => string, r: RestView) => t('reason.until', { reason: t(`reason.${r.reason}` as Key), time: time(r.until) })
 
 /** "15:00" today, "26 nov., 14:25" on another day, in the app language. */
 export function useTime(): (ms: number) => string {
@@ -48,7 +47,7 @@ const AWAKE_MODES: readonly AwakeMode[] = ['work', 'always', 'off']
 function AwakeChip() {
   const t = useT()
   const api = window.desktop?.awake
-  const [awake, setAwake] = useState<AwakeState>({ mode: 'work', active: false })
+  const [awake, setAwake] = useState<AwakeState>({ mode: 'work', wanted: false, active: false, screen: false })
   useEffect(() => {
     if (!api) return
     let alive = true
@@ -65,7 +64,9 @@ function AwakeChip() {
   }, [api])
   if (!api) return null
   const modeLabel = t(`awake.mode.${awake.mode}`)
-  const title = t('awake.chipTitle', { mode: modeLabel, state: t(awake.active ? 'awake.active' : 'awake.inactive') })
+  const refused = awake.wanted && !awake.active
+  const now = t(refused ? 'awake.now.refused' : awake.active ? (awake.screen ? 'awake.now.screen' : 'awake.now.active') : awake.mode === 'off' ? 'awake.now.off' : 'awake.now.idle')
+  const title = t('awake.chipTitle', { mode: modeLabel, state: now })
   return (
     <Pop
       className={awake.active ? 'awake-chip awake-on' : 'awake-chip'}
@@ -75,10 +76,11 @@ function AwakeChip() {
       title={title}
       up
       width={268}
-      button={<><MoonIcon size={12} />{awake.active && <span className="awake-dot" aria-hidden="true" />}<span>{modeLabel}</span></>}
+      button={<><MoonIcon size={12} />{(awake.active || refused) && <span className="awake-dot" data-refused={refused || undefined} aria-hidden="true" />}<span>{modeLabel}</span></>}
     >
       {(close) => (
         <div className="menu awake-menu" role="menu" aria-label={t('awake.title')}>
+          <p className="awake-now" role="status" data-testid="awake-now">{now}</p>
           {AWAKE_MODES.map((m) => (
             <button
               key={m}
@@ -98,11 +100,22 @@ function AwakeChip() {
               </span>
             </button>
           ))}
-          <p className="awake-foot">{t(window.desktop?.platform === 'win32' ? 'awake.lidNoteWin' : 'awake.lidNote')}</p>
+          <p className="awake-foot">{t(awake.screen ? 'awake.lidNoteWin' : 'awake.lidNote')}</p>
         </div>
       )}
     </Pop>
   )
+}
+
+/** Reads every AI's plan numbers now; they show as each one answers. */
+export function useReadUsage(): [boolean, () => Promise<void>] {
+  const [reading, setReading] = useState(false)
+  return [reading, async () => {
+    setReading(true)
+    await postJson('/api/providers/refresh', { usage: true })
+    await refreshState()
+    setReading(false)
+  }]
 }
 
 const FIRST_PROBE_GRACE_MS = 22_000
@@ -110,7 +123,10 @@ const FOOTER_ITEM_EST_PX = 92
 const FOOTER_MORE_PX = 36
 
 /** "Semana", "Sessão (5 h)", with the plan's own name for it when it has one ("Semana · opus"). */
-export const windowLabel = (t: T, w: LimitWindow): string => t(w.mins >= 1440 ? 'usage.week' : 'usage.session') + (w.label ? ` · ${w.label}` : '')
+export const windowLabel = (t: T, w: LimitWindow): string => t(w.mins > 10_080 ? 'usage.month' : w.mins >= 1440 ? 'usage.week' : 'usage.session') + (w.label ? ` · ${w.label}` : '')
+
+/** Until the CLIs are looked for, the ones with a saved reading: the bar is not empty when the app opens. */
+export const shownInBar = (p: ProviderStatus): boolean => (p.found || !!(p.checking && p.limits?.length)) && p.enabled !== false && p.id !== 'openai'
 
 type Row = {
   key: string
@@ -138,6 +154,7 @@ export function UsageBar() {
   const barRef = useRef<HTMLElement | null>(null)
   const rightRef = useRef<HTMLSpanElement | null>(null)
   const [maxVisible, setMaxVisible] = useState<number>(Infinity)
+  const openedPop = useCallback((open: boolean) => { if (open) setNow(Date.now()) }, []) // "updated N min ago" as of now
 
   useEffect(() => {
     const grace = setTimeout(() => setProbing(false), FIRST_PROBE_GRACE_MS)
@@ -145,7 +162,7 @@ export function UsageBar() {
   }, [])
 
   const hasCountdown =
-    (s?.providers ?? []).some((p) => p.found && p.id !== 'openai' && (p.limits ?? []).some((w) => w.resetsAt !== null && w.resetsAt > now)) ||
+    (s?.providers ?? []).some((p) => shownInBar(p) && (p.limits ?? []).some((w) => w.resetsAt !== null && w.resetsAt > now)) ||
     (s?.accounts ?? []).some((a) => a.enabled !== false && (a.limits ?? []).some((w) => w.resetsAt !== null && w.resetsAt > now))
 
   useEffect(() => {
@@ -190,7 +207,7 @@ export function UsageBar() {
     return () => ro.disconnect()
   }, [])
 
-  const providers = (s?.providers ?? []).filter((p) => p.found && p.enabled !== false && p.id !== 'openai')
+  const providers = (s?.providers ?? []).filter(shownInBar)
   const accounts = (s?.accounts ?? []).filter((a) => a.enabled !== false && a.login !== 'no')
 
   const rawRows: Omit<Row, 'initial'>[] = []
@@ -216,6 +233,7 @@ export function UsageBar() {
         accountId: a.id,
         label: `${pName} · ${a.label}`,
         ws: liveWindows(a.limits, now),
+        limitsAt: a.limitsAt,
         pending: false,
       })
     }
@@ -258,7 +276,7 @@ export function UsageBar() {
   return (
     <footer className="usage-bar" data-testid="usage-bar" ref={barRef}>
       {shown.length > 0 && (
-        <Pop className="usage-trigger" testid="usage-pop" label={t('usage.list')} title={t('usage.list')} up align="left" width={280} popClassName="usage-pop-wrap footer-pop"
+        <Pop className="usage-trigger" testid="usage-pop" label={t('usage.list')} title={t('usage.list')} up align="left" width={280} popClassName="usage-pop-wrap footer-pop" onOpenChange={openedPop}
           button={<>
             {visible.map((r) => {
               const main = urgent(r.ws)
@@ -301,6 +319,7 @@ function UsagePop({ rows, now }: { rows: Row[]; now: number; close(): void }) {
   const t = useT()
   const time = useTime()
   const [open, setOpen] = useState<string | null>(null)
+  const [reading, read] = useReadUsage()
   const sorted = [...rows].sort((a, b) => Number(!!b.ws.length) - Number(!!a.ws.length))
   const side = open ? rows.find((r) => r.key === open) : undefined
   return (
@@ -319,7 +338,7 @@ function UsagePop({ rows, now }: { rows: Row[]; now: number; close(): void }) {
                   </span>
                   <span className="usage-row-name">{r.label}</span>
                   {main ? (
-                    <span className="usage-pct">{main.usedPercent}%</span>
+                    <span className="usage-pct">{t('usage.usedPct', { pct: main.usedPercent })}</span>
                   ) : <span className="usage-left">{t('usage.noReading')}</span>}
                 </span>
                 {main && (
@@ -333,12 +352,15 @@ function UsagePop({ rows, now }: { rows: Row[]; now: number; close(): void }) {
           )
         })}
       </ul>
+      <button type="button" className="btn ghost usage-refresh" data-testid="usage-refresh" disabled={reading} aria-busy={reading} onClick={() => void read()}>
+        {t(reading ? 'usage.reading' : 'use.refresh')}
+      </button>
       {open && side && (
         <div className="usage-side" role="group" aria-label={t('usage.windows', { name: side.label })} data-testid="usage-side">
           <p className="usage-side-title">{t('usage.windows', { name: side.label })}</p>
           {side.ws.map((w) => (
             <div key={`${w.mins}:${w.label ?? ''}`} className="usage-win" data-warn={w.usedPercent >= 80 || undefined}>
-              <span className="usage-win-top"><span>{windowLabel(t, w)}</span><span className="usage-pct">{w.usedPercent}%</span></span>
+              <span className="usage-win-top"><span>{windowLabel(t, w)}</span><span className="usage-pct">{t('usage.usedPct', { pct: w.usedPercent })}</span></span>
               <span className="usage-track" role="img" aria-label={`${windowLabel(t, w)}: ${w.usedPercent}%`}><i style={{ width: `${w.usedPercent}%` }} /></span>
               {w.resetsAt !== null && <span className="usage-left">{t('usage.resetsIn', { left: left(w.resetsAt - now) })} · {time(w.resetsAt)}</span>}
             </div>
@@ -355,8 +377,13 @@ function UsagePop({ rows, now }: { rows: Row[]; now: number; close(): void }) {
   )
 }
 
-/** Ways out of a limit for this agent: another account of its provider, or another provider that is installed and signed in. */
-const untested = (p: ProviderStatus) => p.found && !!p.version && !!p.testedVersion && p.version !== p.testedVersion
+const LOST = 'openwizard.lostSeen:'
+const seenLost = (k: string): string | null => {
+  try { return localStorage.getItem(LOST + k) } catch { return null }
+}
+const closeLost = (item: string, runId: string): void => {
+  if (item.startsWith('lost-')) try { localStorage.setItem(LOST + item.slice(5), runId) } catch { /* closed for this visit only */ }
+}
 
 /** Calm bands over the conversation: a CLI version the app was not tested with, and what the last restart cut. */
 export function Bands({ showRecovered = true }: { showRecovered?: boolean } = {}) {
@@ -377,6 +404,8 @@ export function Bands({ showRecovered = true }: { showRecovered?: boolean } = {}
     const at = s.engine.replaced.from
     items.push(['replaced', at === null ? t('notice.dbLost') : t('notice.dbReplaced', { date: new Date(at).toLocaleString(lang, { dateStyle: 'medium', timeStyle: 'short' }) })])
   }
+  // Told once: closed, it does not come back with a reload.
+  for (const k of s.engine.lost ?? []) if (seenLost(k) !== s.engine.runId) items.push([`lost-${k}`, t(`notice.lost.${k}`)])
   const open = items.filter(([k]) => !closed.includes(k))
   if (!open.length) return null
   return (
@@ -384,7 +413,7 @@ export function Bands({ showRecovered = true }: { showRecovered?: boolean } = {}
       {open.map(([k, text]) => (
         <div key={k} className="band" role="status" data-testid={`band-${k}`}>
           <span>{text}</span>
-          <button className="icon-btn" type="button" aria-label={t('common.close')} title={t('common.close')} onClick={() => setClosed([...closed, k])}>
+          <button className="icon-btn" type="button" aria-label={t('common.close')} title={t('common.close')} onClick={() => (closeLost(k, s.engine.runId), setClosed([...closed, k]))}>
             ×
           </button>
         </div>
@@ -466,32 +495,3 @@ export function OfflineBand() {
 export const LOGIN_CMD: Partial<Record<ProviderId, string>> = { claude: 'claude auth login', codex: 'codex login', opencode: 'opencode auth login', gemini: 'gemini',
   cursor: 'cursor-agent login', copilot: 'copilot login', grok: 'grok login', kiro: 'kiro-cli login', antigravity: 'agy', qwen: 'qwen → /auth',
   goose: 'goose configure', auggie: 'auggie auth login', droid: 'droid → /login' }
-
-/** Settings → Providers: found, version (tested or not), status and rests, read from /api/state (detection only). */
-export function Providers() {
-  const t = useT()
-  const time = useTime()
-  const s = useEngineState()
-  return (
-    <div className="card" data-testid="providers">
-      {(s?.providers ?? []).map((p) => (
-        <div className="row" key={p.id} data-testid={`provider-${p.id}`}>
-          <div className="row-text">
-            <div className="row-title">{name(p.id)}</div>
-            <div className="row-desc">
-              {p.found
-                ? [p.caps.chatOnly && t('providers.chatOnly'),
-                    p.login === 'ok' && (p.account ? t('providers.signedInAs', { account: p.account }) : t('providers.signedIn')),
-                    p.status === 'needs_login' && LOGIN_CMD[p.id] && t('providers.loginHint', { cmd: LOGIN_CMD[p.id]! }),
-                    p.version && t('providers.version', { version: p.version }), p.version && p.testedVersion && t(untested(p) ? 'providers.untested' : 'providers.tested'),
-                    ...p.rests.filter((r) => r.until > Date.now()).map((r) => restText(t, time, r))]
-                    .filter(Boolean).join(' · ')
-                : t('providers.notFound')}
-            </div>
-          </div>
-          <span className="badge" data-status={p.status}>{t(`providers.${p.status}`)}</span>
-        </div>
-      ))}
-    </div>
-  )
-}

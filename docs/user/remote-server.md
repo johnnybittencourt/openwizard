@@ -62,14 +62,17 @@ With the server open in the app, go to **Settings > Your AIs > Accounts** and cl
 
 - **Claude**: open the sign-in link, sign in, and paste the code you get into the app.
 - **Codex**: open the link on any device and type the code the app shows.
+- **Antigravity**: open the link, sign in to your Google account, and paste into the app the address of the page where the browser stops, even if it does not load.
 
-The AIs must be installed on the server:
+The other AIs ask you to sign in from the server's terminal. When there is a command for it, the same screen shows it.
+
+The AIs must be installed on the server. For example, Claude and Codex:
 
 ```bash
 npm install -g @anthropic-ai/claude-code @openai/codex
 ```
 
-After installing, restart the server so it finds them. Gemini and OpenCode still ask you to sign in from the server's terminal.
+After installing, restart the server so it finds the new AIs, and check them under **Accounts**.
 
 On a server of your own, the browser in the panel uses its own sessions: the sites you signed in to on **This computer** do not appear there. Screenshots, sending files from here through the browser, app updates and the list of servers exist only on **This computer**. In a project someone else shared with you, the browser in the panel is the same as an ordinary web page.
 
@@ -79,15 +82,19 @@ The pairing link also opens directly in a web browser (computer or phone): confi
 
 ### Share a project
 
-To work with someone else, share just the project: they do not see your other projects, accounts or settings. In **Settings > People and devices**, pick the project under **New share**, make the invite and send the link.
+To work with someone else, share just the project: they do not see your other projects, accounts or settings. In **Settings > People and devices > Sharing**, pick the project under **New share**, make the invite and send the link.
 
 - **From a server:** with `--public-url` on your own domain with HTTPS, they join from any network, at any time, in the app or the browser. If the address is a Tailscale one, they need access to your Tailscale network. The project must be on the server.
 - **From your computer, on the same network or VPN:** turn on **Allow on my network** before making the invite. They need the app, and your computer needs to stay on. If its address on the network changes, make another invite.
 
-### Give access to the whole server
+People with any permission beyond **View** also create and edit the project's Second Brain notes and Kanban cards. Only you can delete them. People who can only **View** just read.
 
-A paired device reaches every project on the server. Use it for your own devices, or for people you trust with everything on it. From the server's terminal: `openwizard pair --role member` or `--role owner`.
+When a guest asks your AIs for something, changing files or running commands waits for your OK. Your connectors stay out of it when the AI has a way to leave them out; some, such as Antigravity, Cursor and Copilot, do not, so read what they ask before you allow it.
 
-**Owner and member:** members talk to the agents and use projects, notes and routines, but they do not manage devices or touch the sign-ins and secrets in **Your AIs** and **Connectors**.
+To end it, remove the person or end the share on the same screen. Access ends right away and what they had waiting is cancelled; an answer already in progress finishes.
 
-To remove a device's access, click **Revoke** next to it in **People and devices**: its session loses access right away.
+### Connect another device of yours
+
+A paired device reaches everything on the server, as you do: projects, accounts, connectors and settings. Use it only for your own devices; for someone else, share a project. To make the link, with the server open in the app, click **Generate pairing link** in **People and devices > Sharing**. Or run this in the server's terminal: `openwizard pair`.
+
+To remove a device's access, click **Revoke** next to it in **People and devices > Sharing**: its session loses access right away.

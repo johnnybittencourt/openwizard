@@ -8,46 +8,35 @@ export const isAwakeMode = (x: unknown): x is AwakeMode => typeof x === 'string'
 export const wantsAwake = (mode: AwakeMode, busy: boolean, quitting: boolean): boolean =>
   !quitting && (mode === 'always' || (mode === 'work' && busy))
 
-/** Starts an OS keep-awake request; calls report(true) once the OS confirmed it, report(false) when it was lost. Returns its release. */
-export type AwakeHolder = (report: (held: boolean) => void) => () => void
+/** `wanted` and not `active`: the system refused. `screen`: the hold keeps the screen on too. */
+export type AwakeState = { mode: AwakeMode; wanted: boolean; active: boolean; screen: boolean }
 
-/** Tracks one hold: `active` is true only after the holder reported the OS request held, never just because it was asked for. */
-export function createAwake(holder: AwakeHolder, onChange: (active: boolean) => void) {
-  let wanting = false
-  let held = false
-  let gen = 0
-  let release: (() => void) | null = null
-  const set = (v: boolean) => {
-    if (held === v) return
-    held = v
-    onChange(v)
+/** Electron's powerSaveBlocker. */
+export type Blocker<K extends string = string> = { start(kind: K): number; stop(id: number): unknown; isStarted(id: number): boolean }
+
+/** One hold on the computer. `active` asks the system's own record, never just what we wanted. */
+export function createAwake<K extends string>(blocker: Blocker<K>, kind: K) {
+  let id: number | null = null
+  const drop = () => {
+    const old = id
+    id = null
+    if (old !== null && blocker.isStarted(old)) blocker.stop(old)
   }
+  const held = () => id !== null && blocker.isStarted(id)
   return {
-    want(on: boolean) {
-      if (on === wanting) return
-      wanting = on
-      const mine = ++gen // reports from an earlier hold are ignored
-      if (on) {
-        try {
-          release = holder((ok) => {
-            if (mine === gen) set(ok)
-          })
-        } catch {
-          release = null
-          set(false)
-        }
-      } else {
-        const r = release
-        release = null
-        set(false)
-        r?.()
+    /** renew: asked again even when held, after a sleep that may have dropped it. */
+    want(on: boolean, renew = false) {
+      if (on && !renew && held()) return
+      drop()
+      if (!on) return
+      try {
+        id = blocker.start(kind)
+      } catch {
+        // refused: `active` says so, and the next change tries again
       }
     },
-    get wanted() {
-      return wanting
-    },
     get active() {
-      return held
+      return held()
     },
   }
 }

@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { BRAND } from '../../shared/brand.js'
 import type { Failure, OpenOpts, ProviderAdapter, ProviderEvent, ProviderSession, TurnInput } from '../model.js'
 import { readInlog, recordingPath, tempDir } from '../testkit.js'
-import { acp, acpMcpServers, acpModelsFromSession, antigravity, editsCover, gemini, geminiArgs, kiro } from './acp.js'
+import { acp, acpMcpServers, acpModelsFromSession, antigravity, auggie, copilot, cursor, droid, editsCover, gemini, geminiArgs, goose, grok, kiro, qwen } from './acp.js'
 
 const FAKE = fileURLToPath(new URL('./fake-cli.js', import.meta.url))
 const knob = (k: string) => `${BRAND.envPrefix}_FAKE_${k}`
@@ -23,6 +23,7 @@ function setup(rec: string, o: Partial<OpenOpts> = {}, adapter: ProviderAdapter 
     bin: { command: process.execPath, args: [FAKE], env: { [knob('RECORDING')]: recordingPath(rec), [knob('INLOG')]: inlogFile } }, ...o }
   return {
     opts,
+    inlogFile,
     events,
     open: () => adapter.open(opts, (e) => (events.push(e), wake())),
     until: (pred: (e: ProviderEvent) => boolean) =>
@@ -53,6 +54,40 @@ test('gemini argv follows the level and the model', () => {
   assert.deepEqual(geminiArgs({ level: 'edits', model: 'm' }), ['--acp', '-m', 'm', '--approval-mode', 'auto_edit', '--skip-trust'])
   assert.deepEqual(geminiArgs({ level: 'full' }).slice(-2), ['yolo', '--skip-trust'])
   assert.ok(!geminiArgs({ level: 'full', untrusted: true }).includes('--skip-trust'), 'the person was not asked yet about what the folder brings')
+})
+
+test("a guest's request: every AI opens, without the owner's connectors where it has a switch for that", async () => {
+  const dir = tempDir('acp-guest-')
+  const mcp = [{ name: 'openwizard', url: 'http://127.0.0.1:1/api/mcp' }]
+  const rec = (name: string, version?: string) => script(dir, name, [ev('in', { id: 1, method: 'initialize' }),
+    ev('out', { id: 1, result: { protocolVersion: 1, ...(version && { agentInfo: { name: 'x', version } }) } }),
+    ev('in', { id: 2, method: 'session/new' }), ev('out', { id: 2, result: { sessionId: 'S1' } })])
+  const argvOf = (c: ReturnType<typeof setup>) => readInlog(c.inlogFile).flatMap((e) => (e.kind === 'spawn' ? [e.argv] : []))
+  const guest = async (adapter: ProviderAdapter, version?: string, o: Partial<OpenOpts> = {}) => {
+    const c = setup(rec(adapter.id, version), { guest: true, mcp, env: { ...process.env, GEMINI_CLI_HOME: dir, GEMINI_CLI_SYSTEM_SETTINGS_PATH: path.join(dir, 'company.json') }, ...o }, adapter)
+    try {
+      await (await c.open()).close()
+      return argvOf(c)[0]!
+    } catch (e) {
+      return { e: e as Failure, started: argvOf(c).length, asked: c.sent().map((m) => m.method) }
+    } finally {
+      await c.done()
+    }
+  }
+  const only = ['--allowed-mcp-server-names', 'openwizard', '--extensions', 'none']
+  try {
+    assert.deepEqual((await guest(gemini) as string[]).slice(-4), only)
+    assert.deepEqual((await guest(qwen, '0.31.1') as string[]).slice(-4), only)
+    assert.deepEqual((await guest(gemini, undefined, { mcp: [] }) as string[]).slice(-3), ['none', '--extensions', 'none'], 'an empty list would allow all')
+    assert.equal((await guest(kiro, '3.12.0') as string[]).at(-1), '--workspace-trust=untrusted')
+    for (const a of [antigravity, cursor, copilot, grok, goose, auggie, droid]) assert.ok(Array.isArray(await guest(a)), a.id)
+    const own = setup(rec('own'), { mcp }, gemini) // the owner's own request: as it was
+    await (await own.open()).close()
+    assert.deepEqual(argvOf(own)[0]!.slice(-3), ['--acp', '--approval-mode', 'default'])
+    await own.done()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
 })
 
 test('no login: session/new is refused and open rejects with auth', async () => {
@@ -282,6 +317,18 @@ test("antigravity's update_steps is its task list, not a step (scripted)", async
     await c.until(ended)
     assert.deepEqual(c.events.filter((e) => e.t === 'todos'), [{ t: 'todos', items: [{ text: 'a', state: 'done' }, { text: 'b', state: 'active' }, { text: 'c', state: 'pending' }] }])
     assert.deepEqual(c.events.flatMap((e) => (e.t === 'tool' ? [e.name] : [])), ['update_plan', 'update_plan'])
+  } finally {
+    await c.done()
+  }
+})
+
+test("antigravity's own helper AI is a named step, like the other AIs' helpers (scripted)", async () => {
+  const c = await agy([update({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Run invoke_subagent', kind: 'other', status: 'pending', rawInput: { Subagents: [{ TypeName: 'research', Role: 'Researcher', Prompt: 'Read it' }] } }),
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' }), over])
+  try {
+    await c.until(ended)
+    assert.deepEqual(c.events.flatMap((e) => (e.t === 'tool' ? [[e.phase, e.name, e.kind, (e.input as { description?: string } | undefined)?.description]] : [])),
+      [['start', 'subAgent', 'subagent', 'Researcher'], ['end', 'subAgent', 'subagent', undefined]])
   } finally {
     await c.done()
   }

@@ -146,11 +146,7 @@ function handleCaptured(capture: SnapShotCapture): void {
     return
   }
   pending.push(capture)
-  if (location.hash.startsWith('#/configuracoes') || !location.hash || location.hash === '#/') {
-    location.hash = '#/'
-  } else {
-    location.hash = '#/'
-  }
+  location.hash = '#/'
 }
 
 /** Syncs the saved SnapShots client settings to the Electron desktop shell. */

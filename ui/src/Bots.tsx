@@ -1,5 +1,6 @@
-// Bots page (#/bots): existing persona agents, channels, gallery of templates, and the modal character creator.
-import { useEffect, useId, useRef, useState, type FormEvent, type MouseEvent } from 'react'
+// Bots page, one place per tab: the person's bots (#/bots, #/bots/ver/<id> shows one of them), channels (#/bots/canais) and the
+// gallery of templates (#/bots/galeria), plus the modal character creator.
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent } from 'react'
 import type { Key } from '../../shared/i18n/index.js'
 import { getTeamLeaderMember, isTeamLeader, resolveTeam, setTeamLeader, unsetTeamLeader } from '../../shared/team.js'
 import type { AgentView, ConversationEntry, ProjectView, ProviderId, ProviderStatus, TeamConfig } from '../../shared/views.js'
@@ -15,15 +16,17 @@ import {
   type BotExpr,
   type BotPersona,
 } from './BotAvatar.js'
-import { botTemplate, botTemplates, buildInstructions, type BotTemplate } from './botTemplates.js'
+import { botTemplate, botTemplates, type BotTemplate } from './botTemplates.js'
 import { once } from '../../shared/once.js'
 import { command, make, makeChat, postJson } from './engine.js'
 import { useT } from './i18n.js'
-import { PlusIcon } from './icons.js'
+import { BotIcon, ChevronDownIcon, PlusIcon, SearchIcon } from './icons.js'
+import { EmptyState } from './EmptyState.js'
+import { botProjects, filterConvsByTitle } from '../../shared/sidebar.js'
 import { MemoryScope, useMemoryFacts } from './Memory.js'
 import { errorKey, PROVIDER_NAMES } from './status.js'
 import { clearBotsIntent, deleteBot, failed, setScope, toast, useEngineState, useBotsIntent, useScope } from './store.js'
-import { botExportOf, botImportTarget, parseBotExport } from '../../shared/botExport.js'
+import { botExportOf, botImportTarget, buildInstructions, MAX_SKILL_CHARS, MAX_SKILLS, parseBotExport, SKILLS_BLOCK, stripSkillsBlock } from '../../shared/botExport.js'
 import './bots.css'
 
 export function readyProvidersOf(providers: readonly ProviderStatus[]): ProviderStatus[] {
@@ -32,8 +35,6 @@ export function readyProvidersOf(providers: readonly ProviderStatus[]): Provider
   )
 }
 
-const MAX_SKILLS = 12
-const MAX_SKILL_CHARS = 40
 
 const EXPR_KEYS: Record<BotExpr, Key> = {
   neutro: 'bots.expr.neutro',
@@ -77,11 +78,6 @@ function colorSphereBg(c: BotColor): string {
   return `radial-gradient(circle at 35% 30%, ${hi} 0%, ${body} 48%, ${edge} 100%)`
 }
 
-// The skills list closes the instructions, in the language the bot was created in.
-const SKILLS_BLOCK = /(?:\r?\n\r?\n|^)(Suas habilidades:|Your skills:)(?:\r?\n- [^\r\n]*)*\s*$/
-
-const stripSkillsBlock = (instructions: string): string => instructions.replace(SKILLS_BLOCK, '').trimEnd()
-
 function parseRawPersona(s: string | null | undefined): Record<string, unknown> {
   if (!s) return {}
   try {
@@ -112,7 +108,13 @@ type CreatorState =
   | { mode: 'create'; tpl: BotTemplate | null; projectId?: string | null; suggestedName?: string }
   | { mode: 'edit'; agentId: string }
 
-export function Bots() {
+/** Up to this many bots fit at a glance; search and project come after. */
+const FIND_FROM = 7
+const NO_PROJECT = '-'
+
+const showBot = (agentId: string) => { location.hash = `#/bots/ver/${encodeURIComponent(agentId)}` }
+
+export function Bots({ hash }: { hash: string }) {
   const t = useT()
   const s = useEngineState()
   const scope = useScope()
@@ -120,6 +122,10 @@ export function Bots() {
   const [creatingChannel, setCreatingChannel] = useState(false)
   const [openingId, setOpeningId] = useState<string | null>(null)
   const [openErr, setOpenErr] = useState<string | null>(null)
+  const [query, setQuery] = useState('')
+  const [picked, setPicked] = useState('') // a project id, NO_PROJECT, or '' for all
+  const tab = hash.startsWith('#/bots/galeria') ? 'gallery' : hash.startsWith('#/bots/canais') ? 'channels' : 'yours'
+  const wanted = hash.startsWith('#/bots/ver/') ? hash.slice('#/bots/ver/'.length) : null
   const intent = useBotsIntent()
   const seenIntent = useRef<number | null>(null)
   useEffect(() => {
@@ -145,16 +151,38 @@ export function Bots() {
   const agentsById = new Map<string, AgentView>((s?.agents ?? []).map((a) => [a.id, a]))
   const convsById = new Map<string, ConversationEntry>((s?.conversations ?? []).map((c) => [c.id, c]))
 
-  const bots: { agent: AgentView; persona: BotPersona; projectName: string; projectId: string | null }[] = (s?.agents ?? []).flatMap((agent) => {
-    if (agent.archived) return []
-    const persona = parsePersona(agent.persona)
-    if (!persona) return []
-    const newest = (s?.conversations ?? [])
-      .filter((c) => !c.archived && c.agentId === agent.id)
-      .sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0))[0]
-    const projectName = (newest?.projectId ? projectNames.get(newest.projectId) : undefined) ?? t('side.noProject')
-    return [{ agent, persona, projectName, projectId: newest?.projectId ?? null }]
-  })
+  const bots = useMemo(() => {
+    const names = new Map((s?.projects ?? []).map((p) => [p.id, p.name]))
+    const places = botProjects(s?.conversations ?? [], s?.projects ?? [])
+    return (s?.agents ?? []).flatMap((agent) => {
+      if (agent.archived) return []
+      const persona = parsePersona(agent.persona)
+      if (!persona) return []
+      const projectIds = places.get(agent.id) ?? []
+      const role = persona.role || botTemplate(t, persona.template)?.role || t('bots.defaultRole')
+      return [{ agent, persona, role, projectIds, title: [agent.name, role, persona.description, ...persona.skills, ...projectIds.map((id) => names.get(id))].join(' ') }]
+    })
+  }, [s?.agents, s?.conversations, s?.projects, t])
+  const botProjectIds = new Set(bots.flatMap((b) => b.projectIds))
+  const filterProjects = (s?.projects ?? []).filter((p) => botProjectIds.has(p.id))
+  const project = picked === NO_PROJECT || botProjectIds.has(picked) ? picked : ''
+  const canFind = bots.length >= FIND_FROM || !!query || !!project
+  const shownBots = filterConvsByTitle(bots, query).filter((b) => !project || (project === NO_PROJECT ? !b.projectIds.length : b.projectIds.includes(project)))
+
+  // A link to one bot (just created, imported, or named in a chat): no filter may hide it, and it takes the focus once.
+  const wantedId = wanted && bots.find((b) => encodeURIComponent(b.agent.id) === wanted)?.agent.id
+  const shownWanted = useRef<string | null>(null)
+  useEffect(() => {
+    if (!wantedId) shownWanted.current = null
+    else if (shownWanted.current !== wantedId) {
+      if (query || picked) return setQuery(''), setPicked('')
+      const card = document.getElementById(`bot-${wantedId}`)
+      if (!card) return
+      shownWanted.current = wantedId
+      card.scrollIntoView({ block: 'center' })
+      card.querySelector<HTMLElement>('.bot-card-open')?.focus({ preventScroll: true })
+    }
+  }, [wantedId, query, picked])
 
   const channels = (s?.conversations ?? []).flatMap((conv) => {
     if (conv.archived) return []
@@ -230,112 +258,28 @@ export function Bots() {
   return (
     <div className="body content-body" data-testid="bots">
       <div className="content bots">
-        <h2 className="page-title">{t('bots.title')}</h2>
-        <p className="muted page-desc">{t('bots.desc')}</p>
-        <label className="btn bots-import" data-testid="bot-import">
-          {t('bots.import')}
-          <input type="file" accept=".json,application/json" hidden onChange={(e) => {
-            const file = e.currentTarget.files?.[0]
-            e.currentTarget.value = ''
-            if (file) void importBot(file, readyProviders.map((p) => p.id))
-          }} />
-        </label>
-        {bots.length === 0 && <p className="muted bots-empty-note">{t('bots.empty')}</p>}
-
-        {(bots.length > 0 || openErr) && (
-          <section className="bots-sec" aria-label={t('bots.yours')}>
-            <h3 className="bots-heading">{t('bots.yours')}</h3>
-            {openErr && <p className="pop-error" role="alert">{t(errorKey(openErr))}</p>}
-            {bots.length > 0 && (
-              <div className="bots-grid">
-                {bots.map(({ agent, persona, projectName, projectId }) => {
-                  const opening = openingId === agent.id
-                  const roleLabel = persona.role || botTemplate(t, persona.template)?.role || t('bots.defaultRole')
-                  return (
-                    <div
-                      key={agent.id}
-                      role="button"
-                      tabIndex={opening ? -1 : 0}
-                      aria-disabled={opening || undefined}
-                      data-editing={editingBot?.agent.id === agent.id || undefined}
-                      className="bot-card"
-                      data-drop-bot={agent.id}
-                      onClick={() => {
-                        if (!opening) void enterBotChat(agent)
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.target !== e.currentTarget) return
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault()
-                          if (!opening) void enterBotChat(agent)
-                        }
-                      }}
-                    >
-                      <div className="bot-card-head">
-                        <BotAvatar shape={persona.avatar.shape} color={persona.avatar.color} size={40} expr={persona.expr} />
-                        <div className="bot-card-meta">
-                          <span className="bot-card-name">{agent.name}</span>
-                          <span className="bot-card-role">{roleLabel}</span>
-                        </div>
-                      </div>
-                      {persona.description && <span className="bot-card-desc">{persona.description}</span>}
-                      <SkillChips skills={persona.skills} />
-                      <span className="muted bot-card-ai" data-testid="bot-ai-label">
-                        {t('bots.aiLabel', { ai: agent.provider ? PROVIDER_NAMES[agent.provider] : t('bots.aiUnset') })}
-                      </span>
-                      <div className="bot-card-foot">
-                        <span className="muted bot-card-project">{projectName}</span>
-                        <button
-                          type="button"
-                          className="bot-edit-btn"
-                          data-testid={`bot-delete-${agent.id}`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            if (confirm(t('bots.deleteAsk', { name: agent.name }))) void deleteBot(s?.projects ?? [], agent.id)
-                          }}
-                        >
-                          {t(projectId ? 'side.bot.removeFromProject' : 'bots.delete')}
-                        </button>
-                        <button
-                          type="button"
-                          className="bot-edit-btn"
-                          data-testid={`bot-export-${agent.id}`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            exportBot(agent)
-                          }}
-                        >
-                          {t('bots.export')}
-                        </button>
-                        <button
-                          type="button"
-                          className="bot-edit-btn"
-                          data-testid={`bot-edit-${agent.id}`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            setCreatingChannel(false)
-                            setCreator({ mode: 'edit', agentId: agent.id })
-                          }}
-                        >
-                          {t('bots.edit')}
-                        </button>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
+        <header className="page-head">
+          <h2 className="page-title">{t('bots.title')}</h2>
+          <div className="page-head-actions">
+            {tab === 'yours' && (
+              <>
+                <label className="btn bots-import" data-testid="bot-import">
+                  {t('bots.import')}
+                  <input type="file" accept=".json,application/json" onChange={(e) => {
+                    const file = e.currentTarget.files?.[0]
+                    e.currentTarget.value = ''
+                    if (file) void importBot(file, readyProviders.map((p) => p.id))
+                  }} />
+                </label>
+                <a className="btn primary" href="#/bots/galeria" data-testid="bot-new">{t('cmd.newBot')}</a>
+              </>
             )}
-          </section>
-        )}
-
-        {(bots.length >= 2 || creatingChannel) && (
-          <section className="bots-sec" aria-label={t('ch.title')}>
-            <div className="ch-sec-head">
-              <h3 className="bots-heading">{t('ch.title')}</h3>
+            {tab === 'channels' && bots.length >= 2 && (
               <button
                 type="button"
-                className="btn"
+                className="btn primary"
                 data-testid="channel-new"
+                aria-expanded={creatingChannel}
                 onClick={() => {
                   setCreator(null)
                   setCreatingChannel((v) => !v)
@@ -343,7 +287,137 @@ export function Bots() {
               >
                 {t('ch.new')}
               </button>
-            </div>
+            )}
+          </div>
+        </header>
+        <p className="muted page-desc">{t(tab === 'gallery' ? 'bots.galleryDesc' : tab === 'channels' ? 'ch.desc' : 'bots.desc')}</p>
+        <nav className="seg bots-tabs" aria-label={t('bots.title')}>
+          {([['yours', '#/bots', 'bots.yours', bots.length], ['channels', '#/bots/canais', 'ch.title', channels.length], ['gallery', '#/bots/galeria', 'bots.gallery', 0]] as const).map(([id, href, label, n]) => (
+            <a key={id} className="seg-opt" href={href} aria-current={tab === id ? 'page' : undefined} data-testid={`bots-tab-${id}`}>
+              {t(label)}{n > 0 && <span className="muted bots-tab-n">{n}</span>}
+            </a>
+          ))}
+        </nav>
+
+        {tab === 'yours' && (
+          <section className="bots-sec" aria-label={t('bots.yours')}>
+            {openErr && <p className="pop-error" role="alert">{t(errorKey(openErr))}</p>}
+            {s && bots.length === 0 && (
+              <EmptyState
+                testid="bots-empty"
+                icon={<BotIcon size={22} />}
+                title={t('bots.empty')}
+                hint={t('bots.emptyHint')}
+                action={<a className="btn primary" href="#/bots/galeria" data-testid="bots-open-gallery">{t('bots.openGallery')}</a>}
+              />
+            )}
+            {canFind && (
+              <div className="bots-find">
+                <label className="search-box">
+                  <SearchIcon size={14} />
+                  <input type="search" data-testid="bots-search" value={query} placeholder={t('bots.search')} aria-label={t('bots.search')} onChange={(e) => setQuery(e.target.value)} />
+                </label>
+                <span className="select">
+                  <select data-testid="bots-project" aria-label={t('rt.project')} value={project} onChange={(e) => setPicked(e.target.value)}>
+                    <option value="">{t('side.allProjects')}</option>
+                    {filterProjects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                    {bots.some((b) => !b.projectIds.length) && <option value={NO_PROJECT}>{t('side.noProject')}</option>}
+                  </select>
+                  <ChevronDownIcon size={14} />
+                </span>
+                <span className="muted bots-shown" role="status" data-testid="bots-shown">
+                  {(query.trim() || project) && t('bots.shown', { n: shownBots.length, total: bots.length })}
+                </span>
+              </div>
+            )}
+            {bots.length > 0 && shownBots.length === 0 && (
+              <EmptyState
+                variant="no-results"
+                testid="bots-none"
+                title={t('bots.noneFound')}
+                actionLabel={t('bots.showAll')}
+                onAction={() => (setQuery(''), setPicked(''))}
+              />
+            )}
+            {shownBots.length > 0 && (
+              <div className="bots-grid" role="list">
+                {shownBots.map(({ agent, persona, role, projectIds }) => (
+                  <div
+                    key={agent.id}
+                    id={`bot-${agent.id}`}
+                    role="listitem"
+                    aria-disabled={openingId === agent.id || undefined}
+                    data-editing={editingBot?.agent.id === agent.id || undefined}
+                    data-wanted={wantedId === agent.id || undefined}
+                    className="bot-card bot-card-own"
+                    data-drop-bot={agent.id}
+                  >
+                    <div className="bot-card-head">
+                      <BotAvatar shape={persona.avatar.shape} color={persona.avatar.color} size={40} expr={persona.expr} />
+                      <div className="bot-card-meta">
+                        <button type="button" className="bot-card-name bot-card-open" onClick={() => void enterBotChat(agent)}>{agent.name}</button>
+                        <span className="bot-card-role">{role}</span>
+                      </div>
+                    </div>
+                    {persona.description && <span className="bot-card-desc">{persona.description}</span>}
+                    <SkillChips skills={persona.skills} />
+                    <span className="muted bot-card-ai" data-testid="bot-ai-label">
+                      {t('bots.aiLabel', { ai: agent.provider ? PROVIDER_NAMES[agent.provider] : t('bots.aiUnset') })}
+                    </span>
+                    <div className="bot-card-foot">
+                      <span className="muted bot-card-project">
+                        {projectNames.get(project && project !== NO_PROJECT ? project : projectIds[0] ?? '') ?? t('side.noProject')}
+                      </span>
+                      <button
+                        type="button"
+                        className="bot-edit-btn"
+                        data-testid={`bot-delete-${agent.id}`}
+                        aria-label={`${t(projectIds.length === 1 ? 'side.bot.removeFromProject' : 'bots.delete')}: ${agent.name}`}
+                        onClick={() => {
+                          if (confirm(t('bots.deleteAsk', { name: agent.name }))) void deleteBot(s?.projects ?? [], agent.id)
+                        }}
+                      >
+                        {t(projectIds.length === 1 ? 'side.bot.removeFromProject' : 'bots.delete')}
+                      </button>
+                      <button
+                        type="button"
+                        className="bot-edit-btn"
+                        data-testid={`bot-export-${agent.id}`}
+                        aria-label={`${t('bots.export')}: ${agent.name}`}
+                        onClick={() => exportBot(agent)}
+                      >
+                        {t('bots.export')}
+                      </button>
+                      <button
+                        type="button"
+                        className="bot-edit-btn"
+                        data-testid={`bot-edit-${agent.id}`}
+                        aria-label={`${t('bots.edit')}: ${agent.name}`}
+                        onClick={() => {
+                          setCreatingChannel(false)
+                          setCreator({ mode: 'edit', agentId: agent.id })
+                        }}
+                      >
+                        {t('bots.edit')}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {tab === 'channels' && (
+          <section className="bots-sec" aria-label={t('ch.title')}>
+            {creatingChannel && bots.length >= 2 && (
+              <ChannelForm
+                bots={bots}
+                projects={projects}
+                personalTeam={s?.personalTeam ?? null}
+                onCancel={() => setCreatingChannel(false)}
+              />
+            )}
 
             {channels.length > 0 ? (
               <div className="bots-grid">
@@ -372,23 +446,23 @@ export function Bots() {
                   </button>
                 ))}
               </div>
-            ) : (
+            ) : bots.length >= 2 ? (
               !creatingChannel && <p className="muted">{t('ch.empty')}</p>
-            )}
-
-            {creatingChannel && (
-              <ChannelForm
-                bots={bots}
-                projects={projects}
-                personalTeam={s?.personalTeam ?? null}
-                onCancel={() => setCreatingChannel(false)}
+            ) : null}
+            {/* A channel takes two bots: with fewer the form could never be sent. */}
+            {s && bots.length < 2 && (
+              <EmptyState
+                testid="channels-need-bots"
+                icon={<BotIcon size={22} />}
+                title={t('ch.needBots')}
+                hint={t('bots.emptyHint')}
+                action={<a className="btn primary" href="#/bots/galeria">{t('bots.openGallery')}</a>}
               />
             )}
           </section>
         )}
 
-        <section className="bots-sec" aria-label={t('bots.gallery')}>
-          <h3 className="bots-heading">{t('bots.gallery')}</h3>
+        {tab === 'gallery' && <section className="bots-sec" aria-label={t('bots.gallery')}>
           <div className="bots-grid">
             <button
               type="button"
@@ -436,7 +510,7 @@ export function Bots() {
               </button>
             ))}
           </div>
-        </section>
+        </section>}
 
         {creator?.mode === 'create' && (
           <BotCreatorDialog
@@ -447,6 +521,7 @@ export function Bots() {
             suggestedName={creator.suggestedName}
             providers={readyProviders}
             projects={projects}
+            {...(tab === 'gallery' && { onCreated: (id: string) => (setCreator(null), showBot(id)) })}
             onCancel={() => setCreator(null)}
           />
         )}
@@ -474,6 +549,8 @@ type BotCreatorProps =
       suggestedName?: string
       providers: ProviderStatus[]
       projects: ProjectView[]
+      /** From the gallery the person sees the bot among theirs; without it, the bot's chat opens. */
+      onCreated?(agentId: string): void
       onCancel(): void
     }
   | {
@@ -719,6 +796,7 @@ function BotCreatorDialog(props: BotCreatorProps) {
       setErr(convRes?.code ?? 'offline')
       return
     }
+    if (props.onCreated) return props.onCreated(agentId)
     setScope(selectedProject || null)
     location.hash = `#/c/${encodeURIComponent(conversationId)}`
   }
@@ -1075,7 +1153,7 @@ function ChannelForm({
   personalTeam,
   onCancel,
 }: {
-  bots: { agent: AgentView; persona: BotPersona; projectName: string }[]
+  bots: { agent: AgentView; persona: BotPersona }[]
   projects: ProjectView[]
   personalTeam: TeamConfig | null
   onCancel(): void
@@ -1283,8 +1361,10 @@ async function importBot(file: File, readyIds: readonly ProviderId[]) {
   const bot = parseBotExport(await file.text())
   if (!bot) return toast({ key: 'bots.importBad' })
   const { provider, model } = botImportTarget(bot, readyIds)
-  const r = await command('agent.create', { agentId: crypto.randomUUID(), name: bot.name, provider, instructions: bot.instructions,
+  const agentId = crypto.randomUUID()
+  const r = await command('agent.create', { agentId, name: bot.name, provider, instructions: bot.instructions,
     ...(model && { model }), persona: JSON.stringify(bot.persona) })
   if (!r?.ok) return failed(r)
   toast({ key: 'bots.imported', vars: { name: bot.name } })
+  showBot(agentId)
 }

@@ -87,6 +87,8 @@ export function createM365(o: {
   const graphBase = o.graphBase ?? GRAPH
   const f = o.fetch ?? fetch
   const flows = new Map<string, Flow>()
+  const renewing = new Map<string, Promise<GraphTokens | null>>()
+  const using = new Map<string, Promise<unknown>>()
   let closed = false
   let daily = false
   let dailyTimer: NodeJS.Timeout | undefined
@@ -149,9 +151,26 @@ export function createM365(o: {
   }
 
   /** The stored tokens, refreshed when near expiry. A sign-in that is gone (revoked, expired) is dropped. */
-  async function fresh(id: string, t: GraphTokens, force = false): Promise<GraphTokens | null> {
+  const fresh = async (id: string, t: GraphTokens, force = false): Promise<GraphTokens | null> => {
     if (!force && t.expiresAt - 60_000 > now()) return t
+    const pending = renewing.get(id) ?? alone(id, () => renew(id, t)).finally(() => renewing.delete(id)) // two callers, one renewal
+    renewing.set(id, pending)
+    return pending
+  }
+
+  /** One use of the refresh token at a time per connector, in turn: each may use it up, so a second one would read as a login that ended. */
+  function alone<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const mine = (using.get(id) ?? Promise.resolve()).then(work)
+    using.set(id, mine.catch(() => {}))
+    return mine
+  }
+
+  async function renew(id: string, used: GraphTokens): Promise<GraphTokens | null> {
+    const t = readGraphTokens(o.dataDir, id)
+    if (!t || t.access !== used.access) return t // signed out, or renewed since the caller read it
     const r = await refreshWith(t, scopesOf(t))
+    const cur = readGraphTokens(o.dataDir, id)
+    if (cur?.access !== t.access) return cur // signed out, or signed in again, while Microsoft answered
     if ('tokens' in r) {
       writeGraphTokens(o.dataDir, id, r.tokens)
       return r.tokens
@@ -210,8 +229,9 @@ export function createM365(o: {
       workiq.start(id)
       return shown()
     }
-    save(id, await probe(tokens))
+    const got = await probe(tokens)
     if (flow.cancelled || closed) return shown()
+    save(id, got)
     setConnectorNeedsSignIn(o.dataDir, id, false)
     flow.status = { phase: 'done' }
     shown()
@@ -239,8 +259,12 @@ export function createM365(o: {
   async function recheck(id: string, interactive = false): Promise<CliSignInStatus> {
     const t = readGraphTokens(o.dataDir, id)
     if (t && baseAvailable()) {
-      const cur = await fresh(id, t)
-      if (cur) save(id, await probe(cur))
+      if (await fresh(id, t)) await alone(id, async () => { // the probe renews too
+        const cur = readGraphTokens(o.dataDir, id) // as it is now that its turn came
+        if (!cur) return
+        const got = await probe(cur)
+        if (readGraphTokens(o.dataDir, id)?.access === cur.access) save(id, got) // else signed out meanwhile
+      })
     }
     if (!interactive) {
       if (o.runSilent) {

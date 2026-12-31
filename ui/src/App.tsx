@@ -280,15 +280,6 @@ export function Pop(p: { button: ReactNode; label?: string; title?: string; clas
   )
 }
 
-/** "Virar projeto": names the conversation's folder as a project, where it is. */
-export function MakeProject({ entry, className }: { entry: ConversationEntry; className: string }) {
-  const t = useT()
-  return (
-    <Pop className={className} testid="make-project" width={280} button={t('proj.make')}>
-      {(close) => <ProjectForm entry={entry} done={close} />}
-    </Pop>
-  )
-}
 function ProjectForm({ entry, done }: { entry: ConversationEntry; done(): void }) {
   const t = useT()
   const [name, setName] = useState(entry.title)
@@ -948,7 +939,7 @@ function Workspace({ hash, modalOpen }: { hash: string; modalOpen: boolean }) {
         {!hasComposer && <OfflineBand />}
         {convId && !!activeFile && <ProviderBand provider={agent?.provider || null} />}
         {flowId ? <FlowEditor routineId={decodeURIComponent(flowId)} /> : routinesPage ? <Routines /> : teamPage ? <TeamPage initialProjectId={teamProjectId ? decodeURIComponent(teamProjectId) : undefined} /> : brainPage ? <Brain scope={scope} initialTab={brainBoard ? 'board' : undefined}
-          initialNote={brainNote ? { scope: decodeURIComponent(brainNote[1]!), path: decodeURIComponent(brainNote[2]!) } : undefined} /> : usagePage ? <Usage /> : botsPage ? <Bots /> : prsPage ? <Pulls hash={hash} /> : <div className="body conv-body">
+          initialNote={brainNote ? { scope: decodeURIComponent(brainNote[1]!), path: decodeURIComponent(brainNote[2]!) } : undefined} /> : usagePage ? <Usage /> : botsPage ? <Bots hash={hash} /> : prsPage ? <Pulls hash={hash} /> : <div className="body conv-body">
           {threadPanel && convId && entry && (
             <ThreadPanelCard
               convId={convId}

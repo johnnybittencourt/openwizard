@@ -1,7 +1,6 @@
-// Provider CLI updates: classifying how a CLI was installed, planning its safe in-app update command, and building the
-// sidebar's provider update pill view. Pure: no Node APIs, shared by engine and UI.
-import type { Key } from './i18n/index.js'
-import type { InstallKind, ProviderId, ProviderStatus } from './views.js'
+// Provider CLI updates: classifying how a CLI was installed and planning its safe in-app update command.
+// Pure: no Node APIs, shared by engine and UI.
+import type { InstallKind, ProviderId } from './views.js'
 
 /** The npm package each CLI is installed from (the ones that ship that way). */
 export const NPM_PACKAGE: Partial<Record<ProviderId, string>> = {
@@ -71,58 +70,4 @@ export function updatePlan(provider: ProviderId, install: InstallKind): UpdatePl
     return { kind: 'self', command: argv.join(' '), argv }
   }
   return null
-}
-
-// --- sidebar provider update pill view -------------------------------------------------------------------
-
-export type PillTone = 'loading' | 'warning' | 'error' | 'success'
-export type PillView = { key: string; tone: PillTone; title: Key; vars: Record<string, string | number>; detail: string | null
-  dismissible: boolean; autoDismissMs: number | null
-  /** The providers the pill's "update" button installs: the ones with a newer release and a safe command that are not running. */
-  updatable: ProviderId[]
-  /** When no provider has a safe in-app update command, a link to how to update (first behind provider's docs page). */
-  helpUrl: string | null }
-
-export const PILL_SUCCESS_MS = 3_000
-type Status = NonNullable<ProviderStatus['update']>['status']
-const v = (version: string | null | undefined): string => (version ? (version.startsWith('v') ? version : `v${version}`) : '')
-
-export function providerPill(providers: readonly ProviderStatus[], name: (id: ProviderId) => string, o: { visibleAfter: number; dismissed: ReadonlySet<string> }): PillView | null {
-  const on = (s: Status) => providers.filter((p) => p.update?.status === s)
-  const recent = (s: Status) => on(s).filter((p) => (p.update?.finishedAt ?? 0) > o.visibleAfter)
-  const updatable = providers.filter((p) => p.latest && p.updateCommand && p.update?.status !== 'running').map((p) => p.id)
-  const sig = (list: readonly ProviderStatus[]) => list.map((p) => `${p.id}:${p.update?.finishedAt ?? ''}:${p.update?.message ?? ''}`).sort().join('|')
-  const first = (list: readonly ProviderStatus[]) => name(list[0]!.id)
-  const base = { detail: null, dismissible: false, autoDismissMs: null, updatable, helpUrl: null }
-  const running = on('running')
-  if (running.length) {
-    return { ...base, key: `loading:${running.map((p) => p.id).sort().join()}`, tone: 'loading', title: running.length === 1 ? 'upd.prov.updating' : 'upd.prov.updatingN', vars: { name: first(running), n: running.length } }
-  }
-  const failed = recent('failed')
-  const unchanged = recent('unchanged')
-  const done = recent('succeeded')
-  const terminal: { view: PillView; at: number }[] = []
-  const latest = (list: readonly ProviderStatus[]) => Math.max(0, ...list.map((p) => p.update?.finishedAt ?? 0))
-  if (failed.length) {
-    terminal.push({ at: latest(failed), view: { ...base, key: `failed:${sig(failed)}`, tone: 'error', title: failed.length === 1 ? 'upd.prov.failed' : 'upd.prov.failedN',
-      vars: { name: first(failed), n: failed.length, version: v(failed[0]!.latest) }, detail: failed.length === 1 ? (failed[0]!.update?.message ?? null) : null, dismissible: true } })
-  }
-  if (unchanged.length) {
-    terminal.push({ at: latest(unchanged), view: { ...base, key: `unchanged:${sig(unchanged)}`, tone: 'warning', title: unchanged.length === 1 ? 'upd.prov.unchanged' : 'upd.prov.unchangedN',
-      vars: { name: first(unchanged), n: unchanged.length }, dismissible: true } })
-  }
-  if (done.length) {
-    terminal.push({ at: latest(done), view: { ...base, key: `done:${sig(done)}`, tone: 'success', title: done.length === 1 ? 'upd.prov.done' : 'upd.prov.doneN',
-      vars: { name: first(done), n: done.length, version: v(done[0]!.version) }, autoDismissMs: PILL_SUCCESS_MS } })
-  }
-  const shown = terminal.sort((a, b) => b.at - a.at).find((t) => !o.dismissed.has(t.view.key))
-  if (shown) return shown.view
-  const behind = providers.filter((p) => p.latest)
-  if (!behind.length) return null
-  const helpUrl = updatable.length === 0 ? (behind.find((p) => p.updateUrl)?.updateUrl ?? PROVIDER_UPDATE_URL[behind[0]!.id] ?? null) : null
-  // The key names every version, so closing it hides only these versions: a newer one shows again
-  const key = `available:${behind.map((p) => `${p.id}@${p.latest}`).sort().join()}`
-  if (o.dismissed.has(key)) return null
-  return { ...base, key, tone: 'warning', title: behind.length === 1 ? 'upd.prov.available' : 'upd.prov.availableN',
-    vars: { name: first(behind), n: behind.length, version: v(behind[0]!.latest) }, helpUrl, dismissible: true }
 }

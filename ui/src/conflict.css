@@ -1,0 +1,30 @@
+.conflict {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-8);
+  font-size: var(--fs-12);
+}
+.conflict p {
+  margin: 0;
+}
+.conflict-say {
+  color: var(--text);
+  font-size: var(--fs-13);
+}
+.conflict-text {
+  max-height: 160px;
+  margin: 0;
+  overflow: auto;
+  color: var(--text-2);
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.conflict-pick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}

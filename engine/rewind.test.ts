@@ -280,6 +280,24 @@ test('refuses: a parent folder that now points outside (symlink, junction on Win
   assert.deepEqual(stamps(outside), outsideBefore)
 })
 
+test('refuses: the project changed folder since; neither folder is touched', async () => {
+  for (const files of [{ commit: true }, { init: false }]) {
+    const { dir, h, conv } = await setup({ files: { 'README.md': 'ok\n' }, ...files })
+    h.ok(h.cmd('project.create', { projectId: 'proj-12345678', name: 'Site', conversationId: conv }))
+    const { messageId } = await h.turn(conv, () => write(dir, 'README.md', 'agent\n'), { targets: ['README.md'] })
+    // Inside the old one: the hardest place to tell apart.
+    const moved = path.join(dir, 'novo')
+    fs.cpSync(dir, path.join(path.dirname(dir), 'copia'), { recursive: true })
+    fs.renameSync(path.join(path.dirname(dir), 'copia'), moved)
+    h.ok(h.cmd('project.update', { projectId: 'proj-12345678', folder: moved }))
+    const before = stamps(dir)
+    assert.equal((await preview(h, conv, messageId)).why, 'folder_changed')
+    const r = await h.rewind(conv, messageId)
+    assert.deepEqual([h.rewindOf(r.batchId).state, err(h, r.batchId).code], ['refused', 'folder_changed'])
+    assert.deepEqual(stamps(dir), before)
+  }
+})
+
 test('refuses: a file someone changed between the rewound turns, or after them', async () => {
   const { dir, h, conv } = await setup()
   const t1 = await h.turn(conv, () => write(dir, 'a.txt', 'agent\n'))

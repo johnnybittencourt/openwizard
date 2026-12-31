@@ -9,7 +9,7 @@ import { SECRET } from './checkpoint.js'
 import { tx } from './db.js'
 import { GitError, type GitRunOpts, type Repo } from './gitexec.js'
 import { type Bin, type ConvPr, Crash, type GitView, type Project } from './model.js'
-import { killTree, spawnCli } from './procs.js'
+import { killTreeSafely, spawnCli } from './procs.js'
 import { redact } from './redact.js'
 import { syncRows } from './pulls.js'
 import { ACTIVE, convPrs, folderKey, getConv, kvGet, many, one, overlaps, within } from './rows.js'
@@ -40,17 +40,17 @@ export async function gitOut(c: Pick<RouteCtx, 'git'>, cwd: string, args: string
 }
 
 /** A CLI that is not Git (gh): no shell, reaper-registered, killed at the timeout. code -1 = did not start or timed out. */
-export function execBin(bin: Bin, args: string[], o: { cwd: string; env?: Record<string, string>; timeoutMs: number; input?: string; maxOut?: number }): Promise<Out> {
+export function execBin(bin: Bin, args: string[], o: { cwd: string; env?: Record<string, string>; timeoutMs: number; input?: string; maxOut?: number; claude?: true /* a Claude CLI: SpawnOpts */ }): Promise<Out> {
   return new Promise((ok) => {
     let out = '', err = ''
     let p: ReturnType<typeof spawnCli>
     try {
-      p = spawnCli(bin, args, { cwd: o.cwd, env: { ...process.env, NO_COLOR: '1', ...o.env }, stdio: [o.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] })
+      p = spawnCli(bin, args, { cwd: o.cwd, env: { ...process.env, NO_COLOR: '1', ...o.env }, stdio: [o.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], claude: o.claude })
     } catch (e) {
       return ok({ code: -1, out: '', err: String((e as Error).message ?? e) })
     }
     let late = false
-    const t = setTimeout(() => ((late = true), killTree(p)), o.timeoutMs)
+    const t = setTimeout(() => ((late = true), void killTreeSafely(p)), o.timeoutMs)
     if (o.input !== undefined) p.stdin!.on('error', () => {}).end(o.input) // a CLI that exits first closes the pipe: its exit code is the answer
     const cap = o.maxOut ?? 1_048_576
     p.stdout!.setEncoding('utf8').on('data', (s: string) => void (out.length < cap && (out += s)))
@@ -559,8 +559,6 @@ async function pr(c: RouteCtx, cwd: string, body?: unknown): Promise<RouteOut> {
   if (m && (r.code === 0 || /already exists/i.test(r.err))) return say(200, { url: m[1], number: Number(m[2]), existed: r.code !== 0 })
   return say(409, { error: 'other', text: tail(r.err || r.out) })
 }
-
-const GITHUB_PR_URL = /^https:\/\/(?:www\.)?github\.com\/[^/]+\/[^/]+\/pull\/\d+\/?$/i
 
 /** Lists the conversation's recorded PRs; with ?refresh=1, reads each from GitHub (title, state, draft, review, checks, head) and keeps the answer. */
 async function convPrsRoute(c: RouteCtx, convId: string, refresh: boolean): Promise<RouteOut> {

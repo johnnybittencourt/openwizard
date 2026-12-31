@@ -1,7 +1,7 @@
 // Sharing in the db: shares of a project or a conversation, one-use invite links, the people who joined (each with a device
 // session of its own), held guest messages and a per-share audit log. Codes and tokens are stored as sha256 only.
 // The HTTP side (who may call what) is engine/shareApi.ts; peers (turns on a guest's own AIs) are engine/peer.ts.
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { base32, formatCode, normalizeCode, ROOM_LEN, SECRET_LEN } from '../shared/relay.js'
 import { AUDIT_KEEP, cleanGuestName, GUEST_MESSAGE_MAX, GUEST_PENDING_LIMIT, INVITE_TTLS, type InviteTtl, PEER_CODE_TTL_MS,
   shareCovers } from '../shared/share.js'
@@ -11,7 +11,7 @@ import type { Clock } from './clock.js'
 import { type Db, tx } from './db.js'
 import { sha256Hex } from './devices.js'
 import type { Agent } from './model.js'
-import { agentView, emit, many, one } from './rows.js'
+import { agentView, emit, GUEST_GONE, many, one, setDelivery } from './rows.js'
 
 type ShareRow = { id: string; kind: ShareKind; target_id: string; scopes: string; created_at: number; revoked_at: number | null }
 type PersonRow = { id: string; share_id: string; name: string; device_id: string | null; peer_hash: string | null; joined_at: number
@@ -78,35 +78,71 @@ export function setScopes(db: Db, clock: Clock, shareId: string, scopes: ShareSc
   })
 }
 
-/** Ends a share: every person's session and peer link stop working at once, unused links die, held messages are dismissed. */
-/** The invites nobody used yet stop working; the people already in stay. */
+/** The invites nobody used yet stop working (gone, so whoever tries one hears it ended, not that it was used); the people already in stay. */
 export function cancelInvites(db: Db, clock: Clock, shareId: string): boolean {
   return tx(db, () => {
     if (!liveShare(db, shareId)) return false
-    db.prepare('UPDATE share_invites SET used_at = ? WHERE share_id = ? AND used_at IS NULL').run(clock.now(), shareId)
+    db.prepare('DELETE FROM share_invites WHERE share_id = ? AND used_at IS NULL').run(shareId)
     changed(db, clock, shareId)
     return true
   })
 }
+/** Ends a share: every person in it is out (endPerson) and unused links die. */
 export function revokeShare(db: Db, clock: Clock, shareId: string): boolean {
   return tx(db, () => {
     if (!liveShare(db, shareId)) return false
     const now = clock.now()
     db.prepare('UPDATE shares SET revoked_at = ? WHERE id = ?').run(now, shareId)
-    for (const p of many<PersonRow>(db, 'SELECT * FROM share_people WHERE share_id = ? AND revoked_at IS NULL', shareId)) endPerson(db, p, now)
+    for (const p of many<PersonRow>(db, 'SELECT * FROM share_people WHERE share_id = ? AND revoked_at IS NULL', shareId)) endPerson(db, clock, p)
     db.prepare('UPDATE share_invites SET used_at = ? WHERE share_id = ? AND used_at IS NULL').run(now, shareId)
-    db.prepare(`UPDATE share_requests SET state = 'dismissed', resolved_at = ? WHERE share_id = ? AND state = 'pending'`).run(now, shareId)
     audit(db, shareId, now, OWNER, 'revoked')
     changed(db, clock, shareId)
     return true
   })
 }
 
-function endPerson(db: Db, p: PersonRow, now: number): void {
+/** Someone is out (removed, left, or the share ended): their session, peer link and AIs end now, and so does what they had waiting,
+ *  held for the owner or queued. A turn already running finishes in the owner's chat, still with a guest's limits; the scheduler
+ *  starts nothing more of theirs after it. `to`: the place they joined again in, which their AIs' words so far go to. */
+function endPerson(db: Db, clock: Clock, p: PersonRow, to = p.id): void {
+  const now = clock.now()
   db.prepare('UPDATE share_people SET revoked_at = ?, peer_hash = NULL, peer_code_hash = NULL WHERE id = ?').run(now, p.id)
   if (p.device_id) db.prepare('UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, p.device_id)
   // Their AIs leave with them: archived, so conversations that used one keep their history.
   db.prepare('UPDATE agents SET archived_at = ? WHERE peer_person_id = ? AND archived_at IS NULL').run(now, p.id)
+  if (to !== p.id) db.prepare('UPDATE agents SET peer_person_id = ? WHERE peer_person_id = ?').run(to, p.id)
+  db.prepare(`UPDATE share_requests SET state = 'dismissed', resolved_at = ? WHERE person_id = ? AND state = 'pending'`).run(now, p.id)
+  // Theirs: for one of their AIs, or in a chain their message started or their AI passed on. No reason: 'closed' would come back with the chat (requeueClosed).
+  for (const d of many<{ id: string }>(db, `SELECT d.id FROM deliveries d JOIN agents a ON a.id = d.agent_id WHERE d.state = 'queued' AND (a.peer_person_id = ? AND a.archived_at IS NOT NULL
+    OR ${GUEST_GONE} OR EXISTS (SELECT 1 FROM deliveries r JOIN messages m ON m.id = r.message_id WHERE r.id = d.root_id AND m.author_device_id = ?))`, to, p.device_id))
+    setDelivery(w(db, clock), d.id, { state: 'cancelled', hold_reason: null, hold_until: null })
+}
+
+/** What someone who joined again signs with the session of their earlier place (its hash, as the host keeps it), and the host's
+ *  answer to it. Tied to the new place, and to the host it was made for (`host`: its relay key or its address, as the guest reached
+ *  it): a proof given to somebody else's computer is worth nothing at the real one. */
+export const replaceProof = (sessionHash: string, side: 'guest' | 'host', newPersonId: string, host: string): string =>
+  createHmac('sha256', sessionHash).update(JSON.stringify(['owr-replace', side, newPersonId, host])).digest('base64url')
+
+/** Someone who joined again gives up their earlier place in the same share: only with that place's own session, never another
+ *  person's. What they had waiting comes along. `hosts`: what this computer goes by. The host's answer, or null when nothing was replaced. */
+export function replacePerson(db: Db, clock: Clock, g: Guest, oldId: string, proof: string, hosts: readonly string[]): string | null {
+  return tx(db, () => {
+    const p = one<PersonRow & { session_hash: string }>(db, `SELECT p.*, d.session_hash FROM share_people p JOIN devices d ON d.id = p.device_id
+      WHERE p.id = ? AND p.share_id = ? AND p.id <> ? AND p.revoked_at IS NULL AND d.revoked_at IS NULL`, oldId, g.shareId, g.personId)
+    const got = Buffer.from(proof)
+    const host = p && hosts.find((h) => {
+      const want = Buffer.from(replaceProof(p.session_hash, 'guest', g.personId, h))
+      return want.length === got.length && timingSafeEqual(want, got)
+    })
+    if (!p || host === undefined) return null
+    db.prepare('UPDATE messages SET author_device_id = ? WHERE author_device_id = ?').run(g.deviceId, p.device_id)
+    db.prepare('UPDATE share_requests SET person_id = ? WHERE person_id = ?').run(g.personId, p.id)
+    endPerson(db, clock, p, g.personId)
+    audit(db, p.share_id, clock.now(), p.name, 'left')
+    changed(db, clock, p.share_id)
+    return replaceProof(p.session_hash, 'host', g.personId, host)
+  })
 }
 
 /** Removes one person from a share (their sessions and peer link end now). */
@@ -115,7 +151,7 @@ export function revokePerson(db: Db, clock: Clock, personId: string): boolean {
     const p = one<PersonRow>(db, 'SELECT * FROM share_people WHERE id = ? AND revoked_at IS NULL', personId)
     if (!p) return false
     const now = clock.now()
-    endPerson(db, p, now)
+    endPerson(db, clock, p)
     audit(db, p.share_id, now, OWNER, 'person_revoked', p.name)
     changed(db, clock, p.share_id)
     return true
@@ -128,7 +164,7 @@ export function leaveShare(db: Db, clock: Clock, personId: string): boolean {
     const p = one<PersonRow>(db, 'SELECT * FROM share_people WHERE id = ? AND revoked_at IS NULL', personId)
     if (!p) return false
     const now = clock.now()
-    endPerson(db, p, now)
+    endPerson(db, clock, p)
     audit(db, p.share_id, now, p.name, 'left')
     changed(db, clock, p.share_id)
     return true
@@ -220,6 +256,10 @@ export const sharedSince = (db: Db, projectId: string | null | undefined): numbe
   SELECT min(p.joined_at) at FROM share_people p JOIN shares s ON s.id = p.share_id WHERE s.kind = 'project' AND s.target_id = ?
   AND p.revoked_at IS NULL AND s.revoked_at IS NULL`, projectId)?.at ?? null : null)
 
+/** The names of the people who are in a project now. */
+export const peopleIn = (db: Db, projectId: string): string[] => many<{ name: string }>(db, `SELECT DISTINCT p.name FROM share_people p JOIN shares s ON s.id = p.share_id
+  WHERE s.kind = 'project' AND s.target_id = ? AND p.revoked_at IS NULL AND s.revoked_at IS NULL ORDER BY p.joined_at`, projectId).map((p) => p.name)
+
 /** A conversation of the guest's shared project (never one without a project, never another project's). */
 export function guestSeesConv(db: Db, g: Pick<Guest, 'kind' | 'targetId'>, conversationId: string): boolean {
   const c = one<{ id: string; project_id: string | null; deleted_at: number | null }>(db,
@@ -230,12 +270,13 @@ export function guestSeesConv(db: Db, g: Pick<Guest, 'kind' | 'targetId'>, conve
 
 /** A guest message waiting for the owner (no 'run' scope). The same message id twice is the same request. */
 export function holdMessage(db: Db, clock: Clock, g: Guest, conversationId: string, messageId: string, text: string, mentions: string[] = []):
-  { ok: true; requestId: string } | { ok: false; error: 'busy' | 'too_long' | 'empty' } {
+  { ok: true; requestId: string } | { ok: false; error: 'busy' | 'too_long' | 'empty' | 'dismissed' } {
   const body = text.trim()
   if (!body) return { ok: false, error: 'empty' }
   if (body.length > GUEST_MESSAGE_MAX) return { ok: false, error: 'too_long' }
   return tx(db, () => {
-    const prev = one<{ id: string }>(db, 'SELECT id FROM share_requests WHERE message_id = ? AND person_id = ?', messageId, g.personId)
+    const prev = one<Pick<RequestRow, 'id' | 'state'>>(db, 'SELECT id, state FROM share_requests WHERE message_id = ? AND person_id = ?', messageId, g.personId)
+    if (prev?.state === 'dismissed') return { ok: false as const, error: 'dismissed' as const }
     if (prev) return { ok: true as const, requestId: prev.id }
     const waiting = one<{ n: number }>(db, `SELECT count(*) n FROM share_requests WHERE person_id = ? AND state = 'pending'`, g.personId)!.n
     if (waiting >= GUEST_PENDING_LIMIT) return { ok: false as const, error: 'busy' as const }
@@ -255,7 +296,7 @@ export type HeldRequest = { id: string; shareId: string; conversationId: string;
 export function pendingRequest(db: Db, id: string): HeldRequest | null {
   const r = one<RequestRow & { name: string; device_id: string | null }>(db, `SELECT r.*, p.name, p.device_id FROM share_requests r
     JOIN share_people p ON p.id = r.person_id JOIN shares s ON s.id = r.share_id
-    WHERE r.id = ? AND r.state = 'pending' AND s.revoked_at IS NULL`, id)
+    WHERE r.id = ? AND r.state = 'pending' AND s.revoked_at IS NULL AND p.revoked_at IS NULL`, id)
   return r ? { id: r.id, shareId: r.share_id, conversationId: r.conversation_id, messageId: r.message_id, text: r.text, personName: r.name,
     deviceId: r.device_id, mentions: r.mentions ? JSON.parse(r.mentions) as string[] : [] } : null
 }
@@ -304,12 +345,12 @@ export function redeemPeerCode(db: Db, clock: Clock, rawCode: string):
   })
 }
 
-/** The person a peer token belongs to (live person, live share). */
-export function personOfPeerToken(db: Db, token: string): { personId: string; name: string; shareId: string } | null {
+/** The person a peer token belongs to (live person, live share that takes AIs; `off`: the share takes none for now). */
+export function personOfPeerToken(db: Db, token: string, off = false): { personId: string; name: string; shareId: string } | null {
   if (!token || token.length > 256) return null
   const p = one<PersonRow>(db, `SELECT p.* FROM share_people p JOIN shares s ON s.id = p.share_id
     WHERE p.peer_hash = ? AND p.revoked_at IS NULL AND s.revoked_at IS NULL AND s.kind = 'project'
-    AND EXISTS (SELECT 1 FROM json_each(s.scopes) WHERE value = 'chat')`, sha256Hex(token)) // peerAllowed: a view-only share takes no AIs
+    AND ${off ? 'NOT ' : ''}EXISTS (SELECT 1 FROM json_each(s.scopes) WHERE value = 'chat')`, sha256Hex(token)) // peerAllowed: a view-only share takes no AIs
   return p ? { personId: p.id, name: p.name, shareId: p.share_id } : null
 }
 
@@ -393,11 +434,15 @@ export function listShares(db: Db, clock: Clock, online: Online): ShareView[] {
 
 export function pendingOf(db: Db, shareId: string | null, conversationId?: string): ShareRequestView[] {
   return many<RequestRow & { name: string }>(db, `SELECT r.*, p.name FROM share_requests r JOIN share_people p ON p.id = r.person_id
-    JOIN shares s ON s.id = r.share_id WHERE r.state = 'pending' AND s.revoked_at IS NULL
+    JOIN shares s ON s.id = r.share_id WHERE r.state = 'pending' AND s.revoked_at IS NULL AND p.revoked_at IS NULL
     ${shareId ? 'AND r.share_id = ?' : ''} ${conversationId ? 'AND r.conversation_id = ?' : ''} ORDER BY r.created_at, r.id`,
   ...[shareId, conversationId].filter((x): x is string => !!x))
     .map((r) => ({ id: r.id, conversationId: r.conversation_id, personName: r.name, text: r.text, createdAt: r.created_at }))
 }
+
+/** The messages of this one person that the owner chose not to send, the latest ones (their bubbles stop waiting). */
+export const dismissedOf = (db: Db, personId: string): string[] => many<{ m: string }>(db, `SELECT message_id m FROM share_requests
+  WHERE person_id = ? AND state = 'dismissed' ORDER BY resolved_at DESC LIMIT 50`, personId).map((r) => r.m)
 
 export function auditOf(db: Db, shareId: string, limit = 100): ShareAuditView[] {
   return many<{ id: number; at: number; actor: string; action: ShareAuditAction; detail: string }>(db,

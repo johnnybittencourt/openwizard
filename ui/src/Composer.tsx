@@ -2,17 +2,19 @@
 // While the agent works: Guiar agora / Enfileirar / Parar, the send menu (Reiniciar turno), the queue tray and the activity band
 // above; questions answered here.
 import { BotAvatar, parseChannel, parsePersona, type BotExpr } from './BotAvatar.js'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FocusEvent, type KeyboardEvent, type ReactNode } from 'react'
+import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FocusEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { lineLabel, withComments } from '../../shared/chat/diff.js'
 import { drafts, lastTyped, pasteAsFile, refill, splitBig, type Draft, type DraftComment } from '../../shared/chat/drafts.js'
 import { norm } from '../../shared/chat/find.js'
 import { queuedEditBlocked, queuedEditExit } from '../../shared/chat/queueEdit.js'
 import { defaultSendIntent, optionKey, parseSendShortcut, sendIntent, type SendIntent } from '../../shared/chat/keys.js'
 import { holdQuestion, TYPING_MS } from '../../shared/chat/question.js'
+import { askKind } from '../../shared/share.js'
 import { matchChord, resolveChords } from '../../shared/keybindings.js'
 import { getClientSetting, useExtra, useSetting } from './settingsStore.js'
 import { applyMention, botsForPicker, mentionAt, pruneMentions } from '../../shared/chat/mentions.js'
 import { aiSwitchBlockReason, aiSwitchSelection, conversationRail, limitSwitchSelection, limitSwitches } from '../../shared/chat/modelSelection.js'
+import { pastedSecret } from '../../shared/secrets.js'
 import { applySlash, parseSideCommand, searchSlash, slashAt, type SlashCommand, type SlashItem } from '../../shared/chat/slash.js'
 import { useSkills } from './skills.js'
 import type { Key } from '../../shared/i18n/index.js'
@@ -21,6 +23,7 @@ import { offerSummary } from '../../shared/threadDetails.js'
 import { channelNode, resolveAgentInTeam, resolveTeam } from '../../shared/team.js'
 import { isImageFile, MAX, type AgentView, type AttachmentView, type ProviderId, type ProviderStatus, type RestView } from '../../shared/views.js'
 import { ActivityBand } from './ActivityBand.js'
+import { TaskAsks } from './TaskAsks.js'
 import { Pop } from './App.js'
 import { Avatar } from './Avatar.js'
 import { ComposerBannerStack, type ComposerBannerItem } from './ComposerBanner.js'
@@ -84,6 +87,8 @@ function useConnectors(ready: boolean): readonly ConnectorSummary[] {
   return list
 }
 
+const askedKeys = new Set<string>() // keys the box already asked about: once each, in memory only
+
 const leftShort = (ms: number): string => left(ms).replace(/ 0m$/, '')
 
 const ctxKey = (convId: string) => `openwizard.longContextClosed:${convId}`
@@ -105,6 +110,7 @@ function ComposerBanners({
   rests,
   notice,
   onDismissNotice,
+  secret,
   convAccountId,
 }: {
   ready: boolean
@@ -120,6 +126,7 @@ function ComposerBanners({
   rests: readonly RestView[]
   notice: Notice | null
   onDismissNotice(): void
+  secret: { send(): void; dismiss(): void } | null // the text in the box looks like a key
 }) {
   const t = useT()
   const time = useTime()
@@ -395,7 +402,29 @@ function ComposerBanners({
     })
   }
 
-  // 6. Local composer notice (attachments, send errors)
+  // 6. A key or password in the box: a question, never a lock. Enter sends as always.
+  if (secret) {
+    items.push({
+      id: 'secret',
+      group: 'attention',
+      variant: 'default',
+      testid: 'secret-notice',
+      role: 'status',
+      icon: <AlertIcon size={13} />,
+      title: t('cmp.key.title'),
+      titleText: `${t('cmp.key.title')} ${t('cmp.key.desc')}`,
+      description: t('cmp.key.desc'),
+      actions: (
+        <button type="button" className="cb-act" data-testid="secret-send" onClick={secret.send}>
+          {t('cmp.key.send')}
+        </button>
+      ),
+      dismissLabel: t('cmp.closeNotice'),
+      onDismiss: secret.dismiss,
+    })
+  }
+
+  // 7. Local composer notice (attachments, send errors)
   if (notice) {
     items.push({
       id: 'notice',
@@ -738,9 +767,11 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
   const ownName = convAgent?.name ?? chosen?.name ?? ''
   const inUse = turn?.provider ?? providerId
   const agentName = inUse && Object.values(PROVIDER_NAMES).includes(ownName) ? PROVIDER_NAMES[inUse] : ownName
+  // Stop names who it stops: a bot called into this chat can be the one at work.
+  const atWork = (turn?.agentId && turn.agentId !== convAgent?.id && s?.agents.find((a) => a.id === turn.agentId)?.name) || agentName
   const queued = useQueueRows(convId ?? '')
   const question = pendingQuestion(c)
-  const mine = useWaitsOwner(c?.turns[question?.turnId ?? '']?.agentId, 'question', question?.level) ? null : question
+  const mine = useWaitsOwner(c?.turns[question?.turnId ?? '']?.agentId, question ? askKind(question) : 'question', question?.level) ? null : question
   // A question that arrives in the middle of a sentence waits for a pause, a send or for the person to leave the box.
   const typedAt = useRef(0)
   const shownAsk = useRef<string | null>(null)
@@ -764,6 +795,16 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
   const comments = asking || editing ? [] : (draft.comments ?? [])
   const fieldText = asking ? ask.text : draft.text
   const empty = !fieldText.trim() && !atts.length && !comments.length
+  const readText = useDeferredValue(fieldText) // typing never waits for the look at it
+  const [closedSecrets, closedSecret] = useState(0)
+  const secret = useMemo(() => pastedSecret(readText, askedKeys), [readText, closedSecrets])
+  // Sent or erased: not asked again. Still unsent in the box, the question stays, also after a look at another chat.
+  const shownSecret = useRef<string | null>(null)
+  useEffect(() => {
+    if (secret) shownSecret.current = secret
+    else if (shownSecret.current && !readText.trim()) (askedKeys.add(shownSecret.current), (shownSecret.current = null))
+  }, [secret, readText])
+  useEffect(() => () => { if (shownSecret.current && !drafts.get(k)?.text.trim()) askedKeys.add(shownSecret.current) }, [k])
 
   // @-mentions: every bot but this chat's own (project team first) and conversation files (quickopen, 120 ms debounce).
   const [mention, setMention] = useState<MentionState | null>(null)
@@ -1061,6 +1102,7 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
   function addFiles(list: File[], folders = 0) {
     if (list.length && guest) return setNotice({ text: t('error.guest_no_files') })
     if ((!list.length && !folders) || editing) return // a queued row's edit changes its text only
+    if (asking && ask.form) return setNotice({ text: t('ask.noFiles') })
     const toAsk = asking
     const held = [...atts, ...ups.filter((u) => !u.error)]
     if (folders) return setNotice({ text: t('cmp.folder') })
@@ -1324,6 +1366,7 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
           <button type="button" className="cmp-reading-stop" data-testid="reading-stop" onClick={stopReading}>{t('voice.stop')}</button>
         </div>
       )}
+      {convId && <TaskAsks convId={convId} />}
       {convId && <ActivityBand convId={convId} />}
       {convId && <NoAiPrompt convId={convId} />}
       {(providerId === 'claude' || providerId === 'opencode' || (providerId === 'gemini' && convId)) && !offline && <FolderTrustCard key={providerId} convId={convId} projectId={convId ? null : projectId} provider={providerId} busy={busy} />}
@@ -1348,6 +1391,10 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
           rests={s?.providers.flatMap((p) => p.rests) ?? []}
           notice={notice}
           onDismissNotice={() => setNotice(null)}
+          secret={secret === null ? null : {
+            send: () => input.current?.form?.requestSubmit(),
+            dismiss: () => (askedKeys.add(secret), closedSecret((n) => n + 1), focus()),
+          }}
         />
         <form className="composer" data-asking={ask.open && ask.q ? '' : undefined} data-busy={busy || undefined} onSubmit={(e) => (e.preventDefault(), void (asking ? answer() : editing ? saveEdit() : submit(defaultSendIntent(busy, enterMode))))}
           onDragEnter={onDrag} onDragOver={onDrag} onDragLeave={onDrag} onDrop={onDrop}>
@@ -1604,8 +1651,8 @@ function Box({ k, convId, projectId, hideGlobalBanners, onTerminal }: { k: strin
             </button>
           ))}
           {(busy && empty) || stopAsk ? ( // Parar also closes a question that has nothing to send
-            <button type="button" className="send cmp-stop" data-testid="stop-composer" aria-label={t('steer.stop', { agent: agentName })}
-              title={t('steer.stop', { agent: agentName })} aria-disabled={turn?.state === 'stopping'} onClick={halt}>
+            <button type="button" className="send cmp-stop" data-testid="stop-composer" aria-label={t('steer.stop', { agent: atWork })}
+              title={t('steer.stop', { agent: atWork })} aria-disabled={turn?.state === 'stopping'} onClick={halt}>
               <span className="cmp-stop-sq" />
             </button>
           ) : busy ? (

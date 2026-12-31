@@ -44,12 +44,12 @@ import { rewindRoutes } from './rewind.js'
 import { agentState, refusedBody, refusedCommand, refusedRoute } from './agentGate.js'
 import { attentionView, getConv, getTurn, isObj, many, one, toolRows } from './rows.js'
 import { HEADERS, json } from './server.js'
-import { checkGuestCommand, guestEvent, guestPaths, guestSnapshot, guestState } from './shareApi.js'
+import { checkGuestCommand, guestEvent, guestPaths, guestSnapshot, guestState, plainAsk } from './shareApi.js'
 import { createJoined } from './joined.js'
 import { audit, auditOf, createInvite, createPeerCode, createShare, type Guest, guestOf, guestSeesConv, holdMessage, joinShare, leaveShare, listShares,
-  cancelInvites, pendingOf, pendingRequest, personPeer, redeemPeerCode, resolveRequest, revokePerson, revokeShare, setOwnerName, setScopes, shareOwnerName, sharePeople,
+  cancelInvites, pendingOf, pendingRequest, personPeer, redeemPeerCode, replacePerson, resolveRequest, revokePerson, revokeShare, setOwnerName, setScopes, shareOwnerName, sharePeople,
   sharedSince, wasGuestDevice } from './shares.js'
-import { DEFAULT_INVITE_TTL, inviteAppLink, isInviteTtl, lanInviteLink, normalizeScopes, peerAllowed, relayAppLink } from '../shared/share.js'
+import { brainWriteAllowed, DEFAULT_INVITE_TTL, inviteAppLink, isInviteTtl, lanInviteLink, normalizeScopes, peerAllowed, relayAppLink } from '../shared/share.js'
 import { guestMessageText } from '../shared/guestMessage.js'
 import type { Relay } from './relay.js'
 import { guestOfAgent } from './store.js'
@@ -62,7 +62,7 @@ import { trustRoutes } from './trust.js'
 import { workspaceRoutes } from './workspace.js'
 import { worktreeRoutes } from './worktree.js'
 
-export type ApiEngine = Pick<Engine, 'db' | 'command' | 'state' | 'snapshot' | 'usage'> & Partial<Pick<Engine, 'clock' | 'kit' | 'warm' | 'signIn' | 'signInCode' | 'signInCancel' | 'install' | 'installCancel' | 'signOut' | 'setKey' | 'refreshProviders' | 'notifyTest' | 'setVisible'>>
+export type ApiEngine = Pick<Engine, 'db' | 'command' | 'state' | 'snapshot' | 'usage'> & Partial<Pick<Engine, 'clock' | 'live' | 'kit' | 'warm' | 'signIn' | 'signInCode' | 'signInCancel' | 'install' | 'installCancel' | 'signOut' | 'setKey' | 'refreshProviders' | 'refreshUsage' | 'notifyTest' | 'checkTest' | 'setVisible'>>
 export type ApiOpts = { publicUrl?: string; trustProxy?: boolean; peers?: EngineKit['peers'] /* default: the engine kit's */
   relay?: Relay /* default: the engine kit's; none = invites only through this host's own address */ }
 export type Api = {
@@ -73,7 +73,7 @@ export type Api = {
 
 // --- E3 routes: each module exports Route[]; the loop below mounts them behind the same guards -----------------
 
-export type RouteCtx = EngineKit & { db: Db; engine: ApiEngine; caller?: AuthContext; now(): number }
+export type RouteCtx = EngineKit & { db: Db; engine: ApiEngine; caller?: AuthContext; guest?: Guest; now(): number }
 export type RouteOut = { status: number; body?: unknown; raw?: Buffer; headers?: Record<string, string> }
 export type Route = { method: 'GET' | 'POST'; path: RegExp; maxBody?: number
   /** `m`: the path match, its groups already URL-decoded (a bad escape answers 400 bad_path before run).
@@ -111,8 +111,13 @@ const PAIR_RATE_LIMIT = 10
 const PAIR_RATE_WINDOW_MS = 60_000
 /** What sending a message may run: /api/warm tries these and undoes them. */
 const WARM_COMMANDS: ReadonlySet<string> = new Set(['agent.create', 'conversation.create', 'message.send'])
-const OWNER_ONLY_COMMANDS: ReadonlySet<string> = new Set(['account.create', 'account.rename', 'account.delete', 'login.update', 'models.set', 'project.update'])
-const GUEST_BRAIN_READS: ReadonlySet<string> = new Set(['board', 'notes', 'note', 'search', 'graph'])
+const OWNER_ONLY_COMMANDS: ReadonlySet<string> = new Set(['account.create', 'account.rename', 'account.delete', 'login.update', 'models.set', 'project.update', 'routine.check'])
+const GUEST_BRAIN_READS: ReadonlySet<string> = new Set(['board', 'notes', 'note', 'revisions', 'search', 'graph', 'attachment', 'proposals'])
+/** Not here: deleting, and deciding on what the owner's AIs proposed. Both are the owner's. */
+const GUEST_BRAIN_WRITES: ReadonlySet<string> = new Set([
+  '/api/brain/card', '/api/brain/card/move', '/api/brain/note', '/api/brain/append',
+  '/api/brain/rename', '/api/brain/rollback', '/api/brain/save', '/api/brain/attachment',
+])
 
 function isOwnerOnlyRoute(method: string, pathname: string): boolean {
   if (pathname === '/api/devices' || pathname.startsWith('/api/devices/')) return true
@@ -120,6 +125,7 @@ function isOwnerOnlyRoute(method: string, pathname: string): boolean {
   if (pathname === '/api/joined' || pathname.startsWith('/api/joined/')) return true
   if (pathname === '/api/github/star' || pathname === '/api/folder-trust' || pathname === '/api/search/messages') return true
   if (method === 'POST') {
+    if (/^\/api\/routines\/[^/]+\/check-test$/.test(pathname)) return true // runs a command
     if (pathname === '/api/signin' || pathname === '/api/signout' || pathname === '/api/providers/refresh' || pathname === '/api/providers/install' || pathname === '/api/keys') return true
     if (pathname === '/api/connectors' || pathname.startsWith('/api/connectors/')) return true
   }
@@ -168,8 +174,8 @@ export function search(db: Db, conversationId: string, q: string, lang: string):
 
 export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
   // Open event streams: the conversation each one follows (null = all), and whether a share guest holds it. The owner's
-  // panel and browser frames drive the owner's own app: a guest's stream never gets them.
-  const streams = new Map<http.ServerResponse, { conv: string | null; guest: boolean }>()
+  // panel and browser frames drive the owner's own app: a guest's stream never gets them. Brain changes reach only the shared project.
+  const streams = new Map<http.ServerResponse, { conv: string | null; guest: boolean; brainScope: string | null; live?: () => boolean }>()
   const offWorkspace = engine.kit?.workspace?.onPanelAction((action) => {
     const frame = `event: workspace.panel\ndata: ${JSON.stringify(action)}\n\n`
     for (const [res, { conv: convFilter, guest }] of streams) {
@@ -193,8 +199,15 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
   })
   const offBrain = onVaultChange((scope) => {
     const frame = `event: brain.changed\ndata: ${JSON.stringify({ scope })}\n\n`
-    for (const [res, { guest }] of streams) {
-      if (res.destroyed || guest || res.writableLength > MAX.sseBufferBytes) continue
+    for (const [res, { guest, brainScope, live }] of streams) {
+      if (res.destroyed || res.writableLength > MAX.sseBufferBytes) continue
+      if (guest) {
+        if (live && !live()) {
+          res.destroy()
+          continue
+        }
+        if (brainScope !== scope) continue
+      }
       res.write(frame)
     }
   })
@@ -290,9 +303,10 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
   /** The relay when invites go through one (on the internet, or this computer's own on its network). */
   const relayOn = () => (relay?.via() ? relay : null)
   const online = (personId: string) => peersOf()?.hub.online(personId) ?? false
-  /** New scopes for a share: without 'chat' its people's AIs are no longer part of it, so their links close now. */
+  /** New scopes for a share: without 'chat' its people's AIs are no longer part of it, so their links close now; with it, the ones
+   *  that waited for it come back. */
   const dropPeers = (shareId: string, scopes: readonly ShareScope[]) => {
-    if (!peerAllowed(scopes)) for (const x of many<{ id: string }>(engine.db, 'SELECT id FROM share_people WHERE share_id = ?', shareId)) peersOf()?.hub.drop(x.id)
+    for (const x of many<{ id: string }>(engine.db, 'SELECT id FROM share_people WHERE share_id = ?', shareId)) peersOf()?.hub.drop(x.id, peerAllowed(scopes))
   }
   const baseOf = (req: http.IncomingMessage) => publicBase ?? (req.headers.host ? `${isHttpsReq(req) ? 'https' : 'http'}://${req.headers.host}` : engine.kit?.baseUrl?.())
   const sharing = (): NonNullable<StateView['sharing']> => ({ mode: publicBase ? 'host' : 'peer', people: sharePeople(engine.db, online),
@@ -367,11 +381,15 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
     const p = url.pathname
     const { db } = engine
     const forbid = () => (req.resume(), json(req, res, 403, { error: 'guest_forbidden' }), true)
+    /** The guest as they are now: the owner may have taken them out, or changed what they may do, while the body arrived. */
+    const still = () => guestOf(db, caller.deviceId)
     if (p === '/api/commands') {
       if (!only(req, res, 'POST')) return true
       const b = await bodyOf(req, res, MAX.bodyBytes)
       if (!b) return true
-      const c = checkGuestCommand(db, g, b.v, engine.state().settings.lang)
+      const live = still()
+      if (!live) return json(req, res, 401, { error: 'unauthorized' }), true
+      const c = checkGuestCommand(db, live, b.v, engine.state().settings.lang)
       const at = clock.now()
       const refused = (code: string, result: Record<string, unknown> | null = null) => json(req, res, 200, { receipt: {
         commandId: isObj(b.v) && typeof b.v.id === 'string' ? b.v.id : '', type: isObj(b.v) && typeof b.v.type === 'string' ? b.v.type : '',
@@ -401,12 +419,30 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
       if (!out || !base) return json(req, res, 503, { error: 'unavailable' }), true
       return json(req, res, 200, { url: `${base.replace(/\/+$/, '')}/peer#${out.code}`, expiresAt: out.expiresAt }, { 'Cache-Control': 'no-store' }), true
     }
+    if (p === '/api/share/replace') { // joined again: their earlier place in this share ends
+      if (!only(req, res, 'POST')) return true
+      const b = await bodyOf(req, res)
+      if (!b) return true
+      if (!still()) return json(req, res, 401, { error: 'unauthorized' }), true
+      const v: Record<string, unknown> = isObj(b.v) ? b.v : {}
+      const old = typeof v.personId === 'string' ? v.personId : ''
+      // The Host header is one this server answers to (server.ts), so never another computer's address.
+      const hosts = [relay?.host.key(), publicBase && new URL(publicBase).host, req.headers.host?.toLowerCase()].filter((h): h is string => !!h)
+      const proof = replacePerson(db, clock, g, old, typeof v.proof === 'string' ? v.proof : '', hosts)
+      if (proof) peersOf()?.hub.drop(old)
+      return json(req, res, proof ? 200 : 404, proof ? { proof } : { error: 'not_found' }), true
+    }
     if (p === '/api/share/leave') {
       if (!only(req, res, 'POST')) return true
       req.resume()
       const done = leaveShare(db, clock, g.personId)
       if (done) peersOf()?.hub.drop(g.personId)
       return json(req, res, done ? 200 : 404, done ? { ok: true } : { error: 'not_found' }), true
+    }
+    if (req.method === 'POST' && GUEST_BRAIN_WRITES.has(p)) {
+      const qScope = url.searchParams.get('scope')
+      if (g.kind !== 'project' || !brainWriteAllowed(g.scopes) || (qScope !== null && qScope !== g.targetId)) return forbid()
+      return false
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') return forbid()
     if (p === '/api/state' || p === '/api/events' || p === '/api/health') return false
@@ -417,9 +453,9 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
       return json(req, res, 400, { error: 'bad_path' }), true
     }
     const [kind, id, sub] = parts
-    // The shared project's Segundo Cérebro, read only: its board, notes, search and graph; never another vault.
+    // The shared project's Segundo Cérebro: its board, notes, revisions, search, graph, attachments and proposals; never another vault.
     if (kind === 'brain' && parts.length === 2 && GUEST_BRAIN_READS.has(id ?? ''))
-      return g.kind === 'project' && url.searchParams.get('scope') === g.targetId ? false : forbid()
+      return g.kind === 'project' && url.searchParams.get('scope') === g.targetId && (id !== 'proposals' || url.searchParams.get('all') !== '1') ? false : forbid()
     const conv = !id ? undefined
       : kind === 'conversations' && parts.length <= 3 && (sub === undefined || sub === 'search' || sub === 'attachments') ? id
         : kind === 'turns' && (parts.length === 2 || (sub === 'tools' && parts.length === 4))
@@ -667,7 +703,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
     json(req, res, 200, r)
   }
 
-  function events(req: http.IncomingMessage, res: http.ServerResponse, url: URL, live?: () => boolean, pick?: (e: AnyEvent) => AnyEvent | null): void {
+  function events(req: http.IncomingMessage, res: http.ServerResponse, url: URL, live?: () => boolean, pick?: (e: AnyEvent) => AnyEvent | null, brainScope?: string | null): void {
     const { db } = engine
     const id = url.searchParams.get('conversation')
     const want = id ? new Set([`conv:${id}`, 'engine']) : null
@@ -703,7 +739,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
       if (!queued) (queued = true), setImmediate(flush)
     })
     const ping = setInterval(() => res.write(': ping\n\n'), MS.ssePing)
-    streams.set(res, { conv: id, guest: pick !== undefined })
+    streams.set(res, { conv: id, guest: pick !== undefined, brainScope: brainScope ?? null, ...(live && { live }) })
     syncVisibility()
     res.on('close', () => {
       off()
@@ -714,7 +750,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
     flush()
   }
 
-  async function routed(req: http.IncomingMessage, res: http.ServerResponse, url: URL, caller: AuthContext): Promise<boolean> {
+  async function routed(req: http.IncomingMessage, res: http.ServerResponse, url: URL, caller: AuthContext, guest: Guest | null = null): Promise<boolean> {
     const method = req.method === 'HEAD' ? 'GET' : req.method
     let m: RegExpExecArray | null = null
     const r = ROUTES.find((x) => x.method === method && (m = x.path.exec(url.pathname)))
@@ -734,11 +770,25 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
     let out: RouteOut
     try {
       const body = method === 'POST' ? await readJson(req, r.maxBody) : undefined
-      const no = method === 'POST' && caller.kind === 'token' && caller.agent ? refusedBody(engine.db, caller.agent, url.pathname, engine.kit.dirs.data, body) : null
+      let liveGuest = guest
+      if (guest && method === 'POST') {
+        // Re-check membership, scopes, query scope and body scope right before writing so revocation or downgrade stops at once.
+        liveGuest = caller.kind === 'cookie' ? guestOf(engine.db, caller.deviceId) : null
+        if (!liveGuest) return json(req, res, 401, { error: 'unauthorized' }), true
+        const qScope = url.searchParams.get('scope')
+        if (liveGuest.kind !== 'project' || !brainWriteAllowed(liveGuest.scopes)
+          || (qScope !== null && qScope !== liveGuest.targetId)
+          || !isObj(body) || body.scope !== liveGuest.targetId) {
+          return json(req, res, 403, { error: 'guest_forbidden' }), true
+        }
+      }
+      // The address again, not only the body: who the AI is answering may have been taken out while the body arrived.
+      const no = method === 'POST' && caller.kind === 'token' && caller.agent
+        ? refusedRoute(engine.db, caller.agent, method, url) ?? refusedBody(engine.db, caller.agent, url.pathname, engine.kit.dirs.data, body) : null
       if (no) return json(req, res, 403, { error: no }), true
       // What a route queues for an agent is that agent's, exactly as through /api/commands.
       const mine: ApiEngine = caller.kind === 'token' && caller.agent ? Object.create(engine, { command: { value: (cmd: unknown) => engine.command(cmd, caller) } }) : engine
-      out = await r.run({ ...engine.kit, db: engine.db, engine: mine, caller, now: () => (engine.clock ?? Date).now() }, req, url, g, body)
+      out = await r.run({ ...engine.kit, db: engine.db, engine: mine, caller, ...(liveGuest && { guest: liveGuest }), now: () => (engine.clock ?? Date).now() }, req, url, g, body)
     } catch (e) {
       if (!(e instanceof HttpError)) throw e
       out = { status: e.status, body: { error: e.code } }
@@ -880,7 +930,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
         if (guestOfAgent(engine.db, conversationId, agentId) !== null || (!adding && sharedSince(engine.db, getConv(engine.db, conversationId)?.project_id) !== null))
           return req.resume(), json(req, res, 403, { error: 'personal memory stays private: other people are in this project' })
       }
-      if (await routed(req, res, url, caller)) return
+      if (await routed(req, res, url, caller, guest)) return
       // Uploads are neither JSON nor GET: matched before both rules below.
       if (p === '/api/attachments' && req.method === 'POST') return await upload(engine.db, engine.clock ?? Date, req, res, url)
       if (p === '/api/commands') return req.method === 'POST' ? await post(req, res, caller) : json(req, res, 405, { error: 'method_not_allowed' }, { Allow: 'POST' })
@@ -919,8 +969,10 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
         if (!provider) return json(req, res, 400, { error: 'bad_provider' })
         return json(req, res, 200, await engine.signOut(provider, accountId))
       }
-      // Re-checks installed provider CLIs, versions, sign-in status, plan usage, and (if enabled) CLI updates.
+      // Re-checks installed provider CLIs, versions, sign-in status, plan usage, and (if enabled) CLI updates. usage: only the plan usage.
       if (p === '/api/providers/refresh' && req.method === 'POST') {
+        const b = (await readJson(req).catch(() => null)) as { usage?: unknown } | null
+        if (b?.usage === true) return await engine.refreshUsage?.(), json(req, res, 200, { ok: true })
         await engine.refreshProviders?.()
         await engine.kit?.updates?.check().catch(() => {})
         return json(req, res, 200, { ok: true })
@@ -931,6 +983,12 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
         if (typeof b?.agentId !== 'string' || !engine.state().agents.some((a) => a.id === b.agentId && a.provider === 'openai')) return json(req, res, 400, { error: 'bad_agent' })
         engine.setKey(b.agentId, typeof b.key === 'string' && b.key.trim() ? b.key.trim().slice(0, 1000) : null)
         return json(req, res, 200, { ok: true })
+      }
+      const checkTestMatch = /^\/api\/routines\/([^/]+)\/check-test$/.exec(p)
+      if (checkTestMatch && req.method === 'POST') {
+        req.resume()
+        const result = await engine.checkTest?.(checkTestMatch[1]!)
+        return result ? json(req, res, 200, result) : json(req, res, 404, { error: 'not_found' })
       }
       // Routine webhook test: sends a 'test' notice to the saved destination, never returns the URL.
       const notifyTestMatch = /^\/api\/routines\/([^/]+)\/notify-test$/.exec(p)
@@ -969,7 +1027,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
         const device = caller.deviceId
         const live = guest ? () => guestOf(engine.db, device) !== null
           : device ? () => !!one(engine.db, 'SELECT 1 FROM devices WHERE id = ? AND revoked_at IS NULL', device) : undefined
-        return events(req, res, url, live, guest ? (e) => guestEvent(engine.db, guest, seen, e) : undefined)
+        return events(req, res, url, live, guest ? (e) => guestEvent(engine.db, guest, seen, e) : undefined, guest?.kind === 'project' ? guest.targetId : null)
       }
       if (p === '/api/usage') {
         const days = int(url.searchParams.get('days'), 1, 366, 30)
@@ -1023,7 +1081,7 @@ export function makeApi(engine: ApiEngine, opts: ApiOpts = {}): Api {
         // A guest reads the same rows without a path of this machine (shareApi.ts guestPaths).
         const out = <T>(v: T): T => (guest ? guestPaths(db, turn.conversation_id, v) : v)
         if (!subId) return json(req, res, 200, out({ tools: toolRows(db, [id]),
-          attention: many<Attention>(db, 'SELECT * FROM attention WHERE turn_id = ? ORDER BY created_at', id).map(attentionView) }))
+          attention: many<Attention>(db, 'SELECT * FROM attention WHERE turn_id = ? ORDER BY created_at', id).map(attentionView).map((a) => (guest ? plainAsk(a) : a)) }))
         const c = one<ToolCall>(db, 'SELECT * FROM tool_calls WHERE turn_id = ? AND id = ?', id, subId)
         return c ? json(req, res, 200, out({ input: c.input, output: c.output, outputCut: c.output_cut === 1, exitCode: c.exit_code } satisfies ToolDetail))
           : json(req, res, 404, { error: 'not_found' })

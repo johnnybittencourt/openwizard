@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto'
 import type { ChildProcess } from 'node:child_process'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { BRAND } from '../../shared/brand.js'
 import { MS, OUTWARD, type QuestionView, type Caps, type Failure, type Level, type McpServer, type OpenOpts, type ProviderAdapter,
   type ProviderEvent, type ProviderSession, type ToolKind, type TurnInput } from '../model.js'
@@ -28,17 +29,25 @@ const toolPrefix = (server: string) => `${server.replace(/[^\w-]/g, '_')}_`
 
 /** The one switch that keeps a folder's .claude and .agents skills out takes the person's own with it: these bring them back. */
 const OWN_SKILLS = ['~/.claude/skills', '~/.agents/skills']
+/** What of the owner's an opencode started for a guest would still offer: their own tools, the agents that could call them, their servers. */
+type Owners = { tools: string[]; agents: string[]; mcp: string[] }
+const BUILT_IN = ['invalid', 'question', 'bash', 'read', 'glob', 'grep', 'list', 'edit', 'write', 'patch', 'multiedit', 'apply_patch', 'task', 'webfetch',
+  'websearch', 'codesearch', 'todowrite', 'todoread', 'skill', 'lsp', 'batch', 'plan_enter', 'plan_exit']
+/** The name with '?' for its last letter: a key the owner's config does not have, so it comes after all of theirs (the last match wins). */
+const deny = (tool: string) => [`${(/^(write|apply_patch)$/.test(tool) ? 'edit' : tool).slice(0, -1)}?`, 'deny']
 /** OPENCODE_CONFIG_CONTENT for a level. Questions are allowed: they reach the composer as a question (question.asked).
  *  It runs a server's tools with nobody asked unless told: below full each one asks (the app answers for its own open ones, ADR-056).
  *  Our MCP servers go in its `mcp` block (command and args as one list).
  *  ponytail: no external_directory allow rule for attachments until a recording proves the key; the approval card shows. */
-export function opencodeConfig(level: Level, mcp: readonly McpServer[] = [], lent?: true, guest?: boolean, untrusted?: boolean): string {
+export function opencodeConfig(level: Level, mcp: readonly McpServer[] = [], lent?: true, guest?: boolean, untrusted?: boolean, owners?: Owners): string {
   const permission = lent ? LENT : level === 'full' ? 'allow'
     : { ...(guest && { '*_*': 'deny' }), edit: level === 'edits' ? 'allow' : 'ask', bash: 'ask', webfetch: 'ask', external_directory: 'ask', question: 'allow',
       ...Object.fromEntries(mcp.map((m) => [`${toolPrefix(m.name)}*`, 'ask'])) }
-  return JSON.stringify({ permission, ...(untrusted && { skills: { paths: OWN_SKILLS } }), ...(mcp.length && { mcp: Object.fromEntries(mcp.map((m) => [m.name,
+  const agent = owners?.tools.length ? { agent: Object.fromEntries(owners.agents.map((a) => [a, { permission: Object.fromEntries(owners.tools.map(deny)) }])) } : {}
+  const off = Object.fromEntries((owners?.mcp ?? []).map((name) => [name, { enabled: false }]))
+  return JSON.stringify({ permission, ...agent, ...(untrusted && { skills: { paths: OWN_SKILLS } }), ...((mcp.length || owners?.mcp.length) && { mcp: Object.assign(off, Object.fromEntries(mcp.map((m) => [m.name,
     { ...(m.url ? { type: 'remote', url: m.url, headers: m.headers ?? {} }
-      : { type: 'local', command: [m.command ?? '', ...(m.args ?? [])], environment: m.env ?? {} }), enabled: true, ...(m.waitMs && { timeout: m.waitMs }) }])) }) })
+      : { type: 'local', command: [m.command ?? '', ...(m.args ?? [])], environment: m.env ?? {} }), enabled: true, ...(m.waitMs && { timeout: m.waitMs }) }]))) }) })
 }
 
 /** A session lent to another person's project denies every tool. The person's own config (whose agents' allow rules would win, with
@@ -94,14 +103,34 @@ type Server = { key: string; base: string; auth: string; proc: ChildProcess; tai
   kids: Map<string, string> /* a subagent's session -> the chat's */; refs: number; gone: boolean }
 const servers = new Map<string, Promise<Server>>()
 
+/** Asks the server what it loaded. A question that fails is asked twice more, within MS.rpc in all; what is still not answered does not hide the
+ *  rest. A tool of the owner's that took a built-in's name is listed twice. */
+async function ownersIn(base: string, auth: string, own: readonly McpServer[]): Promise<Owners> {
+  const signal = AbortSignal.timeout(MS.rpc)
+  const get = async (at: string): Promise<any> => {
+    for (let n = 1; ; n++) {
+      const r = await fetch(base + at, { headers: { authorization: auth }, signal }).catch(() => null)
+      const body = r?.ok ? await r.json().catch(() => null) : null
+      if (body || r?.status === 404 /* this version has no such question */ || n === 3 || signal.aborted) return body
+      await sleep(250 * n)
+    }
+  }
+  const [config, tools, agents] = await Promise.all([get('/config'), get('/experimental/tool/ids'), get('/agent')])
+  const ids: string[] = Array.isArray(tools) ? tools.filter((x) => typeof x === 'string') : []
+  return { tools: ids.filter((x, i) => !BUILT_IN.includes(x) || ids.indexOf(x) !== i),
+    agents: Array.isArray(agents) ? agents.flatMap((a) => (typeof a?.name === 'string' ? [a.name] : [])) : ['build', 'plan', 'general'], // the ones opencode always has
+    mcp: Object.entries<{ enabled?: boolean } | null>(config?.mcp ?? {}).filter(([k, m]) => m?.enabled !== false && !own.some((x) => x.name === k)).map(([k]) => k) }
+}
+
 async function startServer(o: OpenOpts, key: string): Promise<Server> {
+  let owners: Owners | undefined
   for (let attempt = 0; ; attempt++) {
     const port = await freePort()
     const password = randomBytes(24).toString('base64url')
     const auth = 'Basic ' + Buffer.from(`opencode:${password}`).toString('base64')
     o.secrets.add(password)
     o.secrets.add(auth.slice(6))
-    const env = { ...o.bin.env, OPENCODE_SERVER_PASSWORD: password, OPENCODE_CONFIG_CONTENT: opencodeConfig(o.level, o.mcp ?? [], o.lent, o.guest, o.untrusted),
+    const env = { ...o.bin.env, OPENCODE_SERVER_PASSWORD: password, OPENCODE_CONFIG_CONTENT: opencodeConfig(o.level, o.mcp ?? [], o.lent, o.guest, o.untrusted, owners),
       ...(o.untrusted && { OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_EXTERNAL_SKILLS: '1' }), // neither its opencode.json, its .opencode nor its .claude and .agents skills (engine/trust.ts)
       ...(o.lent && lentEnv(o.cwd, o.env)) }
     const proc = spawnCli({ ...o.bin, env }, opencodeServeArgs(port), { cwd: o.cwd, env: o.env })
@@ -120,6 +149,14 @@ async function startServer(o: OpenOpts, key: string): Promise<Server> {
       killTree(proc)
       if (got !== null && !attempt) continue
       throw failure('no_start', `opencode serve did not start on port ${port}: ${tail()}`)
+    }
+    if (o.guest && !owners) { // once more, without what is the owner's; what still shows after that asks the owner before acting
+      const found = await ownersIn(`http://127.0.0.1:${port}`, auth, o.mcp ?? [])
+      if (found.mcp.length || found.tools.length) {
+        killTree(proc)
+        owners = found
+        continue
+      }
     }
     const s: Server = { key, base: `http://127.0.0.1:${port}`, auth, proc, tail, routes: new Map(), kids: new Map(), refs: 0, gone: false }
     const ctl = new AbortController()

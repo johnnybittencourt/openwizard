@@ -7,6 +7,7 @@ import path from 'node:path'
 import pkg from '../package.json' with { type: 'json' }
 import { BRAND } from '../shared/brand.js'
 import { isLocalLoopbackHost, isPublicHost } from '../shared/routineNotify.js'
+import { writeDurable } from './durable.js'
 import { verifyPublicAddress } from './notify.js'
 import { say, sayLang } from './say.js'
 import { knownSecrets, redact } from './redact.js'
@@ -18,10 +19,14 @@ const REVOKE_TIMEOUT_MS = 5_000
 const FLOW_TTL_MS = 10 * 60_000
 const FLOW_RETENTION_MS = 30 * 60_000
 const REFRESH_MARGIN_MS = 60_000
+const REFRESH_MIN_MS = 10_000 // between two renewals, however short the service's logins are
+const DEFAULT_LIFE_MS = 3_600_000 // of a renewed login whose service did not say
 const MAX_TIMEOUT_MS = 2_147_483_647
 const MCP_PROTOCOL_VERSION = '2025-06-18'
 const OAUTH_CLIENTS_FILE = 'connector-oauth-clients.json'
-const WIN = process.platform === 'win32'
+
+/** How a service that gave us a client secret wants it back. */
+export type ClientSecret = { value: string; how: 'basic' | 'post' }
 
 export interface OAuthTokens {
   access: string
@@ -31,6 +36,7 @@ export interface OAuthTokens {
   revocationEndpoint?: string
   authorizationServer: string
   clientId: string
+  clientSecret?: ClientSecret
   resource: string
   scope?: string
 }
@@ -78,7 +84,13 @@ export interface OAuthDiscovery {
   registrationEndpoint?: string
   revocationEndpoint?: string
   scope?: string
+  /** The address the login is for, as the service names it (RFC 8707). */
+  resource: string
   refresh?: boolean
+  /** Ways the service accepts a registered app to identify itself; undefined when it does not say. */
+  clientAuth?: string[]
+  /** The person picks the permissions on the service's page; a list in the registration would lock that choice. */
+  choosesScopes?: boolean
 }
 
 interface StoredClient {
@@ -86,6 +98,8 @@ interface StoredClient {
   redirectUri: string
   registeredAt: number
   scope?: string
+  /** What the registration was given, when the service said so. */
+  granted?: string
 }
 
 interface PendingFlow {
@@ -99,6 +113,7 @@ interface PendingFlow {
   tokenEndpoint: string
   revocationEndpoint?: string
   clientId: string
+  clientSecret?: ClientSecret
   scope?: string
   createdAt: number
   expiresAt: number
@@ -136,22 +151,6 @@ export interface CreateOAuthManagerOpts {
 
 const clientsFile = (dataDir: string): string => path.join(dataDir, OAUTH_CLIENTS_FILE)
 
-function writeAtomic(file: string, content: string, mode: number): void {
-  const dir = path.dirname(file)
-  fs.mkdirSync(dir, { recursive: true })
-  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${randomUUID()}.tmp`)
-  try {
-    fs.writeFileSync(tmp, content, { encoding: 'utf8', mode })
-    if (!WIN) fs.chmodSync(tmp, mode)
-    fs.renameSync(tmp, file)
-  } catch (e) {
-    try {
-      fs.rmSync(tmp, { force: true })
-    } catch { /* best effort */ }
-    throw e
-  }
-}
-
 function readClients(dataDir: string): Record<string, StoredClient> {
   try {
     const raw: unknown = JSON.parse(fs.readFileSync(clientsFile(dataDir), 'utf8'))
@@ -170,6 +169,7 @@ function readClients(dataDir: string): Record<string, StoredClient> {
           redirectUri: entry.redirectUri,
           registeredAt: typeof entry.registeredAt === 'number' ? entry.registeredAt : 0,
           ...(typeof entry.scope === 'string' && entry.scope.trim() ? { scope: entry.scope.trim() } : {}),
+          ...(typeof entry.granted === 'string' ? { granted: entry.granted } : {}),
         }
       }
     }
@@ -180,7 +180,7 @@ function readClients(dataDir: string): Record<string, StoredClient> {
 }
 
 function writeClients(dataDir: string, clients: Record<string, StoredClient>): void {
-  writeAtomic(clientsFile(dataDir), JSON.stringify(clients), 0o600)
+  writeDurable(clientsFile(dataDir), JSON.stringify(clients), 0o600)
 }
 
 function deleteStoredClient(dataDir: string, authorizationServer: string): void {
@@ -292,6 +292,35 @@ function parseJsonSafe(text: string): unknown {
   }
 }
 
+/** A form sent as the registered app (token and revocation endpoints). */
+function postAsClient(
+  url: URL,
+  client: { clientId: string; clientSecret?: ClientSecret },
+  form: Record<string, string>,
+  opts?: { timeoutMs?: number; maxBytes?: number },
+): ReturnType<typeof fetchBounded> {
+  const s = client.clientSecret
+  return fetchBounded(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      accept: 'application/json',
+      ...(s?.how === 'basic' ? { authorization: `Basic ${Buffer.from(`${encodeURIComponent(client.clientId)}:${encodeURIComponent(s.value)}`).toString('base64')}` } : {}),
+    },
+    body: new URLSearchParams({
+      ...form,
+      ...(s?.how === 'basic' ? {} : { client_id: client.clientId }),
+      ...(s?.how === 'post' ? { client_secret: s.value } : {}),
+    }).toString(),
+  }, opts)
+}
+
+/** How long a new login lasts, in ms; some services send the number as text. */
+function lifeOf(data: Record<string, unknown>): number | undefined {
+  const n = Number(data.expires_in ?? NaN)
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 1000) : undefined
+}
+
 // --- RFC 9728 + RFC 8414 / OIDC discovery -------------------------------------------------------
 
 export function parseWwwAuthenticate(header: string | null): { resourceMetadata?: string; scope?: string } {
@@ -324,6 +353,16 @@ function extractScopes(raw: unknown): string | undefined {
   return scopes.length ? uniqueStrings(scopes).join(' ') : undefined
 }
 
+const words = (scope: string | undefined): string[] => scope?.split(/\s+/).filter(Boolean) ?? []
+
+/** Does the resource a service names cover this address? Metadata naming another place is never used. */
+function covers(named: string, mcpUrl: URL): boolean {
+  if (!URL.canParse(named)) return false
+  const u = new URL(named)
+  const dir = (p: string): string => (p.endsWith('/') ? p : `${p}/`)
+  return u.origin === mcpUrl.origin && dir(mcpUrl.pathname).startsWith(dir(u.pathname))
+}
+
 export async function discoverOAuth(
   mcpUrlRaw: string,
   security: OAuthSecurityOpts = {},
@@ -339,6 +378,7 @@ export async function discoverOAuth(
 
   // Step 1: Probe MCP URL without a token to read WWW-Authenticate Bearer resource_metadata.
   let wwwAuth: { resourceMetadata?: string; scope?: string } = {}
+  let asksForLogin = false
   try {
     const probe = await fetchBounded(mcpUrl, {
       method: 'POST',
@@ -357,6 +397,7 @@ export async function discoverOAuth(
         },
       }),
     })
+    asksForLogin = probe.status === 401
     wwwAuth = parseWwwAuthenticate(probe.headers.get('www-authenticate'))
   } catch (e) {
     if (e instanceof OAuthError && (e.code === 'unsafe_url' || e.code === 'bad_url')) throw e
@@ -381,6 +422,7 @@ export async function discoverOAuth(
 
   let authorizationServer: string | undefined
   let prmScopes: string | undefined
+  let resource = mcpUrlRaw
   for (const candidate of prmCandidates) {
     const safeUrl = await assertSafeOAuthUrl(candidate, mcpIsPublic, security)
     let res: { status: number; headers: Headers; text: string }
@@ -397,8 +439,11 @@ export async function discoverOAuth(
     if (!first) continue
     authorizationServer = first.trim()
     prmScopes = extractScopes(data.scopes_supported)
+    if (typeof data.resource === 'string' && covers(data.resource, mcpUrl)) resource = data.resource
     break
   }
+  // Older servers publish no resource metadata: their login lives at their own address.
+  if (!authorizationServer && asksForLogin) authorizationServer = mcpUrl.origin
 
   if (!authorizationServer) {
     throw new OAuthError('discovery_failed', say('say.signin.nowhere'))
@@ -465,7 +510,14 @@ export async function discoverOAuth(
       ? (await assertSafeOAuthUrl(asMeta.revocation_endpoint.trim(), mcpIsPublic, security)).toString()
       : undefined
 
-  const scope = wwwAuth.scope ?? prmScopes ?? extractScopes(asMeta.scopes_supported)
+  // The login server's own list is never asked for as a whole: it has permissions of its other products too.
+  let scope = wwwAuth.scope ?? prmScopes
+  if (scope && words(extractScopes(asMeta.scopes_supported)).includes('offline_access') && !words(scope).includes('offline_access')) {
+    scope += ' offline_access' // without it these services give a login that ends within the hour
+  }
+  const clientAuth = Array.isArray(asMeta.token_endpoint_auth_methods_supported)
+    ? asMeta.token_endpoint_auth_methods_supported.filter((x): x is string => typeof x === 'string')
+    : undefined
   const refresh = !(Array.isArray(asMeta.grant_types_supported) && !asMeta.grant_types_supported.includes('refresh_token'))
 
   return {
@@ -475,64 +527,93 @@ export async function discoverOAuth(
     ...(registrationEndpoint ? { registrationEndpoint } : {}),
     ...(revocationEndpoint ? { revocationEndpoint } : {}),
     ...(scope ? { scope } : {}),
+    resource,
     refresh,
+    ...(clientAuth ? { clientAuth } : {}),
+    ...(asMeta.client_id_metadata_document_supported === true ? { choosesScopes: true } : {}),
   }
 }
 
+/** Typeform's login page answers 403 to any link carrying 127.0.0.1, after accepting the registration (seen 2026-12-30). */
+export const returnAddress = (loginPage: string, redirectUri: string): string =>
+  new URL(loginPage).host === 'api.typeform.com' ? redirectUri.replace('//127.0.0.1:', '//localhost:') : redirectUri
+
 // --- RFC 7591 dynamic client registration -------------------------------------------------------
 
-async function ensureClientId(
+type Client = { clientId: string; clientSecret?: ClientSecret; granted?: string }
+
+async function ensureClient(
   dataDir: string,
   discovery: OAuthDiscovery,
   redirectUri: string,
   mcpIsPublic: boolean,
   now: () => number,
   security: OAuthSecurityOpts,
-): Promise<string> {
+): Promise<Client> {
   const clients = readClients(dataDir)
   const existing = clients[discovery.authorizationServer]
-  const needScopes = discovery.scope ? discovery.scope.split(/\s+/).filter(Boolean) : []
-  const haveScopes = existing?.scope ? existing.scope.split(/\s+/).filter(Boolean) : []
-  const scopeCovered = !needScopes.length || needScopes.every((w) => haveScopes.includes(w))
-  if (existing && existing.redirectUri === redirectUri && scopeCovered) {
-    return existing.clientId
-  }
-  const mergedScope = [...new Set([...haveScopes, ...needScopes])].join(' ') || undefined
+  const need = words(discovery.scope)
+  const have = words(existing?.scope)
+  const fits = discovery.choosesScopes ? !have.length : need.every((w) => have.includes(w))
+  const methods = discovery.clientAuth
+  // Without 'none' in the service's list it picks how we identify ourselves, and may answer with a secret.
+  const method = !methods || methods.includes('none') ? 'none'
+    : methods.includes('client_secret_post') && !methods.includes('client_secret_basic') ? 'client_secret_post' : undefined
+  // Where the service hands out a secret, a stored registration is one from a version that dropped it: it can never finish.
+  if (existing && existing.redirectUri === redirectUri && fits && method === 'none') return existing
   if (!discovery.registrationEndpoint) {
     throw new OAuthError('no_registration_endpoint', say('say.signin.noNewApps'))
   }
+  const merged = discovery.choosesScopes ? undefined : [...new Set([...have, ...need])].join(' ') || undefined
   const regUrl = await assertSafeOAuthUrl(discovery.registrationEndpoint, mcpIsPublic, security)
-  const res = await fetchBounded(regUrl, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      accept: 'application/json',
-    },
-    body: JSON.stringify({
-      client_name: BRAND.name,
-      redirect_uris: [redirectUri],
-      grant_types: ['authorization_code', ...(discovery.refresh !== false ? ['refresh_token'] : [])],
-      response_types: ['code'],
-      token_endpoint_auth_method: 'none',
-      ...(mergedScope ? { scope: mergedScope } : {}),
-    }),
-  })
-  if (res.status < 200 || res.status >= 300) {
-    throw new OAuthError('registration_failed', say('say.signin.refused', { status: res.status }))
+  // Some services take refresh_token without listing it, others refuse it; the same goes for a scope.
+  const grants = [['authorization_code', 'refresh_token'], ...(discovery.refresh === false ? [['authorization_code']] : [])]
+  const forms = (merged ? [merged, undefined] : [undefined]).flatMap((scope) => grants.map((grant_types) => ({ scope, grant_types })))
+  let refusal = ''
+  for (const { scope, grant_types } of forms) {
+    const res = await fetchBounded(regUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({
+        client_name: BRAND.name,
+        redirect_uris: [redirectUri],
+        grant_types,
+        response_types: ['code'],
+        ...(method ? { token_endpoint_auth_method: method } : {}),
+        ...(scope ? { scope } : {}),
+      }),
+    })
+    const data = parseJsonSafe(res.text)
+    if (res.status < 200 || res.status >= 300) {
+      const why = isObj(data) ? [data.error_description, data.message, isObj(data.errors) ? Object.values(data.errors).flat().join(' ') : undefined, data.error].find((x): x is string => typeof x === 'string' && x.trim() !== '') : undefined
+      if (res.status === 429 || res.status >= 500) throw new OAuthError('registration_failed', say('say.signin.noId'))
+      refusal = say('say.signin.refused', { status: res.status }) + (why ? ` ${redact(why).slice(0, 200)}` : '')
+      if (res.status === 400 || res.status === 422) continue
+      break
+    }
+    if (!isObj(data) || typeof data.client_id !== 'string' || !data.client_id.trim()) {
+      throw new OAuthError('registration_failed', say('say.signin.noId'))
+    }
+    const granted = typeof data.scope === 'string' ? data.scope : undefined
+    const client: Client = { clientId: data.client_id.trim(), ...(granted !== undefined ? { granted } : {}) }
+    const answered = data.token_endpoint_auth_method
+    if (typeof data.client_secret === 'string' && data.client_secret && answered !== 'none') {
+      registerSecret(data.client_secret)
+      const basic = answered === 'client_secret_basic' || (answered !== 'client_secret_post' && methods?.includes('client_secret_basic'))
+      // Kept only with the login, in the sealed file: another account of this service registers again.
+      return { ...client, clientSecret: { value: data.client_secret, how: basic ? 'basic' : 'post' } }
+    }
+    clients[discovery.authorizationServer] = {
+      clientId: client.clientId,
+      redirectUri,
+      registeredAt: now(),
+      ...(merged ? { scope: merged } : {}),
+      ...(granted !== undefined ? { granted } : {}),
+    }
+    writeClients(dataDir, clients)
+    return client
   }
-  const data = parseJsonSafe(res.text)
-  if (!isObj(data) || typeof data.client_id !== 'string' || !data.client_id.trim()) {
-    throw new OAuthError('registration_failed', say('say.signin.noId'))
-  }
-  const clientId = data.client_id.trim()
-  clients[discovery.authorizationServer] = {
-    clientId,
-    redirectUri,
-    registeredAt: now(),
-    ...(mergedScope ? { scope: mergedScope } : {}),
-  }
-  writeClients(dataDir, clients)
-  return clientId
+  throw new OAuthError('registration_failed', refusal)
 }
 
 // --- PKCE & callback page -----------------------------------------------------------------------
@@ -573,13 +654,18 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
   const failures = new Map<string, number>()
   let closed = false
 
+  /** Ends a sign-in whose page never came back. The service may have forgotten our registration, which it only
+   *  tells the person, so the next try registers again. */
+  const abandon = (flow: PendingFlow, phase: 'expired' | 'failed'): void => {
+    flow.phase = phase
+    stateToFlow.delete(flow.state)
+    deleteStoredClient(dataDir, flow.authorizationServer)
+  }
+
   const pruneFlows = (): void => {
     const t = now()
     for (const [id, flow] of flows) {
-      if (flow.phase === 'waiting' && t >= flow.expiresAt) {
-        flow.phase = 'expired'
-        stateToFlow.delete(flow.state)
-      }
+      if (flow.phase === 'waiting' && t >= flow.expiresAt) abandon(flow, 'expired')
       if (t - flow.createdAt > FLOW_RETENTION_MS && flow.phase !== 'waiting') {
         flows.delete(id)
         stateToFlow.delete(flow.state)
@@ -601,8 +687,9 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
     if (closed) return
     const tokens = store.readTokens(connectorId)
     if (!tokens?.refresh || tokens.expiresAt === undefined) return
-    const remaining = tokens.expiresAt - now() - REFRESH_MARGIN_MS
-    const delay = Math.max(1_000, Math.min(remaining, MAX_TIMEOUT_MS))
+    const left = tokens.expiresAt - now()
+    // A minute before the end; one that lives less than two is renewed halfway.
+    const delay = left <= 0 ? 1_000 : Math.min(Math.max(REFRESH_MIN_MS, left / 2, left - REFRESH_MARGIN_MS), MAX_TIMEOUT_MS)
     const handle = setTimeout(() => {
       timers.delete(connectorId)
       if (closed) return
@@ -660,23 +747,9 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
       return { ok: false, refreshed: false, needsSignIn: false, error: msg }
     }
 
-    const body = new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: tokens.refresh,
-      client_id: tokens.clientId,
-      resource: tokens.resource,
-    })
-
     let res: { status: number; headers: Headers; text: string }
     try {
-      res = await fetchBounded(tokenUrl, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/x-www-form-urlencoded',
-          accept: 'application/json',
-        },
-        body: body.toString(),
-      })
+      res = await postAsClient(tokenUrl, tokens, { grant_type: 'refresh_token', refresh_token: tokens.refresh, resource: tokens.resource })
     } catch (e) {
       // Network error: keep existing tokens intact.
       const msg = e instanceof Error ? redact(e.message) : 'network_error'
@@ -695,10 +768,11 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
       }
       const nextAccess = data.access_token
       const nextRefresh = typeof data.refresh_token === 'string' && data.refresh_token ? data.refresh_token : tokens.refresh
+      const life = lifeOf(data)
       const nextExpiresAt =
-        typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 0
-          ? now() + Math.round(data.expires_in * 1000)
-          : tokens.expiresAt
+        life !== undefined
+          ? now() + life
+          : tokens.expiresAt && now() + DEFAULT_LIFE_MS // never the old end, already past: that renewed it every second
       registerSecret(nextAccess)
       registerSecret(nextRefresh)
       store.writeTokens(connectorId, {
@@ -712,10 +786,11 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
     }
 
     const oauthErr = isObj(data) && typeof data.error === 'string' ? data.error : ''
-    if (oauthErr === 'invalid_grant' || oauthErr === 'invalid_client') {
+    const forgotten = oauthErr === 'invalid_client' || oauthErr === 'unauthorized_client'
+    if (oauthErr === 'invalid_grant' || forgotten) {
       store.clearTokens(connectorId, true)
       cancelTimer(connectorId)
-      if (oauthErr === 'invalid_client') {
+      if (forgotten) {
         deleteStoredClient(dataDir, tokens.authorizationServer)
       }
       return { ok: false, refreshed: false, needsSignIn: true, error: oauthErr }
@@ -776,23 +851,7 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
     for (const target of targets) {
       const remaining = deadline - now()
       if (remaining <= 100) break
-      const body = new URLSearchParams({
-        token: target.token,
-        token_type_hint: target.hint,
-        client_id: prev.clientId,
-      })
-      await fetchBounded(
-        revokeUrl,
-        {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/x-www-form-urlencoded',
-            accept: 'application/json',
-          },
-          body: body.toString(),
-        },
-        { timeoutMs: remaining, maxBytes: 65_536 },
-      ).catch(() => {})
+      await postAsClient(revokeUrl, prev, { token: target.token, token_type_hint: target.hint }, { timeoutMs: remaining, maxBytes: 65_536 }).catch(() => {})
     }
   }
 
@@ -802,6 +861,7 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
       for (const { id, tokens } of store.listTokenEntries()) {
         registerSecret(tokens.access)
         registerSecret(tokens.refresh)
+        registerSecret(tokens.clientSecret?.value)
         if (!tokens.refresh || tokens.expiresAt === undefined) continue
         if (tokens.expiresAt <= now() + REFRESH_MARGIN_MS) {
           void refreshIfNeeded(id).catch(() => {})
@@ -826,10 +886,14 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
       pruneFlows()
       const mcpUrl = store.getConnectorUrl(connectorId)
       if (!mcpUrl) throw new OAuthError('not_found', say('say.signin.notFound'))
-      const redirectUri = resolveRedirectUri(redirectOverride)
+      const ours = resolveRedirectUri(redirectOverride)
       const discovery = await discoverOAuth(mcpUrl, security)
+      const redirectUri = returnAddress(discovery.authorizationEndpoint, ours)
       const mcpIsPublic = isPublicHost(new URL(mcpUrl).hostname)
-      const clientId = await ensureClientId(dataDir, discovery, redirectUri, mcpIsPublic, now, security)
+      const { clientId, clientSecret, granted } = await ensureClient(dataDir, discovery, redirectUri, mcpIsPublic, now, security)
+      const { resource } = discovery
+      // A service may register fewer permissions than asked, and then refuses a login that names the others.
+      const scope = granted === undefined ? discovery.scope : words(discovery.scope).filter((w) => words(granted).includes(w)).join(' ')
 
       const { verifier, challenge } = createPkce()
       const state = randomBytes(24).toString('base64url')
@@ -843,8 +907,8 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
       authUrl.searchParams.set('code_challenge', challenge)
       authUrl.searchParams.set('code_challenge_method', 'S256')
       authUrl.searchParams.set('state', state)
-      authUrl.searchParams.set('resource', mcpUrl)
-      if (discovery.scope) authUrl.searchParams.set('scope', discovery.scope)
+      authUrl.searchParams.set('resource', resource)
+      if (scope) authUrl.searchParams.set('scope', scope)
 
       flows.set(flowId, {
         flowId,
@@ -852,12 +916,13 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
         state,
         codeVerifier: verifier,
         redirectUri,
-        resource: mcpUrl,
+        resource,
         authorizationServer: discovery.authorizationServer,
         tokenEndpoint: discovery.tokenEndpoint,
         ...(discovery.revocationEndpoint ? { revocationEndpoint: discovery.revocationEndpoint } : {}),
         clientId,
-        ...(discovery.scope ? { scope: discovery.scope } : {}),
+        ...(clientSecret ? { clientSecret } : {}),
+        ...(scope ? { scope } : {}),
         createdAt,
         expiresAt: createdAt + FLOW_TTL_MS,
         phase: 'waiting',
@@ -872,10 +937,6 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
       pruneFlows()
       const flow = flows.get(flowId)
       if (!flow) return null
-      if (flow.phase === 'waiting' && now() >= flow.expiresAt) {
-        flow.phase = 'expired'
-        stateToFlow.delete(flow.state)
-      }
       return {
         phase: flow.phase,
         ...(flow.error ? { error: flow.error } : {}),
@@ -885,9 +946,8 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
     cancelFlow(flowId: string): boolean {
       const flow = flows.get(flowId)
       if (!flow) return false
-      stateToFlow.delete(flow.state)
       if (flow.phase === 'waiting') {
-        flow.phase = 'failed'
+        abandon(flow, 'failed')
         flow.error = 'cancelled'
       }
       return true
@@ -931,7 +991,8 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
 
       if (oauthError) {
         flow.phase = 'failed'
-        flow.error = redact(oauthErrorDesc || oauthError)
+        if (oauthError !== 'access_denied') deleteStoredClient(dataDir, flow.authorizationServer)
+        flow.error = oauthError === 'access_denied' ? oauthError : say('say.signin.refusedLogin', { reason: redact(oauthErrorDesc || oauthError).slice(0, 200) })
         return {
           status: 200,
           html: callbackHtml(false, say('say.signin.notDone')),
@@ -940,7 +1001,6 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
 
       if (!code) {
         flow.phase = 'failed'
-        flow.error = 'missing_code'
         return {
           status: 400,
           html: callbackHtml(false, say('say.signin.noCode')),
@@ -957,33 +1017,23 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
 
       try {
         const tokenUrl = await assertSafeOAuthUrl(flow.tokenEndpoint, mcpIsPublic, security)
-        const body = new URLSearchParams({
+        const res = await postAsClient(tokenUrl, flow, {
           grant_type: 'authorization_code',
           code,
           redirect_uri: flow.redirectUri,
-          client_id: flow.clientId,
           code_verifier: flow.codeVerifier,
           resource: flow.resource,
-        })
-        const res = await fetchBounded(tokenUrl, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/x-www-form-urlencoded',
-            accept: 'application/json',
-          },
-          body: body.toString(),
         })
         const data = parseJsonSafe(res.text)
         if (res.status < 200 || res.status >= 300 || !isObj(data) || typeof data.access_token !== 'string' || !data.access_token) {
           const errCode = isObj(data) && typeof data.error === 'string' ? data.error : `http_${res.status}`
-          throw new OAuthError('token_exchange_failed', errCode)
+          if (errCode === 'invalid_client' || errCode === 'unauthorized_client') deleteStoredClient(dataDir, flow.authorizationServer)
+          throw new OAuthError('token_exchange_failed', say('say.signin.refusedLogin', { reason: errCode }))
         }
         const access = data.access_token
         const refresh = typeof data.refresh_token === 'string' && data.refresh_token ? data.refresh_token : undefined
-        const expiresAt =
-          typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 0
-            ? now() + Math.round(data.expires_in * 1000)
-            : undefined
+        const life = lifeOf(data)
+        const expiresAt = life === undefined ? undefined : now() + life
         registerSecret(access)
         registerSecret(refresh)
         store.writeTokens(flow.connectorId, {
@@ -994,6 +1044,7 @@ export function createOAuthManager(opts: CreateOAuthManagerOpts): OAuthManager {
           ...(flow.revocationEndpoint ? { revocationEndpoint: flow.revocationEndpoint } : {}),
           authorizationServer: flow.authorizationServer,
           clientId: flow.clientId,
+          ...(flow.clientSecret ? { clientSecret: flow.clientSecret } : {}),
           resource: flow.resource,
           ...(flow.scope ? { scope: flow.scope } : {}),
         })

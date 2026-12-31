@@ -6,6 +6,7 @@ import type { pt } from '../i18n/e2/timeline.js'
 import { countsAsUnread, type AttentionView, type MessageView, type QueueItemView, type RewindView, type ToolVerb, type ToolView,
   type TurnSummaryView, type TurnView } from '../views.js'
 import { isNeutralTool, stepLabel, toolVerb } from './tools.js'
+import { turnsAtWork } from '../threadState.js'
 
 export type TlKey = keyof typeof pt
 export const tx = (lang: Lang, k: TlKey | Key, v?: Vars): string => format(lang, k as Key, v)
@@ -13,7 +14,7 @@ export const tx = (lang: Lang, k: TlKey | Key, v?: Vars): string => format(lang,
 /** The part of the store's Conv the rows read (structural, so tests pass plain objects). */
 export type RowsIn<P extends { messageId: string; at: number }> = { messages: MessageView[]
   turns: Record<string, TurnSummaryView>; tools: Record<string, ToolView[]>; attention: Record<string, AttentionView>
-  turn: TurnView | null; unreadFrom: number | null /* null: no line */; pending: P[]
+  turn: TurnView | null; active?: TurnView[]; unreadFrom: number | null /* null: no line */; pending: P[]
   queue?: QueueItemView[] /* queued messages live in the tray, not here */; rewind?: RewindView | null }
 export type RowsOpts = { lang: Lang; openFolds: ReadonlySet<string>; now: number }
 
@@ -211,8 +212,8 @@ export function rows<P extends { messageId: string; at: number }>(c: RowsIn<P>, 
   const byN = new Map(msgs.map((m) => [m.n, m]))
   const reply = new Map<string, MessageView>()
   for (const m of msgs) if (m.author === 'agent' && m.turnId) reply.set(m.turnId, m)
-  const live = c.turn && ACTIVE.has(c.turn.state) ? c.turn.id : null
-  const ids = new Set([...Object.keys(c.turns), ...Object.keys(c.tools), ...reply.keys(), ...(live ? [live] : [])])
+  const live = new Set(turnsAtWork(c).flatMap((t) => (ACTIVE.has(t.state) ? [t.id] : [])))
+  const ids = new Set([...Object.keys(c.turns), ...Object.keys(c.tools), ...reply.keys(), ...live])
 
   // Native steers are drawn inside the turn they joined; a restart steer keeps its own bubble, with a subline.
   const steered = new Map<string, Steered>()
@@ -302,8 +303,9 @@ export function rows<P extends { messageId: string; at: number }>(c: RowsIn<P>, 
   for (const e of entries) {
     const d = new Date(e.at).toDateString()
     if (d !== day) out.push({ k: 'day', key: `d:${e.at}`, label: dayLabel(e.at, o.now, o.lang) }), (day = d), (prev = null)
-    const turnAgent = e.turn ? (reply.get(e.turn)?.agentId ?? c.turns[e.turn]?.agentId ?? (c.turn?.id === e.turn ? c.turn.agentId : '') ?? '') : ''
-    const turnProv = e.turn ? (c.turns[e.turn]?.provider ?? (c.turn?.id === e.turn ? c.turn.provider : '') ?? '') : ''
+    const working = turnsAtWork(c).find((t) => t.id === e.turn)
+    const turnAgent = e.turn ? (reply.get(e.turn)?.agentId ?? c.turns[e.turn]?.agentId ?? working?.agentId ?? '') : ''
+    const turnProv = e.turn ? (c.turns[e.turn]?.provider ?? working?.provider ?? '') : ''
     const who = e.turn ? `a:${turnAgent}:${turnProv}` : e.p ? 'person:' : e.m?.author === 'person' ? `person:${guestMessage(e.m.text)?.name ?? ''}:${e.m.authorDevice?.id ?? ''}` : ''
     const cont = !!who && !!prev && prev.who === who && e.at - prev.at < BLOCK_MS
     prev = who ? { who, at: e.at } : null
@@ -324,7 +326,7 @@ export function rows<P extends { messageId: string; at: number }>(c: RowsIn<P>, 
     else if (e.m) out.push(e.m.author === 'person'
       ? { k: 'person', key: e.m.id, m: e.m, cont, start: starts.has(e.m.id), steered: steered.get(e.m.id) ?? null }
       : notice<P>(e.m, c.rewind ?? null))
-    else out.push(turnRow(c, e.turn!, reply.get(e.turn!) ?? null, e.turn === live, e.at, cont, steers.get(e.turn!) ?? [], o))
+    else out.push(turnRow(c, e.turn!, reply.get(e.turn!) ?? null, live.has(e.turn!), e.at, cont, steers.get(e.turn!) ?? [], o))
   }
   return out
 }
@@ -332,7 +334,7 @@ export function rows<P extends { messageId: string; at: number }>(c: RowsIn<P>, 
 /** The AI a turn ran on (its own summary, else the live turn); null when unknown. */
 function turnAi<P extends { messageId: string; at: number }>(c: RowsIn<P>, id: string): (AiPick & { agent: string }) | null {
   const sum = c.turns[id]
-  const live = c.turn?.id === id ? c.turn : null
+  const live = turnsAtWork(c).find((t) => t.id === id)
   const provider = sum?.provider ?? live?.provider
   return provider ? { provider, model: sum?.model ?? live?.model ?? '', agent: sum?.agentId ?? live?.agentId ?? '' } : null
 }

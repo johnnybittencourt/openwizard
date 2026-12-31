@@ -69,7 +69,7 @@ export function UpdatePill() {
     isDownloading ? t('upd.downloading', { version, pct: u.percent })
     : isRunningProviders ? t('upd.all.running')
     : isReady ? t('upd.ready', { version })
-    : updateCount > 0 ? t('upd.all.summary', { n: updateCount })
+    : updateCount > 0 ? t(appHasUpdate ? 'upd.all.summary' : 'upd.all.summaryAi', { n: updateCount })
     : isChecking ? t('upd.checking')
     : t('upd.all.title')
 

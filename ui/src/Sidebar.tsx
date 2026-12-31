@@ -19,6 +19,7 @@ import { GoTo } from './Palette.js'
 import { useT } from './i18n.js'
 import { openPullTab } from './panelStore.js'
 import { ArchiveIcon, BackIcon, BotIcon, PencilIcon, BrainIcon, ChartIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ForwardIcon, GitBranchIcon, HomeIcon, LaptopIcon, ListFilterIcon, MoreIcon, NoProjectIcon, PinIcon, PlusIcon, ProviderMark, PullRequestIcon, RoutinesIcon, SearchIcon, SettingsIcon, SquarePenIcon, SteerIcon, UsersIcon, WizardMark } from './icons.js'
+import { PrWake } from './PrWake.js'
 import type { PanelTab } from './Panel.js'
 import { usePrefs } from './prefs.js'
 import { Resizer } from './side.js'
@@ -30,7 +31,7 @@ import { hasClientSetting, setExtra, setSetting, useExtra, useSetting } from './
 import { formatClock } from './timeFormat.js'
 import { useNow } from './ToolRows.js'
 import { effectiveSettled, effectiveSnoozed, listed } from '../../shared/threadState.js'
-import { compareConvOrder, convStatusPill, filterConvsByTitle, fallbackAfterLeave, leavesAfterPark, nextAfterPark, orderProjects, planPinOrder, planProjectMove, reorderIds, type DropTarget } from '../../shared/sidebar.js'
+import { compareConvOrder, convStatusPill, filterConvsByTitle, fallbackAfterLeave, leavesAfterPark, nextAfterPark, orderProjects, planPinOrder, planProjectMove, reorderIds, withTasks, type DropTarget } from '../../shared/sidebar.js'
 import { getTeamLeaderMember, isTeamLeader, resolveTeam, setTeamLeader, unsetTeamLeader } from '../../shared/team.js'
 import type { TeamConfig } from '../../shared/views.js'
 
@@ -758,7 +759,7 @@ export function Sidebar({
             const projectChatIds = new Set(projectChats.map((c) => c.id))
             const channels: ChannelRowData[] = []
             const botMap = new Map<string, BotGroupData>()
-            const plainWorkers = new Map<string, ConversationEntry[]>()
+            const workers = new Map<string, ConversationEntry[]>()
             const items: ProjectItem[] = []
             const visibleConvs: ConversationEntry[] = []
             for (const c of projectChats) {
@@ -777,21 +778,15 @@ export function Sidebar({
               const agent = agentsById.get(c.agentId)
               if (workerOf !== null) {
                 // Like production: a worker is never a row of its own. It nests under its parent row when that row is listed
-                // here (a plain row, or the same bot's group); otherwise (parent settled, snoozed, a channel's, elsewhere or
+                // here (a plain row, or a bot's group: whichever AI got the task); otherwise (parent settled, snoozed, a channel's, elsewhere or
                 // gone) it stays hidden and is reached from the parent's agent tree.
                 const parentCh = parentConv ? parseChannel(parentConv.channel) : null
-                const parentIsBot = !!(parentConv && parsePersona(agentsById.get(parentConv.agentId)?.persona))
                 if (!parentConv || !projectChatIds.has(workerOf) || Array.isArray(parentCh?.members) || typeof parentCh?.of === 'string') continue
-                if (parentIsBot) {
-                  if (parentConv.agentId !== c.agentId || !parsePersona(agent?.persona)) continue
-                  // falls through: the bot group below nests it under its parent chat
-                } else {
-                  visibleConvs.push(c)
-                  const list = plainWorkers.get(workerOf)
-                  if (list) list.push(c)
-                  else plainWorkers.set(workerOf, [c])
-                  continue
-                }
+                visibleConvs.push(c)
+                const list = workers.get(workerOf)
+                if (list) list.push(c)
+                else workers.set(workerOf, [c])
+                continue
               }
               const persona = parsePersona(agent?.persona)
               if (agent && persona && !agent.archived) {
@@ -813,8 +808,12 @@ export function Sidebar({
               }
             }
             for (const item of items) {
+              if (item.kind === 'bot') {
+                item.convs = withTasks(item.convs, workers)
+                for (const c of item.convs) item.sortAt = Math.max(item.sortAt, c.lastMessageAt ?? 0)
+              }
               if (item.kind !== 'conv') continue
-              const ws = plainWorkers.get(item.conv.id)
+              const ws = workers.get(item.conv.id)
               if (!ws?.length) continue
               ws.sort(compareConvOrder)
               item.workers = ws
@@ -1311,7 +1310,7 @@ function RowPrs({ convId, prs }: { convId: string; prs: ConversationPrView[] }) 
       className="row-prs"
       testid="row-prs"
       align="left"
-      width={280}
+      width={320}
       stop
       label={t('side.prs', { n: prs.length })}
       button={<><PullRequestIcon size={12} /><span>{prs.length}</span></>}
@@ -1355,6 +1354,7 @@ function RowPrsList({ convId, prs, close }: { convId: string; prs: ConversationP
           </button>
         )
       })}
+      <PrWake convId={convId} prs={prs} />
     </div>
   )
 }

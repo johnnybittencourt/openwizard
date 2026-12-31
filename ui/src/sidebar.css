@@ -1846,8 +1846,35 @@
 .pr-pop {
   display: grid;
   gap: 2px;
-  max-height: 240px;
+  max-height: 360px;
   overflow-y: auto;
+}
+/* Also in the pull request's header (PrWake.tsx). */
+.pr-wake {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: var(--space-4) var(--space-12);
+  padding: var(--space-8);
+  border-top: 1px solid var(--border);
+  text-align: left;
+}
+.pull-head .pr-wake {
+  padding: var(--space-8) 0 0;
+}
+.pr-wake-title {
+  font-size: var(--fs-13);
+  font-weight: 600;
+  color: var(--text);
+}
+.pr-wake-hint {
+  grid-column: 1 / -1;
+  font-size: var(--fs-12);
+  line-height: 1.4;
+  white-space: normal;
+}
+.pr-wake-paused {
+  color: var(--warning-text);
 }
 .pr-item {
   display: flex;

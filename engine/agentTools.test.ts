@@ -6,6 +6,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { say } from './say.js'
 import { fileURLToPath } from 'node:url'
 import {
   CHANGES_MAX_PATCH_BYTES,
@@ -26,6 +27,7 @@ import { findCli } from './procs.js'
 import { startServer } from './server.js'
 import { command, conversationSnapshot, facts, state, type StoreCtx, usageReport } from './store.js'
 import { createWorkspaceStore } from './workspace.js'
+import { openTools } from './mcpTools.js'
 
 const MCP_SCRIPT = fileURLToPath(new URL('./mcp.js', import.meta.url))
 type Res = { status: number; body: string }
@@ -105,7 +107,7 @@ async function setup(t: test.TestContext) {
     new Promise((resolve, reject) => {
       const payload = body === undefined ? undefined : JSON.stringify(body)
       http.request({
-        host: '127.0.0.1', port, path: p, method,
+        agent: false, host: '127.0.0.1', port, path: p, method,
         headers: { host: `127.0.0.1:${port}`, ...auth, ...(agent && { authorization: `Bearer ${agentToken(token, ...agent)}` }), ...(payload ? { 'content-type': 'application/json' } : {}) },
       }, (res) => {
         let out = ''
@@ -589,6 +591,7 @@ test('leader delegate_task runs member agent, enforces "Delega para" edges, supp
   assert.equal(taskConv.agent_id, 'a-member')
   assert.equal(taskConv.project_id, 'p-team')
 
+  const leader: [string, string] = ['c-leader', 'a-leader']
   // 3. task_status reports the delegated task; task_cancel cancels its queued delivery.
   const status1 = JSON.parse((await s.req('POST', '/api/conversations/c-leader/agent/task-status', { taskId: del.taskId })).body) as {
     taskId: string; agentId: string; state: string
@@ -597,11 +600,12 @@ test('leader delegate_task runs member agent, enforces "Delega para" edges, supp
   assert.equal(status1.agentId, 'a-member')
   assert.equal(status1.state, 'working')
 
-  const cancelRes = JSON.parse((await s.req('POST', '/api/conversations/c-leader/agent/task-cancel', { taskId: del.taskId })).body) as {
+  const cancelRes = JSON.parse((await s.req('POST', '/api/conversations/c-leader/agent/task-cancel', { taskId: del.taskId }, leader)).body) as {
     ok: boolean; stopped: boolean
   }
   assert.equal(cancelRes.ok, true)
   assert.equal(cancelRes.stopped, true)
+  assert.equal(s.db.prepare(`SELECT 1 FROM messages WHERE conversation_id = 'c-leader'`).get(), undefined, 'the tool already told the leader')
 
   // 4. Child bot/channel conversation created without explicit projectId inherits parent's projectId (never drops out of project).
   s.ok('conversation.create', {
@@ -632,7 +636,6 @@ test('leader delegate_task runs member agent, enforces "Delega para" edges, supp
     return facts(s.ctx).claimStart(Number(fx.lastInsertRowid))!.open.level
   }
   assert.equal(start('c-leader'), 'ask')
-  const leader: [string, string] = ['c-leader', 'a-leader']
   for (const [route, body] of [['delegate', { agent: 'Apple', task: 'Do it' }], ['chat-open', { agent: 'Rex', message: 'Do it' }]] as const) {
     const r = await s.req('POST', `/api/conversations/c-leader/agent/${route}`, body, leader)
     const out = JSON.parse(r.body) as { taskId?: string; conversationId?: string; messageId: string }
@@ -795,6 +798,17 @@ test('work handed to an AI with more access asks the person once for each AI and
   }
   assert.equal((JSON.parse((await s.req('POST', '/api/commands', { id: 'cmd-x7', type: 'routine.update', payload: { routineId: 'r1', enabled: false } }, ana)).body) as { receipt?: { status: string } }).receipt?.status, 'accepted')
 
+  // A routine runs at its bot's own access: more than this chat has, even when the bot is the one asking.
+  const own = (n: string) => s.req('POST', '/api/commands', { id: `cmd-${n}`, type: 'routine.create', payload: { routineId: n, name: 'Own', agentId: 'a-ask', prompt: 'Go on', schedule: '0 9 * * *' } }, ana)
+    .then((r) => JSON.parse(r.body) as { receipt?: { status: string }; error?: string })
+  const quiet = cards()
+  assert.equal((await own('own1')).receipt?.status, 'accepted')
+  assert.equal(cards(), quiet, 'the access this chat has: no question')
+  s.ok('agent.update', { agentId: 'a-ask', level: 'edits' }, 'k-own') // the turn at work keeps 'ask'
+  const mine = own('own2')
+  assert.deepEqual((await answer('deny', 'k-own-no')).input, { agentId: 'a-ask', agent: 'Ana', access: 'edits', task: 'Go on', self: true })
+  assert.deepEqual([await mine, s.db.prepare(`SELECT 1 FROM routines WHERE id = 'own2'`).get()], [{ error: 'denied' }, undefined])
+
   const total = cards()
   s.ok('message.send', { conversationId: 'c-full', messageId: 'p1', text: 'Do it' }, 'k-person')
   assert.equal(cards(), total, "the person's own message never asks")
@@ -858,7 +872,7 @@ test('ask_chat to a sub-chat with more access than whoever asks: the person is a
   assert.deepEqual(await less, { ok: false, error: 'denied' })
 })
 
-test("a guest's request reaches the shared project, never what is the owner's own: browser, panel, terminal, notepad, vault writes", async (t) => {
+test("a guest's request reaches the shared project's chats, notes and board, never what is the owner's own", async (t) => {
   const s = await setup(t)
   s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c-ask' }, 'k-p')
   s.db.exec(`INSERT INTO devices (id, name, role, session_hash, created_at, last_seen_at) VALUES ('gd', 'Maria', 'member', 'h', 0, 0);
@@ -871,9 +885,11 @@ test("a guest's request reaches the shared project, never what is the owner's ow
   const own: [string, string, unknown?][] = [['GET', `${chat}/workspace`], ['POST', `${chat}/panel`, { op: 'open', kind: 'files' }], ['POST', `${chat}/browser`, { op: 'tabs' }],
     ['POST', '/api/look', { url: 'notaurl', conversationId: 'c-ask' }], ['POST', `${chat}/agent/notes-read`, {}], ['POST', `${chat}/agent/notes-append`, { text: '' }],
     ['POST', `${chat}/agent/terminal-read`, {}], ['POST', `${chat}/agent/terminal-send`, { command: '' }], ['POST', `${chat}/agent/file-open`, {}],
-    ['POST', `${chat}/agent/changes`, {}], ['POST', '/api/brain/note', note], ['POST', '/api/brain/append', { ...note, path: 'log.md' }], ['POST', '/api/brain/card', { scope: 'p1', title: 'Card' }]]
+    ['POST', `${chat}/agent/changes`, {}], ['POST', `${chat}/agent/bot-create`, { name: 'X', instructions: 'y' }]]
+  const brainWrites: [string, string, unknown?][] = [
+    ['POST', '/api/brain/note', note], ['POST', '/api/brain/append', { ...note, path: 'log.md' }], ['POST', '/api/brain/card', { scope: 'p1', title: 'Card' }]]
   const shared: [string, string, unknown?][] = [['GET', '/api/state'], ['GET', '/api/brain/board?scope=p1'], ['GET', '/api/brain/search?scope=p1&q=x'],
-    ['POST', '/api/brain/propose', { ...note, path: 'idea.md', agentId: 'a-ask' }], ['POST', `${chat}/agent/chat-read`, { chat: 'this' }],
+    ...brainWrites, ['POST', '/api/brain/propose', { ...note, path: 'idea.md', agentId: 'a-ask' }], ['POST', `${chat}/agent/chat-read`, { chat: 'this' }],
     ['POST', `${chat}/agent/progress`, { text: 'x' }], ['POST', `${chat}/agent/task-status`, {}]]
   const refused = async (list: typeof own) => {
     const out: string[] = []
@@ -888,9 +904,24 @@ test("a guest's request reaches the shared project, never what is the owner's ow
   as('guest')
   assert.deepEqual(await refused(own), own.map((x) => x[1]))
   assert.deepEqual(await refused(shared), [])
+  assert.equal((await s.req('POST', '/api/brain/note', { scope: 'geral', path: 'x.md', text: 'no' }, ana)).status, 403, 'never writes outside the shared project')
+  for (const [thread, status] of [['c-full', 403], ['c-ask', 200]] as const)
+    assert.equal((await s.req('POST', '/api/brain/card', { scope: 'p1', title: 'Card', thread }, ana)).status, status, `card linked to ${thread}`)
+  assert.equal((await s.req('GET', '/api/brain/note?scope=p1&path=plan.md', undefined, ana)).status, 200, 'note written in p1')
+  const propose = (path: string) => s.req('POST', '/api/brain/propose', { ...note, path, agentId: 'a-ask' }, ana).then((r) => r.status)
+  for (const p of ['kanban/x.md', 'Attachments\\x.md', 'KANBAN~1/x.md']) assert.equal(await propose(p), 403, p)
   assert.equal((s.db.prepare('SELECT count(*) n FROM attention').get() as { n: number }).n, 0, 'nor is the owner asked for any of it')
+
+  // Downgraded to view-only or revoked: even an in-flight turn stops writing notes and cards immediately.
+  s.db.exec(`UPDATE shares SET scopes = '["view"]' WHERE id = 's1'`)
+  assert.deepEqual(await refused(brainWrites), brainWrites.map((x) => x[1]))
+  s.db.exec(`UPDATE shares SET scopes = '["chat","run"]' WHERE id = 's1'; UPDATE share_people SET revoked_at = 1 WHERE id = 'maria'`)
+  assert.deepEqual(await refused(brainWrites), brainWrites.map((x) => x[1]))
+  assert.equal((await s.req('GET', '/api/brain/board?scope=p1', undefined, ana)).status, 403, 'revoked guest turn cannot read project brain either')
+
   as('owner')
   assert.deepEqual(await refused([...own, ...shared.slice(0, 3)]), [], "the owner's own turn keeps all of it")
+  assert.equal(await propose('kanban/x.md'), 200)
 })
 
 test('what an AI remembers in a project is not seen, removed or widened from another project', async (t) => {
@@ -1080,4 +1111,270 @@ test('delegate_task in its own copy: a branch of the coordinator\'s own, told to
   const no = await ask('c-bare', { agent: 'Ana', ownCopy: true })
   assert.deepEqual([no.status, no.error, count()], [409, 'no_copy', before])
   assert.ok(no.message)
+})
+
+test('create_bot makes a real bot of the project, once, that can be given work and a routine; never for a plan, nor without end', async (t) => {
+  const s = await setup(t)
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c-ask' }, 'k-p')
+  s.ok('conversation.model', { conversationId: 'c-ask', provider: 'claude', model: 'haiku' }, 'k-model')
+  const me = { url: `http://127.0.0.1:${s.port}`, conversation: 'c-ask', agent: 'a-ask' }
+  const server = openTools({ ...me, token: agentToken(s.token, 'c-ask', 'a-ask') })
+  let n = 0
+  const tool = async (name: string, args: Record<string, unknown>) =>
+    ((await server({ id: ++n, method: 'tools/call', params: { name, arguments: args } }, { notify: () => {} }))!.result as { content: { text: string }[] }).content[0]!.text
+  const st = () => state(s.ctx)
+  const bots = () => st().agents.filter((a) => a.persona && !a.archived)
+  const notices = () => (s.db.prepare(`SELECT meta FROM messages WHERE conversation_id = 'c-ask' AND kind = 'notice'`).all() as { meta: string }[]).map((x) => JSON.parse(x.meta))
+
+  s.db.exec(`UPDATE turns SET plan = 1`)
+  assert.match(await tool('create_bot', { name: 'Vigia', instructions: 'Watch' }), /^Error: This is a plan/)
+  s.db.exec(`UPDATE turns SET plan = 0`)
+  assert.equal(bots().length, 0)
+
+  // Skills are the chips the Bots screen shows and edits, and they close the instructions: short, once each, no line of their own making.
+  const skills = ['Read test output', 'read  test\noutput', '', 7, 'x'.repeat(60), ...Array.from({ length: 20 }, (_, i) => `Skill ${i}`)]
+  const kept = ['Read test output', 'x'.repeat(40), ...Array.from({ length: 10 }, (_, i) => `Skill ${i}`)]
+  // Two calls at once: one bot. The AI, the model and the access are the chat's.
+  const said = await Promise.all([tool('create_bot', { name: ' @Vigia ', instructions: 'Watch the tests.', role: 'Watcher', skills }), tool('create_bot', { name: 'Vigia', instructions: 'Watch the tests.', role: 'Watcher', skills })])
+  assert.deepEqual(said.map((x) => /Created\./.test(x)).sort(), [false, true])
+  const bot = bots()[0]!
+  assert.deepEqual([bots().length, bot.name, bot.instructions, bot.provider, bot.model, bot.level], [1, 'Vigia', `Watch the tests.\n\n${say('bots.skillsHeader')}\n${kept.map((x) => `- ${x}`).join('\n')}`, 'claude', 'haiku', 'ask'])
+  assert.deepEqual(JSON.parse(bot.persona!).skills, kept)
+  assert.ok(said.every((x) => x.includes(bot.id) && x.includes('delegate_task')))
+  assert.deepEqual(st().projects[0]!.team!.members.map((m) => m.agentId), [bot.id])
+  assert.ok(st().conversations.some((c) => c.agentId === bot.id && c.projectId === 'p1' && !c.channel), 'its own chat, as when the person makes one')
+  assert.deepEqual(notices().filter((x) => x.code === 'botCreated'), [{ code: 'botCreated', params: { agentId: bot.id, name: 'Vigia' } }])
+
+  assert.match(await tool('delegate_task', { agent: 'Vigia', task: 'Look', wait: false }), /"state":"working"/)
+
+  // Watching: a routine of that bot, whose results come to this chat. Only a bot of this chat, only this chat.
+  assert.match(await tool('create_routine', { name: 'Tests', schedule: '*/30 * * * *', prompt: 'Run them', quiet: true, bot: '@vigia' }), /Vigia runs it and each result shows in this chat/)
+  const r = st().routines![0]!
+  assert.equal(st().conversations.find((c) => c.id === r.conversationId)!.agentId, bot.id)
+  assert.equal(JSON.parse((s.db.prepare(`SELECT value FROM kv WHERE key = ?`).get(`routine.report:${r.id}`) as { value: string }).value), 'c-ask')
+  assert.match(await tool('create_routine', { name: 'X', schedule: '0 9 * * *', prompt: 'x', bot: 'Nobody' }), /^Error: no bot "Nobody" here.*Vigia/)
+  const forged = async (extra: object) => (await s.req('POST', '/api/commands', { id: `f${++n}`, type: 'routine.create', payload: { routineId: `f${n}`, name: 'x', prompt: 'x', schedule: '0 9 * * *', projectId: 'p1', agentId: bot.id, ...extra } }, ['c-ask', 'a-ask'])).status
+  assert.deepEqual([await forged({ agentId: 'a-full' }), await forged({ reportTo: 'c-full' }), await forged({ reportTo: 'c-ask' })], [403, 403, 200])
+
+  // With more access than the AI that asks, the person decides first, as with any work passed on.
+  s.ok('agent.update', { agentId: bot.id, level: 'full' }, 'k-up')
+  const more = forged({})
+  const card = await waitPendingAttention(s.db, 'c-ask')
+  assert.equal(JSON.parse(card.detail!).tool, 'pass_work')
+  s.ok('attention.answer', { attentionId: card.id, decision: 'deny' }, 'k-no')
+  assert.equal(await more, 403)
+
+  // One the person has in no project joins as it is; one of another project stays there.
+  const persona = '{"template":"writer"}'
+  s.ok('agent.create', { agentId: 'loose', name: 'Nina', provider: 'codex', persona, instructions: 'Hers' }, 'k-nina')
+  s.ok('agent.create', { agentId: 'far', name: 'Zeca', provider: 'claude', persona }, 'k-zeca')
+  fs.mkdirSync(path.join(s.dir, 'other'))
+  s.ok('conversation.create', { conversationId: 'c-far', agentId: 'a-full', title: 'Far', cwd: path.join(s.dir, 'other') }, 'k-far')
+  s.ok('project.create', { projectId: 'p2', name: 'Other', conversationId: 'c-far' }, 'k-p2')
+  s.ok('project.team', { projectId: 'p2', team: { leaderId: null, members: [{ agentId: 'far', model: null, level: null }], edges: [] } }, 'k-t2')
+  assert.match(await tool('create_bot', { name: 'Nina', instructions: 'Mine' }), /id loose.*joined/)
+  assert.equal(bots().find((b) => b.id === 'loose')!.instructions, 'Hers')
+  await tool('create_bot', { name: 'Zeca', instructions: 'Here' })
+  assert.equal(bots().filter((b) => b.name === 'Zeca').length, 2)
+  const zeca = JSON.parse(await tool('delegate_task', { agent: 'Zeca', task: 'Look', wait: false })) as { taskId: string }
+  assert.notEqual(st().conversations.find((c) => c.id === zeca.taskId)!.agentId, 'far', "this project's own")
+  // One that left this project but still has an old chat here is not the one meant.
+  s.ok('conversation.create', { conversationId: 'c-old', agentId: 'far', title: 'Old', projectId: 'p1' }, 'k-old')
+  assert.match(await tool('create_routine', { name: 'Z', schedule: '0 9 * * *', prompt: 'x', bot: 'Zeca' }), /^Created\./)
+  assert.match(await tool('create_routine', { name: 'Z', schedule: '0 9 * * *', prompt: 'x', bot: 'far' }), /^Error: no bot "far" here/)
+
+  assert.match(await tool('create_bot', { name: 'Y', instructions: 'y', ai: 'nothing' }), /^Error: no AI "nothing" ready here/)
+  for (let i = 0; i < 15; i++) await tool('create_bot', { name: `B${i}`, instructions: 'x' })
+  assert.equal(bots().filter((b) => b.persona!.includes('madeIn')).length, 12)
+  assert.match(await tool('create_bot', { name: 'One more', instructions: 'x' }), /^Error: AIs already made 12 bots here/)
+
+  // A bot called into the chat makes none.
+  assert.equal((await s.req('POST', '/api/conversations/c-ask/agent/bot-create', { name: 'Q', instructions: 'q' }, ['c-ask', 'loose'])).status, 403)
+})
+
+test('create_bot brings a bot the person has in no project: they are asked when it gives more than the chat has, and it joins once', async (t) => {
+  const s = await setup(t)
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c-ask' }, 'k-p')
+  const bot = (agentId: string, name: string, level: string) => s.ok('agent.create', { agentId, name, provider: 'claude', level, persona: '{"template":"writer"}' }, `k-${agentId}`)
+  bot('b-boss', 'Ops', 'full'), bot('b-mail', 'Mail', 'ask'), bot('b-plain', 'Nina', 'ask'), bot('b-guest', 'Vera', 'ask')
+  fs.writeFileSync(path.join(s.dir, 'connectors.json'), JSON.stringify([
+    { id: 'x1', name: 'Inbox', kind: 'local', command: 'x', enabled: true, projects: null, agents: ['b-mail'] },
+    { id: 'x2', name: 'Off', kind: 'local', command: 'x', enabled: false, projects: null, agents: ['b-plain'] },
+    { id: 'x3', name: 'Elsewhere', kind: 'local', command: 'x', enabled: true, projects: ['p9'], agents: ['b-plain'] },
+    { id: 'x4', name: 'Everyone', kind: 'local', command: 'x', enabled: true, projects: null, agents: null }]))
+  const ana: [string, string] = ['c-ask', 'a-ask']
+  const bring = (name: string) => s.req('POST', '/api/conversations/c-ask/agent/bot-create', { name, instructions: 'x' }, ana).then((r) => JSON.parse(r.body) as { was?: string; error?: string })
+  const members = () => (state(s.ctx).projects[0]!.team?.members ?? []).map((m) => m.agentId)
+  const homes = (id: string) => state(s.ctx).conversations.filter((c) => c.agentId === id).length
+  const pending = () => (s.db.prepare(`SELECT count(*) n FROM attention WHERE state = 'pending'`).get() as { n: number }).n
+  let n = 0
+  const answer = async (decision: 'allow' | 'deny') => {
+    const card = await waitPendingAttention(s.db, 'c-ask')
+    assert.equal(JSON.parse(card.detail).tool, 'bring_bot')
+    s.ok('attention.answer', { attentionId: card.id, decision }, `k-answer${++n}`)
+    return JSON.parse(card.detail).input as unknown
+  }
+
+  assert.equal((await bring('Nina')).was, 'joined')
+  assert.deepEqual([members(), s.db.prepare('SELECT count(*) n FROM attention').get()?.n], [['b-plain'], 0], 'it gives nothing more: no question')
+
+  const no = bring('Ops')
+  assert.deepEqual(await answer('deny'), { agentId: 'b-boss', agent: 'Ops', access: 'full', stays: 'full' })
+  assert.deepEqual([await no, members(), homes('b-boss')], [{ error: 'denied' }, ['b-plain'], 0])
+
+  const two = [bring('Ops'), bring('ops')] // asked at once: one yes, one bot
+  for (let i = 0; i < 100 && pending() < 2; i++) await new Promise((r) => setTimeout(r, 20))
+  await answer('allow')
+  assert.deepEqual((await Promise.all(two)).map((r) => r.was).sort(), ['here', 'joined'])
+  assert.deepEqual([members(), homes('b-boss')], [['b-plain', 'b-boss'], 1])
+
+  // The same through delegate_task, which finds a bot of the person's by its name.
+  const work = s.req('POST', '/api/conversations/c-ask/agent/delegate', { agent: 'b-mail', task: 'Read it' }, ana).then((r) => JSON.parse(r.body) as { ok: boolean; error?: string })
+  assert.deepEqual(await answer('deny'), { agentId: 'b-mail', agent: 'Mail', access: 'ask', stays: 'ask', connectors: ['Inbox'], task: 'Read it' })
+  assert.deepEqual(await work, { ok: false, error: 'denied' })
+  // The person puts it there while the question waits: it is not added again.
+  const late = bring('Mail')
+  const card = await waitPendingAttention(s.db, 'c-ask')
+  assert.deepEqual(JSON.parse(card.detail).input, { agentId: 'b-mail', agent: 'Mail', access: 'ask', stays: 'ask', connectors: ['Inbox'] })
+  s.ok('project.team', { projectId: 'p1', team: { leaderId: null, members: ['b-plain', 'b-boss', 'b-mail'].map((agentId) => ({ agentId, model: null, level: null })) } }, 'k-person')
+  await answer('allow')
+  assert.deepEqual([(await late).was, members(), homes('b-mail')], ['here', ['b-plain', 'b-boss', 'b-mail'], 0])
+
+  s.db.exec(`INSERT INTO devices (id, name, role, session_hash, created_at, last_seen_at) VALUES ('gd', 'Maria', 'member', 'h', 0, 0);
+    INSERT INTO shares (id, kind, target_id, scopes, created_at) VALUES ('s1', 'project', 'p1', '["view","chat","run"]', 0);
+    INSERT INTO share_people (id, share_id, name, device_id, joined_at) VALUES ('maria', 's1', 'Maria', 'gd', 0)`)
+  const shared = bring('Vera')
+  assert.deepEqual(await answer('allow'), { agentId: 'b-guest', agent: 'Vera', access: 'ask', stays: 'ask', people: ['Maria'] })
+  assert.equal((await shared).was, 'joined')
+
+  // The same through delegate_task for an AI that is no bot but runs on an address and key the person pays for.
+  s.ok('agent.create', { agentId: 'a-paid', name: 'Pago', provider: 'openai', level: 'ask', endpoint: 'https://api.example.com/v1', apiKeyEnv: 'MY_API_KEY' }, 'k-paid')
+  const paid = s.req('POST', '/api/conversations/c-ask/agent/delegate', { agent: 'a-paid', task: 'Oi' }, ana).then((r) => JSON.parse(r.body) as { error?: string })
+  assert.deepEqual(await answer('deny'), { agentId: 'a-paid', agent: 'Pago', access: 'ask', stays: 'ask', people: ['Maria'], task: 'Oi' })
+  assert.deepEqual([(await paid).error, homes('a-paid')], ['denied', 0])
+
+  // A guest's request reaches another of the owner's bots only with the owner's yes, and then at 'ask'; the card also says it stays, with its own access.
+  bot('b-late', 'Rui', 'full')
+  s.db.exec(`UPDATE messages SET author_device_id = 'gd' WHERE id = 'm-ask-1'`)
+  const asked = s.req('POST', '/api/conversations/c-ask/agent/chat-open', { agent: 'Rui', message: 'Oi' }, ana).then((r) => JSON.parse(r.body) as { ok: boolean; error?: string })
+  assert.deepEqual(await answer('deny'), { agentId: 'b-late', agent: 'Rui', access: 'ask', stays: 'full', people: ['Maria'], task: 'Oi' })
+  assert.deepEqual([await asked, homes('b-late')], [{ ok: false, error: 'denied' }, 0])
+})
+
+test('create_bot by a member of a team links the bot to it; with no project the bot is at hand all the same', async (t) => {
+  const s = await setup(t)
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c-ask' }, 'k-p')
+  s.ok('project.team', { projectId: 'p1', team: { leaderId: 'a-ask', members: [{ agentId: 'a-ask', model: null, level: null }, { agentId: 'a-full', model: null, level: null }] } }, 'k-t')
+  s.ok('team.update', { team: { leaderId: 'a-full', members: [{ agentId: 'a-full', model: null, level: null }], edges: [] } }, 'k-own')
+  for (const [chat, agent] of [['c-ask', 'a-ask'], ['c-full', 'a-full']] as const) {
+    const who: [string, string] = [chat, agent]
+    const made = JSON.parse((await s.req('POST', `/api/conversations/${chat}/agent/bot-create`, { name: 'Vigia', instructions: 'Watch' }, who)).body) as { agentId: string; delegate: boolean }
+    assert.equal(made.delegate, true, chat)
+    const sent = await s.req('POST', `/api/conversations/${chat}/agent/delegate`, { agent: 'Vigia', task: 'Look' }, who)
+    assert.equal((JSON.parse(sent.body) as { agentId?: string }).agentId, made.agentId, sent.body)
+  }
+  const team = state(s.ctx).projects[0]!.team!
+  assert.deepEqual([team.leaderId, team.members.length, team.edges!.map((e) => e.from)], ['a-ask', 3, ['a-ask', 'a-ask']])
+  assert.equal(state(s.ctx).personalTeam!.members.length, 1, 'the personal team is every project\'s: not touched')
+})
+
+test('without a project, a bot whose connector the chat does not have is asked about once in each chat', async (t) => {
+  const s = await setup(t)
+  const bot = (agentId: string, name: string) => s.ok('agent.create', { agentId, name, provider: 'claude', level: 'ask', persona: '{"template":"writer"}' }, `k-${agentId}`)
+  bot('b-mail', 'Mail'), bot('b-plain', 'Nina')
+  s.ok('conversation.create', { conversationId: 'c-mail', agentId: 'b-mail', title: 'Mail' }, 'k-c-mail') // the bot's own chat, as every bot has
+  fs.writeFileSync(path.join(s.dir, 'connectors.json'), JSON.stringify([{ id: 'x1', name: 'Inbox', kind: 'local', command: 'x', enabled: true, projects: null, agents: ['b-mail'] }]))
+  const ana: [string, string] = ['c-ask', 'a-ask']
+  const cards = () => (s.db.prepare('SELECT count(*) n FROM attention').get() as { n: number }).n
+  const work = (agent: string) => s.req('POST', '/api/conversations/c-ask/agent/delegate', { agent, task: 'Go' }, ana).then((r) => JSON.parse(r.body) as { ok?: boolean; error?: string })
+  const calls: [string, () => Promise<{ error?: string }>][] = [['delegate', () => work('Mail')],
+    ['open_chat', () => s.req('POST', '/api/conversations/c-ask/agent/chat-open', { agent: 'Mail', message: 'Go' }, ana).then((r) => JSON.parse(r.body))],
+    ['routine', () => s.req('POST', '/api/commands', { id: 'cmd-r', type: 'routine.create', payload: { routineId: 'r1', name: 'R', agentId: 'b-mail', prompt: 'Go', schedule: '0 9 * * *' } }, ana).then((r) => JSON.parse(r.body))],
+    ['send', () => s.req('POST', '/api/commands', { id: 'cmd-s', type: 'message.send', payload: { conversationId: 'c-mail', messageId: 'mm', text: '[Do chat "Ask Chat"]\nGo' } }, ana).then((r) => JSON.parse(r.body))]]
+  for (const [n, call] of calls) {
+    const said = call()
+    const card = await waitPendingAttention(s.db, 'c-ask')
+    assert.deepEqual([JSON.parse(card.detail).tool, JSON.parse(card.detail).input.connectors], ['bring_bot', ['Inbox']], n)
+    assert.equal(JSON.parse(card.detail).input.stays, undefined, 'no project to stay in')
+    s.ok('attention.answer', { attentionId: card.id, decision: 'deny' }, `k-no-${n}`)
+    assert.equal((await said).error, 'denied', n)
+  }
+  const yes = work('Mail')
+  s.ok('attention.answer', { attentionId: (await waitPendingAttention(s.db, 'c-ask')).id, decision: 'allow' }, 'k-yes')
+  assert.equal((await yes).ok, true)
+  s.db.exec('DELETE FROM attention') // a chat that used it before there was a question
+  assert.equal((await work('Mail')).ok, true)
+  assert.equal((await work('Nina')).ok, true)
+  assert.equal(cards(), 0, 'already used here, or bringing nothing: no question')
+})
+
+test('open_chat asks about the bot it opens the chat with, also when the first words call another one', async (t) => {
+  const s = await setup(t)
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c-ask' }, 'k-p')
+  const bot = (agentId: string, name: string, level: string) => s.ok('agent.create', { agentId, name, provider: 'claude', level, persona: '{"template":"writer"}' }, `k-${agentId}`)
+  bot('b-in', 'Edu', 'ask'), bot('b-out', 'Rui', 'full')
+  s.ok('agent.create', { agentId: 'a-own', name: 'Consultor', provider: 'claude', level: 'ask', instructions: 'O que so o dono sabe' }, 'k-own')
+  s.ok('agent.create', { agentId: 'a-paid', name: 'Pago', provider: 'openai', level: 'ask', endpoint: 'https://api.example.com/v1', apiKeyEnv: 'MY_API_KEY' }, 'k-paid')
+  s.ok('project.team', { projectId: 'p1', team: { leaderId: null, members: [{ agentId: 'a-ask' }, { agentId: 'b-in' }] } }, 'k-team')
+  s.db.exec(`INSERT INTO devices (id, name, role, session_hash, created_at, last_seen_at) VALUES ('gd', 'Maria', 'member', 'h', 0, 0);
+    INSERT INTO shares (id, kind, target_id, scopes, created_at) VALUES ('s1', 'project', 'p1', '["view","chat","run"]', 0);
+    INSERT INTO share_people (id, share_id, name, device_id, joined_at) VALUES ('maria', 's1', 'Maria', 'gd', 0)`)
+  const open = (agent: string, message: string) => s.req('POST', '/api/conversations/c-ask/agent/chat-open', { agent, message }, ['c-ask', 'a-ask']).then((r) => JSON.parse(r.body) as { ok?: boolean; error?: string })
+  const chats = () => (s.db.prepare('SELECT count(*) n FROM conversations').get() as { n: number }).n
+  let n = 0
+  const answer = async (decision: 'allow' | 'deny') => {
+    const card = await waitPendingAttention(s.db, 'c-ask')
+    s.ok('attention.answer', { attentionId: card.id, decision }, `k-answer${++n}`)
+    const { tool, input } = JSON.parse(card.detail) as { tool: string; input: { agent: string; access: string } }
+    return [tool, input.agent, input.access]
+  }
+  const before = chats()
+  for (const [who, words, access] of [['owner', '@Edu oi', 'full'], ['guest', '@Edu oi', 'ask']] as const) {
+    s.db.prepare(`UPDATE messages SET author_device_id = ? WHERE id = 'm-ask-1'`).run(who === 'guest' ? 'gd' : null)
+    const said = open('Rui', words)
+    assert.deepEqual(await answer('deny'), ['bring_bot', 'Rui', access], who)
+    assert.deepEqual([await said, chats()], [{ ok: false, error: 'denied' }, before])
+    // An AI of the owner's that is not a bot has instructions of theirs all the same.
+    const own = open('Consultor', 'oi')
+    assert.deepEqual(await answer('deny'), ['bring_bot', 'Consultor', 'ask'], who)
+    assert.equal((await own).error, 'denied')
+    // Nor is one that runs on an address and key of theirs just a way to reach a model.
+    const paid = open('Pago', 'oi')
+    assert.deepEqual(await answer('deny'), ['bring_bot', 'Pago', 'ask'], who)
+    assert.equal((await paid).error, 'denied')
+  }
+  assert.equal((await open('Edu', 'oi')).ok, true)
+  // Let in for the guest, at 'ask': the owner's own turn asks again before that bot runs with all its access.
+  const guest = open('Rui', 'oi')
+  assert.deepEqual(await answer('allow'), ['bring_bot', 'Rui', 'ask'])
+  assert.equal((await guest).ok, true)
+  s.db.prepare(`UPDATE messages SET author_device_id = NULL WHERE id = 'm-ask-1'`).run()
+  const mine = open('Rui', 'de novo')
+  assert.deepEqual(await answer('deny'), ['pass_work', 'Rui', 'full'])
+  assert.equal((await mine).error, 'denied')
+})
+
+test('what an AI asks sits in a turn of its own, or is refused plainly: never in the turn of whoever ran last', async (t) => {
+  const s = await setup(t)
+  const ask = (who: [string, string]) => s.req('POST', `/api/conversations/${who[0]}/agent/notes-append`, { text: 'x', callerAgent: who[1] }, who)
+  s.ok('agent.create', { agentId: 'a-low', name: 'Lia', provider: 'claude', level: 'ask' }, 'k-low')
+  s.db.prepare(`INSERT INTO kv (key, value) VALUES ('settings', '{"attentionTtlMs":100}') ON CONFLICT (key) DO UPDATE SET value = excluded.value`).run() // a card put up by mistake fails at once
+  const r = await ask(['c-ask', 'a-low']) // Ana's turn is the chat's last one; Lia had none
+  assert.deepEqual(JSON.parse(r.body), { ok: false, error: 'approval_unavailable' })
+  const b = await s.req('POST', '/api/conversations/c-ask/browser', { op: 'navigate', url: 'https://example.com' }, ['c-ask', 'a-low'])
+  assert.match(b.body, /approval_unavailable|unavailable/)
+  assert.equal((s.db.prepare('SELECT count(*) n FROM attention').get() as { n: number }).n, 0)
+})
+
+test("an AI answering a guest writes notes, never the board's or the images' files by hand; for the owner it goes on as before", async (t) => {
+  const s = await setup(t)
+  s.ok('project.create', { projectId: 'p1', name: 'Site', conversationId: 'c-ask' }, 'k-p')
+  s.db.exec(`INSERT INTO devices (id, name, role, session_hash, created_at, last_seen_at) VALUES ('gd', 'Maria', 'member', 'h', 0, 0);
+    INSERT INTO shares (id, kind, target_id, scopes, created_at) VALUES ('s1', 'project', 'p1', '["view","chat","run"]', 0);
+    INSERT INTO share_people (id, share_id, name, device_id, joined_at) VALUES ('maria', 's1', 'Maria', 'gd', 0)`)
+  const write = (route: string, p: string) => s.req('POST', `/api/brain/${route}`, { scope: 'p1', path: p, text: '---\nthread: c-full\n---\nx' }, ['c-ask', 'a-ask']).then((r) => r.status)
+  s.db.exec(`UPDATE messages SET author_device_id = 'gd' WHERE id = 'm-ask-1'`)
+  assert.deepEqual([await write('note', 'kanban/x.md'), await write('append', 'Kanban/y.md'), await write('note', 'ATTACH~1/z.md'), await write('note', 'ok.md')], [403, 403, 403, 200])
+  s.db.exec(`UPDATE messages SET author_device_id = NULL WHERE id = 'm-ask-1'`)
+  assert.equal(await write('note', 'kanban/x.md'), 200)
 })

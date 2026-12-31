@@ -66,7 +66,7 @@ async function serve(te: TestEngine) {
   type Res = { status: number; headers: http.IncomingHttpHeaders; body: Buffer }
   const req = (method: string, p: string, o: { headers?: http.OutgoingHttpHeaders; body?: Buffer | string; abortAfter?: Buffer } = {}) =>
     new Promise<Res>((resolve, reject) => {
-      const r = http.request({ host: '127.0.0.1', port, path: p, method,
+      const r = http.request({ agent: false, host: '127.0.0.1', port, path: p, method,
         headers: { host: `127.0.0.1:${port}`, authorization: `Bearer ${token}`, ...o.headers } }, (res) => {
         const chunks: Buffer[] = []
         res.on('data', (c: Buffer) => chunks.push(c)).on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body: Buffer.concat(chunks) }))
@@ -1062,6 +1062,11 @@ test('plan usage of a second account stays its own: the main one keeps its numbe
       return [s.providers.find((p) => p.id === 'codex')!.limits, s.accounts![0]!.limits].map((ws) => (ws ?? []).map((w) => w.usedPercent))
     }
     assert.deepEqual(used(), [[10], [42]])
+    const at = () => [te.engine.state().providers.find((p) => p.id === 'codex')!.limitsAt, te.engine.state().accounts![0]!.limitsAt]
+    const read = at()
+    assert.ok(read[0] && read[1], 'each says when it was read')
+    await te.restart()
+    assert.deepEqual([used(), at()], [[[10], [42]], read], 'both are there at once after a restart, with their age')
     // Signed in again, maybe with another account: the reading of before is not its own.
     assert.deepEqual(await te.engine.signIn!('codex', 'work'), { ok: true })
     await until(() => !used()[1]!.length, 'the old reading goes')

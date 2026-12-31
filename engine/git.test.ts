@@ -10,12 +10,15 @@ import { nextAction } from '../shared/chat/gitaction.js'
 import { createActions } from './actions.js'
 import { HttpError, readJson, type Route, type RouteCtx, type RouteOut } from './api.js'
 import { classifyPush, fetchKey, gitRoutes, githubRepo, linesOf, okPath, gitOut, parseGitVersion, parseStatus, prCreateArgs, prForm, rootKey } from './git.js'
+import { LIMITS } from './checkpoint.js'
 import { fileIndex } from './fileIndex.js'
 import { mrUrl } from './glab.js'
 import { assertGitStateEqual, bareOrigin, commit, cpHarness, git, gitRaw, ID, rmTemp, snapshotGitState, tempRepo, trap, write } from './gitkit.js'
 import type { Bin, GitView } from './model.js'
 import { glabBin, tempDir } from './testkit.js'
 import { worktreeRoutes } from './worktree.js'
+
+LIMITS.beforeMs = LIMITS.otherMs = 60_000 // a busy machine must not turn a restore point into "skipped"; checkpoint.test.ts covers the budgets
 
 const FAKE_GH = fileURLToPath(new URL('../../engine/testbin/fake-gh.mjs', import.meta.url))
 const IDENTITY = { 'user.name': 'Test', 'user.email': 'test@example.invalid', 'commit.gpgsign': 'false' }
@@ -494,7 +497,9 @@ test('LFS is seen in any attributes source, not only the root .gitattributes', a
     async ({ repo, conv, call, view }) => {
       bareOrigin(repo)
       git(repo, 'checkout', '-q', '-b', 'feat')
-      assert.equal((await view()).lfs, true, 'a folder .gitattributes')
+      const v = await view()
+      assert.equal(v.lfs, true, 'a folder .gitattributes')
+      assert.deepEqual(nextAction(v), { action: null, reason: 'lfs' })
       assert.equal((await call('POST', `/api/conversations/${conv}/git/push`, {})).body.error, 'lfs')
       fs.rmSync(path.join(repo, 'assets', '.gitattributes'))
       commit(repo, 'no lfs rule')
@@ -502,18 +507,6 @@ test('LFS is seen in any attributes source, not only the root .gitattributes', a
       write(repo, '.git/info/attributes', 'assets/*.bin filter=lfs\n')
       assert.equal((await view()).lfs, true, 'info/attributes')
     })
-})
-
-test('push: an LFS repo is refused with its reason', async () => {
-  // A file under an LFS rule is what makes it LFS (a rule nothing matches has nothing to upload).
-  await withRepo({ files: { '.gitattributes': '*.bin filter=lfs diff=lfs merge=lfs -text\n', 'a.txt': 'a\n', 'big.bin': 'x\n' } }, async ({ repo, conv, call, view }) => {
-    bareOrigin(repo)
-    git(repo, 'checkout', '-q', '-b', 'feat')
-    const v = await view()
-    assert.equal(v.lfs, true)
-    assert.deepEqual(nextAction(v), { action: null, reason: 'lfs' })
-    assert.equal((await call('POST', `/api/conversations/${conv}/git/push`, {})).body.error, 'lfs')
-  })
 })
 
 test('behind and diverged come from the remote-tracking branch; a rejected push is classified', async () => {

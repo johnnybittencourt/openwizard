@@ -474,7 +474,7 @@ const FileBlock = memo(function FileBlock(p: BlockP) {
   const want = p.open && (seen || p.reveal !== undefined) && !binary && !f.big && !guard
 
   useEffect(() => {
-    const io = new IntersectionObserver(([e]) => e?.isIntersecting && (setSeen(true), io.disconnect()), { rootMargin: '600px 0px' })
+    const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && (setSeen(true), io.disconnect()), { rootMargin: '600px 0px' })
     io.observe(el.current!)
     return () => io.disconnect()
   }, [])

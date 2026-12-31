@@ -71,7 +71,7 @@ async function setup(t: test.TestContext) {
     new Promise((resolve, reject) => {
       const payload = body === undefined ? undefined : JSON.stringify(body)
       http.request({
-        host: '127.0.0.1', port, path: p, method,
+        agent: false, host: '127.0.0.1', port, path: p, method,
         headers: { host: `127.0.0.1:${port}`, ...auth, ...(agent && { authorization: `Bearer ${agentToken(token, ...agent)}` }), ...(payload ? { 'content-type': 'application/json' } : {}) },
       }, (res) => {
         let out = ''

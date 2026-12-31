@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { MD_MAX, parse, plainText, tableToCsv, tableToMd, type Block, type Inl, type Table } from '../shared/chat/markdown.js'
+import { MD_MAX, parse, plainText, type Block, type Inl } from '../shared/chat/markdown.js'
 
 const p = (md: string) => (parse(md)[0] as { c: Inl[] }).c
 const first = <T extends Block['t']>(md: string, t: T) => parse(md).find((b) => b.t === t) as Extract<Block, { t: T }>
@@ -56,14 +56,9 @@ test('tables: separator required, alignment, ragged rows, src kept', () => {
   assert.deepEqual(t.align, ['l', 'c', 'r'])
   assert.deepEqual(t.rows.map((r) => r.length), [3, 3])
   assert.deepEqual(t.rows[0]![2], [])
-  assert.equal(tableToMd(t), src)
+  assert.equal(t.src, src)
   assert.equal(parse('| a | b |\n| 1 | 2 |')[0]!.t, 'p', 'no separator → not a table')
   assert.equal(parse('| a | b |\n|---|\n')[0]!.t, 'p', 'separator width must match')
-})
-
-test('tableToCsv: RFC 4180 quoting and CRLF', () => {
-  const t = first('| nome | nota |\n|---|---|\n| "Zé", o | 1\\|2 |\n| **b** | `x` |', 'table') as Table
-  assert.equal(tableToCsv(t), 'nome,nota\r\n"""Zé"", o",1|2\r\nb,x')
 })
 
 test('inline: code, strong, em, del, escapes', () => {
@@ -85,8 +80,8 @@ test('links: safe protocols only; bare URLs; images as alt', () => {
   for (const bad of ['javascript:alert(1)', 'JaVaScRiPt:alert(1)', 'data:text/html,x', 'vbscript:msgbox(1)', 'tel:12345', 'file:///etc/passwd', '#topo', 'a.md?x=1'])
     assert.deepEqual(p(`[x](${bad})`), [{ t: 'link', href: null, c: [{ t: 'text', v: 'x' }] }], bad)
   // A path is never an href: it opens beside the chat (the UI maps it into the project or refuses it), preserving line info.
-  for (const [link, file] of [['/relativo', '/relativo'], ['docs/a.md', 'docs/a.md'], ['C:\\proj\\a.md#L12', 'C:\\proj\\a.md#L12'], ['src/a.ts:42', 'src/a.ts:42'], ['./b.ts', './b.ts']])
-    assert.deepEqual(p(`[x](${link})`), [{ t: 'link', href: null, c: [{ t: 'text', v: 'x' }], file }], link)
+  for (const link of ['/relativo', 'docs/a.md', 'C:\\proj\\a.md#L12', 'src/a.ts:42', './b.ts'])
+    assert.deepEqual(p(`[x](${link})`), [{ t: 'link', href: null, c: [{ t: 'text', v: 'x' }] }], link)
   assert.deepEqual(p('veja https://b.com/c. Fim'), [{ t: 'text', v: 'veja ' },
     { t: 'link', href: 'https://b.com/c', c: [{ t: 'text', v: 'https://b.com/c' }] }, { t: 'text', v: '. Fim' }])
   assert.deepEqual(p('![um gato](g.png)'), [{ t: 'img', alt: 'um gato' }])

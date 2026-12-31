@@ -69,6 +69,7 @@ export type CommandRunResult = {
   code: number | null
   timedOut: boolean
   output: string
+  stderr: boolean /* it wrote something as an error */
   truncated: boolean
 }
 export type LatestTerminalOutput = {
@@ -207,12 +208,13 @@ export function createActions(d: { db: Db; facts: Pick<Facts, 'action'>; reaper?
       const entry: ShellRun = { proc: p, command, startedAt: Date.now(), state: 'running', code: null, buf: '', timedOut: false, stopped: false }
       shells.set(conversationId, entry)
       let totalChars = 0
+      let stderr = false
       const add = (s: string) => {
         totalChars += s.length
         entry.buf = (entry.buf + s).slice(-RING)
       }
       p.stdout!.setEncoding('utf8').on('data', add)
-      p.stderr!.setEncoding('utf8').on('data', add)
+      p.stderr!.setEncoding('utf8').on('data', (s: string) => (stderr ||= s.trim() !== '', add(s)))
       p.on('error', (e) => add(`${e.message}\n`))
       return await new Promise<CommandRunResult>((resolve) => {
         let settled = false
@@ -231,6 +233,7 @@ export function createActions(d: { db: Db; facts: Pick<Facts, 'action'>; reaper?
             code,
             timedOut: entry.timedOut,
             output: redact(entry.buf),
+            stderr,
             truncated: totalChars > RING,
           })
         }

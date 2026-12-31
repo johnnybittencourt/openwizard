@@ -51,6 +51,11 @@ export const CONNECTOR_BRANDS = [
   'wordpress',
   'shopify',
   'microsoft365',
+  'datadog',
+  'make',
+  'typeform',
+  'evernote',
+  'wix',
 ] as const
 
 export type BrandId = (typeof CONNECTOR_BRANDS)[number]
@@ -74,6 +79,8 @@ export interface CatalogEntry {
   readonly connect: CatalogConnect
   readonly site?: string
   readonly privacy?: string
+  /** Something the service needs from the person or limits; shown before connecting, from conn.item.<id>.note. */
+  readonly note?: true
 }
 
 export const CONNECTOR_CATALOG: readonly CatalogEntry[] = [
@@ -119,6 +126,7 @@ export const CONNECTOR_CATALOG: readonly CatalogEntry[] = [
     connect: { kind: 'oauth', url: 'https://mcp.atlassian.com/v2/mcp' },
     site: 'https://www.atlassian.com',
     privacy: 'https://www.atlassian.com/legal/privacy-policy',
+    note: true,
   },
   {
     id: 'gitlab',
@@ -129,6 +137,7 @@ export const CONNECTOR_CATALOG: readonly CatalogEntry[] = [
     connect: { kind: 'oauth', url: 'https://gitlab.com/api/v4/mcp' },
     site: 'https://about.gitlab.com',
     privacy: 'https://about.gitlab.com/privacy/',
+    note: true,
   },
   {
     id: 'sentry',
@@ -209,6 +218,7 @@ export const CONNECTOR_CATALOG: readonly CatalogEntry[] = [
     connect: { kind: 'oauth', url: 'https://mcp.zapier.com/api/v1/connect' },
     site: 'https://zapier.com',
     privacy: 'https://zapier.com/privacy',
+    note: true,
   },
   {
     id: 'intercom',
@@ -219,6 +229,7 @@ export const CONNECTOR_CATALOG: readonly CatalogEntry[] = [
     connect: { kind: 'oauth', url: 'https://mcp.intercom.com/mcp' },
     site: 'https://www.intercom.com',
     privacy: 'https://www.intercom.com/legal/privacy',
+    note: true,
   },
   {
     id: 'miro',
@@ -249,6 +260,7 @@ export const CONNECTOR_CATALOG: readonly CatalogEntry[] = [
     connect: { kind: 'oauth', url: 'https://mcp.cloudflare.com/mcp' },
     site: 'https://www.cloudflare.com',
     privacy: 'https://www.cloudflare.com/privacypolicy/',
+    note: true,
   },
   {
     id: 'calendly',
@@ -296,6 +308,7 @@ export const CONNECTOR_CATALOG: readonly CatalogEntry[] = [
     },
     site: 'https://www.figma.com',
     privacy: 'https://www.figma.com/privacy/',
+    note: true,
   },
 
   // --- OAuth, added later (hosted MCP with dynamic registration) ------------------------------------------------------------------
@@ -358,6 +371,105 @@ export const CONNECTOR_CATALOG: readonly CatalogEntry[] = [
     connect: { kind: 'oauth', url: 'https://public-api.wordpress.com/wpcom/v2/mcp/v1' },
     site: 'https://wordpress.org',
     privacy: 'https://wordpress.org/about/privacy/',
+    note: true,
+  },
+  {
+    id: 'monday',
+    name: 'monday.com',
+    creator: 'monday.com',
+    category: 'Produtividade',
+    connect: { kind: 'oauth', url: 'https://mcp.monday.com/mcp' },
+    site: 'https://monday.com',
+    privacy: 'https://monday.com/l/privacy/privacy-policy/',
+    note: true,
+  },
+  {
+    id: 'posthog',
+    name: 'PostHog',
+    creator: 'PostHog',
+    brand: 'posthog',
+    category: 'Desenvolvimento',
+    connect: { kind: 'oauth', url: 'https://mcp.posthog.com/mcp' },
+    site: 'https://posthog.com',
+    privacy: 'https://posthog.com/privacy',
+  },
+  {
+    id: 'neon',
+    name: 'Neon',
+    creator: 'Neon',
+    category: 'Desenvolvimento',
+    connect: { kind: 'oauth', url: 'https://mcp.neon.tech/mcp' },
+    site: 'https://neon.com',
+    privacy: 'https://www.databricks.com/legal/privacynotice',
+  },
+  {
+    id: 'datadog',
+    name: 'Datadog',
+    creator: 'Datadog',
+    brand: 'datadog',
+    category: 'Desenvolvimento',
+    connect: { kind: 'oauth', url: 'https://mcp.datadoghq.com/v1/mcp' },
+    site: 'https://www.datadoghq.com',
+    privacy: 'https://www.datadoghq.com/legal/privacy/',
+    note: true,
+  },
+  {
+    id: 'make',
+    name: 'Make',
+    creator: 'Make',
+    brand: 'make',
+    category: 'Produtividade',
+    connect: { kind: 'oauth', url: 'https://mcp.make.com/v2' },
+    site: 'https://www.make.com',
+    privacy: 'https://www.make.com/privacy-notice',
+  },
+  {
+    id: 'pipedrive',
+    name: 'Pipedrive',
+    creator: 'Pipedrive',
+    category: 'Negócios',
+    connect: { kind: 'oauth', url: 'https://mcp.pipedrive.ai/mcp' },
+    site: 'https://www.pipedrive.com',
+    privacy: 'https://www.pipedrive.com/en/privacy',
+  },
+  {
+    id: 'typeform',
+    name: 'Typeform',
+    creator: 'Typeform',
+    brand: 'typeform',
+    category: 'Negócios',
+    connect: { kind: 'oauth', url: 'https://api.typeform.com/mcp' },
+    site: 'https://www.typeform.com',
+    privacy: 'https://www.typeform.com/legal/privacy-policy/',
+  },
+  {
+    id: 'evernote',
+    name: 'Evernote',
+    creator: 'Evernote',
+    brand: 'evernote',
+    category: 'Produtividade',
+    connect: { kind: 'oauth', url: 'https://mcp.evernote.com/mcp' },
+    site: 'https://evernote.com',
+    privacy: 'https://evernote.com/privacy/policy',
+  },
+  {
+    id: 'wix',
+    name: 'Wix',
+    creator: 'Wix',
+    brand: 'wix',
+    category: 'Design',
+    connect: { kind: 'oauth', url: 'https://mcp.wix.com/mcp' },
+    site: 'https://www.wix.com',
+    privacy: 'https://www.wix.com/about/privacy',
+  },
+  {
+    id: 'granola',
+    name: 'Granola',
+    creator: 'Granola',
+    category: 'Comunicação',
+    connect: { kind: 'oauth', url: 'https://mcp.granola.ai/mcp' },
+    site: 'https://www.granola.ai',
+    privacy: 'https://docs.granola.ai/help-center/policies/privacy-policy',
   },
   {
     id: 'custom',

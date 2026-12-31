@@ -9,6 +9,7 @@ import { parse, plainText } from '../../shared/chat/markdown.js'
 import { applyToolVisibility, unfoldsFor, type ToolVisibility } from '../../shared/chat/visibility.js'
 import { useSetting } from './settingsStore.js'
 import { guestMessage } from '../../shared/guestMessage.js'
+import { askKind, brainWriteAllowed } from '../../shared/share.js'
 import { clockStyle, dur, friendlyStep, fromChatMessage, hhmm, noticeVars, rows, type Row, type TurnRow } from '../../shared/chat/rows.js'
 import { resolveTurnAuthor } from '../../shared/chat/turnAuthor.js'
 import { canRetry, keep as keepEqual, RETRY_MS, type Conv, type Pending } from '../../shared/chat/reduce.js'
@@ -19,6 +20,7 @@ import { channelNode, channelPeerNodeId, isTeamLeader, memberOf, resolveTeam } f
 import { Pop, scrollTo } from './App.js'
 import { BotAvatar, parseChannel, parsePersona, type BotExpr, type BotPersona } from './BotAvatar.js'
 import { botTemplate } from './botTemplates.js'
+import { stripSkillsBlock } from '../../shared/botExport.js'
 import { loadAttachmentImage, useAttachmentPreviewState } from './Composer.js'
 import { EmptyState } from './EmptyState.js'
 import { FileChip } from './FileChip.js'
@@ -34,7 +36,7 @@ import { usePrefs } from './prefs.js'
 import { errorKey, name, useTime } from './status.js'
 import { PlanCard } from './PlanCard.js'
 import { forkFrom, RewindDialog } from './RewindDialog.js'
-import { effectiveSettled } from '../../shared/threadState.js'
+import { effectiveSettled, turnsAtWork } from '../../shared/threadState.js'
 import { ago } from './Sidebar.js'
 import { appNow, compact, copyText, deleteMessage, dismiss, downloadAttachment, edit, failed, loadOlder, markRead, openChanges, openTurn,
   PROVIDER_NAMES, resend, retry, send, settleConversation, stop, toast, undoRewind, useConv, useConvMeta, useEngineState, useStore } from './store.js'
@@ -195,6 +197,7 @@ function List({ convId }: { convId: string }) {
   const col = useRef<HTMLDivElement>(null)
   const bottom = useRef(true)
   const lastTop = useRef(0)
+  const lastBox = useRef(0) // the height it was seen at: a taller one also moves the scroll up, with nobody scrolling
   const sends = useRef(0)
   const heldOpen = useRef<string | null>(null) // the running turn kept open because the person reads higher up
   // The newest rows paint first; the ones above join a few per frame. How many are still out: counted from the top, so a row
@@ -219,11 +222,17 @@ function List({ convId }: { convId: string }) {
 
   const scrollBy = (by: number) => {
     const el = sc.current
-    if (el && by) (el.scrollTop += by), (lastTop.current = el.scrollTop)
+    if (el && by) (el.scrollTop += by), (lastTop.current = el.scrollTop), (lastBox.current = el.clientHeight)
   }
   // Follows from the call on: text written before the scroll event lands would leave it short of the end, read as not following.
   const end = () => (bottom.current = true, scrollBy(sc.current?.scrollHeight ?? 0))
   const fromEnd = () => { const el = sc.current!; return el.scrollHeight - el.scrollTop - el.clientHeight }
+  /** Text can land before the scroll event of a person who went up: they stay where they went. */
+  const following = () => {
+    const el = sc.current!
+    if (el.clientHeight === lastBox.current) bottom.current &&= follow({ was: true, top: el.scrollTop, lastTop: lastTop.current, dist: fromEnd(), live: true })
+    return bottom.current
+  }
   const near = (b: boolean) => (setAtBottom(b), setAwayFrom(b ? null : (a) => a ?? maxN))
   useLayoutEffect(() => {
     const el = sc.current
@@ -231,7 +240,7 @@ function List({ convId }: { convId: string }) {
     const sent = conv?.pending.length ?? 0
     if (sent > sends.current && atBottom) bottom.current = true // the person's own message, sent from near the end, is followed
     sends.current = sent
-    if (bottom.current) end()
+    if (following()) end()
     else {
       if (top.current?.el.isConnected) scrollBy(rowsAbove(top.current.el) - top.current.y)
       if (fromEnd() > 80) near(false) // what is being written below went out of sight
@@ -248,7 +257,7 @@ function List({ convId }: { convId: string }) {
   }, [above])
   useEffect(() => {
     if (!col.current) return
-    const ro = new ResizeObserver(() => bottom.current && end())
+    const ro = new ResizeObserver(() => following() && end())
     ro.observe(col.current)
     return () => ro.disconnect()
   }, [])
@@ -264,6 +273,7 @@ function List({ convId }: { convId: string }) {
     const turn = conv?.turn?.id
     bottom.current = follow({ was: bottom.current, top: el.scrollTop, lastTop: lastTop.current, dist, live: !!turn })
     lastTop.current = el.scrollTop
+    lastBox.current = el.clientHeight
     // Reading higher up when the turn ends must not fold the text away; back at the end, it folds as always.
     if (turn && !bottom.current && !folds.has(turn)) (heldOpen.current = turn), reveal(convId, [turn])
     else if (turn && bottom.current && heldOpen.current === turn) (heldOpen.current = null), toggleFold(convId, turn)
@@ -408,7 +418,7 @@ function BotIntro({ convId, agent, persona, hat = false }: { convId: string; age
   const t = useT()
   const tpl = botTemplate(t, persona.template)
   const role = persona.role || tpl?.role || t('bots.defaultRole')
-  const desc = persona.description || agent.instructions
+  const desc = persona.description || stripSkillsBlock(agent.instructions)
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)
@@ -423,6 +433,7 @@ function BotIntro({ convId, agent, persona, hat = false }: { convId: string; age
         <span className="bot-intro-role">{role}</span>
       </div>
       {desc && <p className="bot-intro-desc">{desc}</p>}
+      {persona.skills.length > 0 && <p className="bot-intro-desc" data-testid="bot-intro-skills">{t('bots.skillsHeader')} {persona.skills.join(', ')}</p>}
       {suggestions.length > 0 && (
         <div className="bot-intro-chips" role="group" aria-label={t('bots.suggestions')}>
           {suggestions.map((prompt) => (
@@ -569,10 +580,10 @@ function CompactNotice({ code, p, convId }: { code: string; p: Record<string, st
   )
 }
 
-/** In the previous app an agent or the app wrote this where the person writes: said as such, whole, never as the person's words. */
+/** Written where the person writes by an agent or the previous app, or by this one (news of a pull request): said as such, whole, never as the person's words. */
 function Imported({ m, p }: { m: MessageView; p: Record<string, string | number> }) {
   const t = useT()
-  const who = p.from === 'routine' ? t('tl.fromRoutine') : p.chat ? t('tl.fromChat', { chat: p.chat }) : t(p.from === 'chat' ? 'tl.fromOther' : 'tl.fromApp')
+  const who = p.pr ? t('prs.wake.from', { pr: p.pr }) : p.from === 'routine' ? t('tl.fromRoutine') : p.chat ? t('tl.fromChat', { chat: p.chat }) : t(p.from === 'chat' ? 'tl.fromOther' : 'tl.fromApp')
   return (
     <details className="tl-imported" data-testid="msg-imported" open={m.text.length <= 600}>
       <summary className="tl-from">{who}</summary>
@@ -582,13 +593,25 @@ function Imported({ m, p }: { m: MessageView; p: Record<string, string | number>
   )
 }
 
+/** A bot that joined: its name opens it. Once deleted, only the words stay. */
+function BotNotice({ code, p }: { code: 'botCreated' | 'botAdded'; p: Record<string, string | number> }) {
+  const t = useT()
+  const s = useEngineState()
+  const bot = s?.agents.find((a) => a.id === p.agentId && !a.archived)
+  const home = bot && s!.conversations.filter((c) => !c.archived && c.agentId === bot.id && !c.channel && !s!.routines?.some((r) => r.conversationId === c.id))
+    .sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0))[0]
+  const [before, after] = t(`notice.${code}`, { name: '\n' }).split('\n')
+  return <p className="tl-notice" data-testid="bot-notice">{before}{bot ? <a className="link-btn" href={home ? `#/c/${encodeURIComponent(home.id)}` : `#/bots/ver/${encodeURIComponent(bot.id)}`}>{bot.name}</a> : p.name}{after}</p>
+}
+
 function Notice({ m, convId }: { m: MessageView; convId: string }) {
   const t = useT()
   const time = useTime()
   const { lang } = usePrefs()
   const meta = m.meta as { code?: string; params?: Record<string, string | number> }
-  if (meta.code === 'imported') return <Imported m={m} p={meta.params ?? {}} />
+  if (meta.code === 'imported' || meta.code === 'prWake') return <Imported m={m} p={meta.params ?? {}} />
   if (meta.code?.startsWith('compact')) return <CompactNotice code={meta.code} p={meta.params ?? {}} convId={convId} />
+  if ((meta.code === 'botCreated' || meta.code === 'botAdded') && meta.params?.agentId) return <BotNotice code={meta.code} p={meta.params} />
   const k = meta.code === 'background' && !meta.params?.what ? 'notice.backgroundEnded' : `notice.${meta.code}`
   return <p className="tl-notice">{m.kind === 'continue' ? t('tl.continued') : k in ptBR ? t(k as Key, noticeVars(lang, meta.params ?? {}, name, time)) : m.text}</p>
 }
@@ -760,8 +783,10 @@ function MentionText({ text, bots, convId, cwd }: { text: string; bots: readonly
   )
 }
 
-function PendingState({ p, x }: { p: Pending; x: Ctx }) {
+function PendingState({ p: sent, x }: { p: Pending; x: Ctx }) {
   const t = useT()
+  const dismissed = useStore((app) => !!app.state?.sharing?.dismissed?.includes(sent.messageId))
+  const p = dismissed ? { ...sent, error: 'guest_dismissed' } : sent
   const guest = useStore((app) => !!app.state?.caller?.guest)
   const now = useNow(500, p.state === 'sending' && Date.now() - p.at < 1500)
   const late = now - p.at > RETRY_MS
@@ -776,7 +801,7 @@ function PendingState({ p, x }: { p: Pending; x: Ctx }) {
       </p>
     )
   }
-  const can = canRetry(p, now)
+  const can = canRetry(p, now) && p.error !== 'guest_dismissed' // the same message would only be refused again
   return (
     <p className="tl-state" data-testid="send-state" data-bad={p.state === 'failed' || undefined} data-warn={p.state === 'unconfirmed' || undefined} aria-live="polite">
       {p.state === 'failed' ? <><AlertIcon size={14} /> {t('tl.failed', { reason: t(errorKey(p.error ?? '')) })}</> : t('tl.unconfirmed')}
@@ -815,7 +840,7 @@ function Turn({ r, x }: { r: TurnRow; x: Ctx }) {
   // Only this turn's part of the conversation: a change anywhere else leaves the row alone.
   const asks = useStore((app) => Object.values(app.convs[x.convId]?.attention ?? {}).filter((a) => a.turnId === r.id && a.state === 'pending'))
   const tools = useStore((app) => app.convs[x.convId]?.tools[r.id]) ?? []
-  const turn = useStore((app) => (app.convs[x.convId]?.turn?.id === r.id ? app.convs[x.convId]!.turn : null))
+  const turn = useStore((app) => (app.convs[x.convId] && turnsAtWork(app.convs[x.convId]!).find((v) => v.id === r.id)) ?? null)
   const guest = useStore((app) => !!app.state?.caller?.guest)
   const compaction = r.sum?.kind === 'compact'
   const again = () => {
@@ -826,7 +851,7 @@ function Turn({ r, x }: { r: TurnRow; x: Ctx }) {
   useSlowRetry(r, again)
   const failedQ = x.queue.find((q) => q.turnId === r.id && q.state === 'failed')
   // A question with structured choices waits for an answer in the composer; anything else is an approval card.
-  const waiting = asks.some((a) => a.kind !== 'question' || !a.questions?.length) ? 'approval' : asks.length ? 'answer' : null
+  const waiting = asks.some((a) => a.kind !== 'question' || !a.questions?.length || (guest && askKind(a) === 'approval')) ? 'approval' : asks.length ? 'answer' : null
   const done = r.m && !r.active && r.m.status !== 'streaming'
   const copyPath = (p: string) => copyText(p, 'common.pathCopied')
   const isActive = r.active && turn?.id === r.id
@@ -919,6 +944,8 @@ const agentSend = (x: Ctx, m: MessageView) =>
 function Actions({ m, mine, start, x }: { m: MessageView; mine?: boolean; start?: boolean; x: Ctx }) {
   const t = useT()
   const { lang, resolvedMotion } = usePrefs()
+  const guest = useStore((app) => app.state?.caller?.guest ?? null)
+  const canBrainWrite = !guest || brainWriteAllowed(guest.scopes)
   const reading = useReading()
   const [copied, setCopied] = useState(false)
   const [gone, setGone] = useState(false)
@@ -967,7 +994,7 @@ function Actions({ m, mine, start, x }: { m: MessageView; mine?: boolean; start?
       {!mine && !busy && m.text.trim() && btn('msg-read', t(isReading ? 'tl.stopReading' : 'tl.readAloud'),
         isReading ? <SpeakerOffIcon size={16} /> : <SpeakerIcon size={16} />, read, { ...(isReading && { active: 'reading' }) })}
       {mine && start && btn('msg-rewind', t('rew.action'), <RotateCcwIcon size={16} />, () => x.onRewind(m), later(x.wait.rewind))}
-      {!busy && m.text.trim() && btn('msg-brain', t('brain.saveTo'), <BrainIcon size={16} />, () => void once('to-brain', toBrain))}
+      {!busy && canBrainWrite && m.text.trim() && btn('msg-brain', t('brain.saveTo'), <BrainIcon size={16} />, () => void once('to-brain', toBrain))}
       {!mine && !busy && btn('msg-fork', t('fork.action'), <GitForkIcon size={16} />, () => void forkFrom(x.convId, m.id), later(x.wait.fork))}
       {btn('msg-delete', t('tl.delete'), <TrashIcon size={16} />, del, { off: busy })}
       {when}

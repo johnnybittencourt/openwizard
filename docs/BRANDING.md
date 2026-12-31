@@ -10,12 +10,13 @@ A marca é escrita **OpenWizard** (O e W maiúsculos); o identificador técnico 
 | `name` | nome exibido: título da página e da janela, mensagens |
 | `description` | descrição curta do produto |
 | `envPrefix` | prefixo das variáveis de ambiente (`OPENWIZARD_HOME`, `OPENWIZARD_PORT`, `OPENWIZARD_FAKE_RECORDING`…) |
-| `cli` | nome do comando, quando a CLI voltar |
+| `cli` | nome do comando no terminal (`openwizard serve`, `openwizard pair`) |
 | `appId` | AppUserModelID do Windows |
-| `dataDir` | nome da pasta de dados dentro da pasta de apps do sistema (`openwizard-next` durante a reescrita, para não misturar com o app atual) |
+| `dataDir` | nome da pasta de dados dentro da pasta de apps do sistema (`openwizard-next`, nome que ficou da reescrita: mudar faria o app procurar os dados em outro lugar) |
 | `port` / `devPort` | motor local (4420) / servidor de dev do Vite (5290) |
 | `homepage` | https://openwizard.site |
 | `icon` | SVG do ícone (`ui/public/icon.svg`) |
+| `releases` | dono e nome do repositório público no GitHub, onde saem as versões |
 
 `shared/brand.ts` exporta o JSON tipado como `BRAND`. O motor e a interface importam `BRAND`; `vite.config.ts` troca `%BRAND_NAME%` no `ui/index.html` e usa as portas; o desktop lê `shared/brand.json` com `require`.
 

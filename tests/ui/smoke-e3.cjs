@@ -21,14 +21,7 @@ const root = path.join(__dirname, '..', '..')
 const OUT = path.resolve(process.env.OPENWIZARD_UI_OUT || path.join(os.tmpdir(), 'openwizard-ui-e3'))
 
 if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE) {
-  const env = { ...process.env, OO_SMOKE_NODE: process.versions.electron ? process.env.OO_SMOKE_NODE ?? 'node' : process.execPath }
-  delete env.ELECTRON_RUN_AS_NODE
-  const child = spawn(require('electron'), [__filename], { env, stdio: 'inherit' })
-  child.on('exit', (code, signal) => {
-    if (code) console.error(`[ui] a janela terminou com o código ${code} (0x${(code >>> 0).toString(16)})`)
-    if (signal) console.error(`[ui] a janela foi encerrada: ${signal}`)
-    process.exit(code ?? 1)
-  })
+  require('./launch.cjs').launch(__filename, OUT, 'report-e3.json')
   return
 }
 
@@ -47,8 +40,13 @@ const RECS = path.join(root, 'engine', 'providers', 'recordings')
 const INLOG = path.join(BIN, 'inlog.jsonl')
 const W = 1440
 const H = 900
+const SEEDS = ['mudancas-carregando', 'worktree-rascunho']
 const NEEDS = { 'git-chip-commit-push': ['mudancas-carregando', 'worktree-rascunho'] } // steps whose conversations it opens
 const ONLY = process.env.OPENWIZARD_UI_ONLY?.split(',').flatMap((s) => [...(NEEDS[s] ?? []), s])
+// OPENWIZARD_UI_PART=1 or 2 (CI) runs the steps before SECOND_HALF, or from it on after the ones whose conversations it opens.
+const PART = Number(process.env.OPENWIZARD_UI_PART) || 0
+const SECOND_HALF = 'ferramentas-agrupadas'
+let half = 1
 const MOD = process.platform === 'darwin' ? 'meta' : 'control'
 const PATHKEY = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'
 
@@ -97,10 +95,15 @@ function writeShims() {
   const version = JSON.parse(fs.readFileSync(path.join(RECS, 'claude-turn.jsonl'), 'utf8').split('\n')[0]).cliVersion
   const fake = path.join(root, 'dist', 'engine', 'providers', 'fake-cli.js')
   fs.writeFileSync(path.join(BIN, 'fake-claude.js'), `// Smoke shim: answers --version; else takes the next line of ./scenario ("<recording> [speed] [KNOB=v]... [FS=<ops.json>]",
-// the last line stays) and replays it. FS ops [{at, write: {rel: base64}, rm: [rel]}] change the cwd right after output line <at>.
+// the last line stays) and replays it. HOLD=n: from output line n on, nothing comes out until the file ./go exists (letGo()).
+// FS ops [{at, write: {rel: base64}, rm: [rel]}] change the cwd right after output line <at>.
 const fs = require('fs'), path = require('path'), readline = require('readline'), { spawn } = require('child_process')
 const argv = process.argv.slice(2)
 if (argv.includes('--version')) { console.log(${JSON.stringify(version)} + ' (Claude Code)'); process.exit(0) }
+if (argv.includes('--strict-mcp-config') && !argv.includes('--resume') && !argv.includes('--session-id')) { // the plan usage being read: not a turn, so it takes no scenario line
+  Object.assign(process.env, { FAKE_USAGE_MODE: 'unavailable', FAKE_USAGE_MODELS: '[]' })
+  return void import(${JSON.stringify(require('node:url').pathToFileURL(path.join(root, 'engine', 'testbin', 'fake-claude-usage.mjs')).href)})
+}
 const sf = path.join(__dirname, 'scenario')
 const lines = fs.readFileSync(sf, 'utf8').split('\\n').map((s) => s.trim()).filter(Boolean)
 if (lines.length > 1) fs.writeFileSync(sf, lines.slice(1).join('\\n'))
@@ -108,7 +111,8 @@ const [rec, ...rest] = lines[0].split(/\\s+/)
 const knobs = Object.fromEntries(rest.filter((x) => /^[A-Z_]+=/.test(x)).map((x) => [x.slice(0, x.indexOf('=')), x.slice(x.indexOf('=') + 1)]))
 const speed = rest.find((x) => /^[\\d.]+$/.test(x))
 const ops = knobs.FS ? JSON.parse(fs.readFileSync(knobs.FS, 'utf8')) : []
-delete knobs.FS
+const hold = Number(knobs.HOLD) || Infinity
+delete knobs.FS, delete knobs.HOLD
 const file = path.isAbsolute(rec) ? rec : path.join(${JSON.stringify(RECS)}, rec + '.jsonl')
 const once = JSON.stringify(process.cwd()).slice(1, -1)
 const text = fs.readFileSync(file, 'utf8').split('<cwd>').join(JSON.stringify(once).slice(1, -1))
@@ -120,17 +124,27 @@ const env = { ...process.env, [P + 'RECORDING']: out, [P + 'INLOG']: path.join(_
   ...Object.fromEntries(Object.entries(knobs).map(([k, v]) => [P + k, v])) }
 const c = spawn(process.execPath, [${JSON.stringify(fake)}, ...argv.map((a) => (a === '--resume' || a === '--session-id' ? flag : a))], { stdio: ['inherit', 'pipe', 'inherit'], env })
 let n = 0, code = null, closed = false, exited = false
+const held = []
 const apply = (op) => {
   for (const [rel, b64] of Object.entries(op.write ?? {})) fs.mkdirSync(path.dirname(path.join(process.cwd(), rel)), { recursive: true }), fs.writeFileSync(path.join(process.cwd(), rel), Buffer.from(b64, 'base64'))
   for (const rel of op.rm ?? []) fs.rmSync(path.join(process.cwd(), rel), { force: true })
 }
 const done = () => {
-  if (exited || code === null || !closed) return
+  if (exited || code === null || !closed || held.length) return
   exited = true
   if (c.pid) fs.appendFileSync(path.join(__dirname, 'inlog.jsonl'), JSON.stringify({ pid: c.pid, at: Date.now(), kind: 'reaped', code }) + '\\n')
   process.stdout.write('', () => process.exit(code))
 }
-readline.createInterface({ input: c.stdout }).on('line', (l) => { process.stdout.write(l + '\\n'); n++; for (const op of ops) if (op.at === n) apply(op) }).on('close', () => ((closed = true), done()))
+let wait = null
+const pass = () => {
+  while (held.length && (n + 1 < hold || fs.existsSync(path.join(__dirname, 'go')))) { process.stdout.write(held.shift() + '\\n'); n++; for (const op of ops) if (op.at === n) apply(op) }
+  if (held.length) wait ??= setInterval(pass, 50)
+  else clearInterval(wait), (wait = null), done()
+}
+readline.createInterface({ input: c.stdout }).on('line', (l) => {
+  if (l.includes('"rate_limits_available"')) return void process.stdout.write(l + '\\n') // the plan usage, asked beside the turn: HOLD and FS count the recording's lines
+  held.push(l); pass()
+}).on('close', () => ((closed = true), done()))
 c.on('exit', (x) => ((code = x ?? 1), done()))
 `)
   fs.writeFileSync(path.join(BIN, 'fake-gh.js'), `process.env[${JSON.stringify(brand.envPrefix + '_FAKE_GH_DIR')}] = ${JSON.stringify(GH)}
@@ -152,7 +166,12 @@ process.exit(0)
   scenario('claude-turn')
 }
 /** The recordings the next spawns replay, in order (the last one repeats). */
-const scenario = (...lines) => fs.writeFileSync(path.join(BIN, 'scenario'), lines.join('\n'))
+const scenario = (...lines) => (fs.rmSync(path.join(BIN, 'go'), { force: true }), fs.writeFileSync(path.join(BIN, 'scenario'), lines.join('\n')))
+/** Lets go of what HOLD=n keeps. */
+const letGo = () => fs.writeFileSync(path.join(BIN, 'go'), '')
+/** The engine's waits from here on (engine-waits.mjs), over the tour's own; none = back to those. */
+const waits = (ms = {}) => fs.writeFileSync(path.join(HOME, 'waits.json'), JSON.stringify({ prSync: 3000, ...ms }))
+const DEAF = { stopGrace: 1000 } // a stalled fake never answers a stop: it is killed after this instead of 10 s
 let opsN = 0
 /** FS ops for a scenario line: files written into the conversation folder right after output line `at`. */
 const fsOps = (at, write, rm = []) => {
@@ -203,7 +222,7 @@ async function seed() {
   const { openDb } = await import(url('engine/db.js'))
   const db = openDb(path.join(HOME, 'engine.db'))
   db.prepare(`INSERT OR REPLACE INTO kv (key, value) VALUES ('settings', ?)`).run(
-    JSON.stringify({ continueCutTurns: false, idleCloseMs: 1500, attentionTtlMs: 600000, handoffBudget: 16000, lang: 'pt-BR', prefs: { enableProviderUpdateChecks: false } }))
+    JSON.stringify({ continueCutTurns: false, idleCloseMs: 300, attentionTtlMs: 600000, handoffBudget: 16000, lang: 'pt-BR', prefs: { enableProviderUpdateChecks: false } }))
   db.prepare(`INSERT INTO agents (id, name, provider, model, level, color, created_at) VALUES ('claude', 'Ana', 'claude', 'haiku', 'ask', 1, ?)`).run(Date.now() - 9e6)
   db.close()
 }
@@ -246,14 +265,15 @@ app.whenReady().then(async () => {
   const tokens = []
   try {
     writeShims()
+    waits()
     makeRepo()
     await seed()
-    const sys = process.platform === 'win32' ? [path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32'), process.env.SystemRoot ?? 'C:\\Windows'] : ['/usr/bin', '/bin']
+    const sys = process.platform === 'win32' ? [path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32'), process.env.SystemRoot ?? 'C:\\Windows'] : ['/usr/bin', '/bin', '/usr/sbin']
     const node = process.env.OO_SMOKE_NODE && path.isAbsolute(process.env.OO_SMOKE_NODE) ? [path.dirname(process.env.OO_SMOKE_NODE)] : []
     const gd = gitDir()
     // Only the fake claude and gh, the system git and node (npm for project actions) are found; Git config isolated.
     startApp = async () => {
-      const started = await startOnSavedPort(path.join(root, 'dist', 'engine', 'main.js'), path.join(HOME, 'port'), {
+      const started = await startOnSavedPort(path.join(__dirname, 'engine-waits.mjs'), path.join(HOME, 'port'), {
         env: { [`${brand.envPrefix}_HOME`]: HOME, [`${brand.envPrefix}_CHECKPOINT_BUDGET_MS`]: '60000', [PATHKEY]: [BIN, ...node, ...(gd ? [gd] : []), ...sys].join(path.delimiter), HOME, USERPROFILE: HOME,
           GIT_CONFIG_GLOBAL: GITENV.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: '1', XDG_CONFIG_HOME: GITENV.XDG_CONFIG_HOME },
         onOutput: (d) => (log.write(d), (output += d)),
@@ -308,7 +328,10 @@ app.whenReady().then(async () => {
   const settle = async () => {
     for (const end = Date.now() + 30_000; Date.now() < end; await sleep(200))
       if (!liveFakes().length) return
-    throw new Error(`as CLIs falsas não terminaram: ${JSON.stringify(liveFakes())}`)
+    const stuck = liveFakes()
+    // Only this step fails: left running, it would fail every later one that waits here.
+    for (const f of stuck) try { process.kill(f.pid, 'SIGKILL') } catch {}
+    throw new Error(`as CLIs falsas não terminaram: ${JSON.stringify(stuck)}`)
   }
 
   ipcMain.handle('desktop:token', () => TOKEN)
@@ -421,7 +444,8 @@ app.whenReady().then(async () => {
   // Relative luminance of the page background, 0 (black) to 1 (white).
   const lum = () => js(`(() => { const [r, g, b] = getComputedStyle(document.body).backgroundColor.match(/\\d+/g).map(Number); return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 })()`)
   const shot = async (name) => {
-    await until(`document.getAnimations().every((a) => a.playState !== 'running')`, 'animações terminarem', 3000).catch(() => {})
+    // A toast's countdown bar runs for as long as the toast shows: not something to wait for.
+    await until(`document.getAnimations().every((a) => a.playState !== 'running' || a.animationName === 'toast-deplete')`, 'animações terminarem', 3000).catch(() => {})
     await js('document.fonts.ready.then(() => true)')
     wc.invalidate()
     await sleep(250)
@@ -432,7 +456,8 @@ app.whenReady().then(async () => {
   }
   const sent = (type, step = current) => posts.filter((p) => p.type === type && p.step === step)
   const step = async (title, fn) => {
-    if (ONLY && !ONLY.includes(title)) return
+    if (title === SECOND_HALF) half = 2
+    if (ONLY ? !ONLY.includes(title) : PART && half !== PART && !(PART === 2 && SEEDS.includes(title))) return
     current = title
     if (nativeTheme.themeSource !== 'dark') {
       nativeTheme.themeSource = 'dark'
@@ -444,7 +469,7 @@ app.whenReady().then(async () => {
     let error = null
     try {
       await fn()
-      await shot(title)
+      if (!shots.some((s) => s.file === `e3-${title}.png`)) await shot(title) // its own picture of that name stays
     } catch (err) {
       error = err?.message ?? String(err)
       // What the page and the engine looked like: enough to tell a harness slip from an app bug.
@@ -458,6 +483,7 @@ app.whenReady().then(async () => {
         if (c.activeTurn) await cmd('turn.stop', { turnId: c.activeTurn.id }).catch(() => {})
     }
     block = null
+    waits()
     steps.push({ title, ok: !error, ms: Date.now() - t0, error })
     console.log(`[ui] ${error ? 'FAIL' : 'ok  '} ${title} (${Date.now() - t0} ms)${error ? ` — ${error}` : ''}`)
   }
@@ -476,7 +502,7 @@ app.whenReady().then(async () => {
       const s = await snap(id)
       if (!s?.messages) continue // not created yet (a draft's pending create, e.g. waiting for its worktree)
       const done = s.messages.filter((m) => m.author === 'agent' && m.status !== 'streaming').length
-      if (!s.turn && !s.queue.some((x) => x.kind === 'person' && x.state !== 'failed') && done >= replies) return s
+      if (!s.turn && !s.queue.some((x) => x.kind === 'message' && ['queued', 'starting', 'running'].includes(x.state) && x.holdReason !== 'stopped') && done >= replies) return s
     }
     throw new Error(`o turno de ${id} não terminou`)
   }
@@ -753,12 +779,13 @@ app.whenReady().then(async () => {
         ok(opened.join(' ') === `${site}/a,false ${site}/c,true ${site}/b,false`, `abas pedidas pela página: ${opened.join(' ')}`)
         await guest().executeJavaScript(`(document.getElementById('nova').remove(), 0)`)
         // The agent fills the form during a turn without submitting; the turn ending must not reload it away.
-        scenario('claude-two-turns 4')
+        scenario(`claude-two-turns HOLD=${outLine('claude-two-turns', (l) => /"type":"assistant"/.test(l))}`)
         await cmd('message.send', { conversationId: seedConv, messageId: randomUUID(), text: 'Preencha sem enviar' })
         await running(seedConv)
         const rascunho = (await act({ op: 'read' })).elements.find((e) => e.label === 'Resumo')
         ok(rascunho, 'campo Resumo antes do fim do turno')
         await act({ op: 'fill', fields: [{ ref: rascunho.ref, value: 'Rascunho do agente' }] })
+        letGo()
         await turnDone(seedConv, 40_000, 0)
         await sleep(2000)
         ok((await guest().executeJavaScript(`document.getElementById('resumo').value`)) === 'Rascunho do agente', 'o fim do turno recarregou a aba e apagou o rascunho do agente')
@@ -849,17 +876,18 @@ app.whenReady().then(async () => {
       await shot('painel-grafo-projeto')
     })
 
+    const findVault = (dir, depth = 0) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!e.isDirectory() || e.name === 'node_modules' || e.name === 'demo') continue
+        const p = path.join(dir, e.name)
+        if (e.name === 'brain' && fs.existsSync(path.join(p, PROJECT))) return path.join(p, PROJECT)
+        if (depth < 3) { const r = findVault(p, depth + 1); if (r) return r }
+      }
+      return null
+    }
+
     // Ao vivo: o que um agente muda nos arquivos do cofre aparece no quadro, nas notas e no grafo sem reabrir o painel.
     await step('painel-ao-vivo', async () => {
-      const findVault = (dir, depth = 0) => {
-        for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-          if (!e.isDirectory() || e.name === 'node_modules' || e.name === 'demo') continue
-          const p = path.join(dir, e.name)
-          if (e.name === 'brain' && fs.existsSync(path.join(p, PROJECT))) return path.join(p, PROJECT)
-          if (depth < 3) { const r = findVault(p, depth + 1); if (r) return r }
-        }
-        return null
-      }
       const mk = async (title, status) => (await api('/api/brain/card', { method: 'POST', body: JSON.stringify({ scope: PROJECT, title, status }) })).body.path
       const agentCard = await mk('Cartão do agente', 'doing')
       const mouseCard = await mk('Cartão do mouse', 'backlog')
@@ -913,6 +941,116 @@ app.whenReady().then(async () => {
       const n0 = await nodes()
       fs.writeFileSync(path.join(vault, 'AoVivo.md'), '# AoVivo\n\n[[Alfa]]\n')
       await until(`Number(/\\d+/.exec(document.querySelector('.panel-body [data-testid=brain-graph] canvas')?.getAttribute('aria-label') ?? '')?.[0] ?? -1) === ${n0 + 1}`, 'nó novo no grafo sem reabrir', 3000)
+    })
+
+    // Quadro cheio no painel: cabe na altura, cada coluna rola sozinha, concluídos resumidos e o estado real de cada chat no cartão.
+    await step('quadro-painel-cheio', async () => {
+      await api('/api/brain/card', { method: 'POST', body: JSON.stringify({ scope: PROJECT, title: 'Primeiro cartão', status: 'backlog' }) }) // makes the folder
+      const kanban = path.join(findVault(HOME), 'kanban')
+      const put = (id, title, status, order, thread) => fs.writeFileSync(path.join(kanban, `card-${id}.md`),
+        ['---', `title: "${title}"`, `status: ${status}`, ...(thread ? [`thread: "${thread}"`] : []), `order: ${order}`, `created: ${Date.now() - 86_400_000}`, '---', ''].join('\n'))
+      const works = async (title, line, msg) => {
+        const c = await newConv(title, { project: true })
+        await openConv(c)
+        scenario(line)
+        await sendText(msg)
+        return c
+      }
+      const ready = await works('Texto da página inicial', 'claude-turn', 'Responda só: ok')
+      await turnDone(ready)
+      // Two chats change the same file of the project's folder and go on working.
+      const edit = `claude-edit-file STALL_AT=27`
+      const one = await works('Cabeçalho do site', edit, 'Edite o arquivo')
+      await until(`${all('tool-row')}.length > 0`, 'primeiro chat editou', 15_000)
+      const two = await works('Rodapé do site', edit, 'Edite o arquivo')
+      const same = async (id) => (await state()).conversations.find((c) => c.id === id)?.sameFile
+      for (const end = Date.now() + 15_000; Date.now() < end && !((await same(one)) && (await same(two))); await sleep(200));
+      ok((await same(one))?.chat === 'Rodapé do site' && (await same(two))?.chat === 'Cabeçalho do site', `aviso do mesmo arquivo: ${JSON.stringify([await same(one), await same(two)])}`)
+      const asks = await works('Escolha da cor', 'claude-ask-question', 'Pergunte a cor')
+      await until(`!!${tid('question')}`, 'pergunta na tela', 15_000)
+
+      for (let i = 0; i < 240; i++) put(`feito-${i}`, `Entrega concluída ${i + 1}`, 'done', i, i === 0 ? asks : undefined) // the oldest finished one waits for the person: never hidden
+      for (let i = 0; i < 56; i++) put(`fila-${i}`, `Ideia guardada ${i + 1}`, i % 4 ? 'backlog' : 'doing', i)
+      put('um', 'Refazer o cabeçalho', 'doing', -2, one)
+      put('dois', 'Refazer o rodapé', 'doing', -1, two)
+      put('cor', 'Escolher a cor da marca', 'doing', 102, asks)
+      put('texto', 'Texto da página inicial', 'review', 1, ready)
+      await openConv(one)
+      await until(`document.body.innerText.includes(${JSON.stringify(T('notice.same_file', { name: 'Ana', chat: 'Rodapé do site', file: '§' }).split('§')[1].trim())})`, 'aviso no chat de quem mudou primeiro')
+      await panelOpen('kanban')
+      const col = (st) => `document.querySelector('.panel-body .board-col[data-status=${st}]')`
+      const liveOf = (title) => js(`[...document.querySelectorAll('.panel-body .board-card')].filter((c) => c.innerText.includes(${JSON.stringify(title)})).map((c) => [...c.querySelectorAll('[data-live]')].map((x) => x.dataset.live).join())[0]`)
+      await until(`${col('done')}?.querySelector('.board-count').textContent === '240' && ${col('doing')}.querySelectorAll('.board-card').length >= 17`, 'cartões no quadro')
+      await until(`${col('doing')}.querySelector('.board-card').innerText.includes('Escolher a cor')`, 'quem espera a pessoa vem primeiro')
+      ok((await liveOf('Escolher a cor')) === 'waiting' && (await liveOf('Refazer o cabeçalho')) === 'working,same' && (await liveOf('Refazer o rodapé')) === 'working,same' && (await liveOf('Texto da página')) === 'ready', 'estado dos chats nos cartões')
+      /** The board ends inside what is seen, with its sideways bar; each column scrolls by itself under its title. */
+      const fits = async (where, scope = '.panel-body') => {
+        const r = await js(`(() => { const box = document.querySelector('${scope}'), b = box.getBoundingClientRect(), cols = box.querySelector('.board-cols'), c = cols.getBoundingClientRect()
+          const doing = box.querySelector('.board-col[data-status=doing]'), list = doing.querySelector('.board-cards')
+          list.scrollTop = 99999
+          const h = doing.querySelector('.board-col-head').getBoundingClientRect()
+          const r = { page: box.scrollHeight - box.clientHeight, bottom: c.bottom - Math.min(b.bottom, innerHeight), inside: list.scrollTop, head: h.top >= b.top && h.bottom <= b.bottom, sideways: cols.scrollWidth - cols.clientWidth, nav: getComputedStyle(box.querySelector('.board-nav')).display }
+          list.scrollTop = 0
+          return r })()`)
+        ok(r.page <= 1 && r.bottom <= 0 && r.inside > 0 && r.head, `quadro ${where} não cabe na altura: ${JSON.stringify(r)}`)
+        return r
+      }
+      const narrow = await fits('no painel')
+      ok(narrow.sideways > 0 && narrow.nav === 'flex', `painel estreito sem os nomes das colunas: ${JSON.stringify(narrow)}`)
+      await shot('quadro-painel-escuro')
+      const inSight = (st) => `(() => { const v = document.querySelector('.panel-body .board-cols').getBoundingClientRect(), c = ${col(st)}.getBoundingClientRect(); return c.left >= v.left - 1 && c.right <= v.right + 1 })()`
+      await click('board-nav-doing')
+      await until(inSight('doing'), 'Fazendo à vista')
+      await shot('quadro-painel-fazendo')
+      await click('board-nav-done')
+      await until(`${inSight('done')} && ${tid('board-nav-done')}.hasAttribute('data-on')`, 'Concluído à vista')
+      const done = () => js(`${col('done')}.querySelectorAll('.board-card').length`)
+      ok(await js(`[...document.querySelectorAll('.board-nav-name')].every((e) => e.scrollWidth <= e.clientWidth)`), 'nome de coluna cortado')
+      ok((await done()) === 7 && (await js(`${col('done')}.querySelectorAll('.board-card')[6].querySelector('[data-live=waiting]') !== null`)) && (await js(`${col('done')}.querySelector('.board-card').innerText.includes('Entrega concluída 240')`)), 'só os concluídos mais novos')
+      await shot('quadro-painel-concluidos')
+      // From the click (or the drag over a card) to the page drawn again.
+      const ms = await js(`(async () => { const t = performance.now(); document.querySelector('[data-testid=board-done-all]').click(); while (${col('done')}.querySelectorAll('.board-card').length < 240) await null; const draw = performance.now() - t; document.body.offsetHeight; return [draw, performance.now() - t] })()`)
+      await until(`${col('done')}.querySelectorAll('.board-card').length === 240`, 'todos os concluídos')
+      const drag = await js(`(async () => { const cards = ${col('done')}.querySelectorAll('.board-card'), ts = []
+        for (let i = 0; i < 20; i++) { const t = performance.now(); cards[i].dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true }))
+          while (!cards[i].dataset.before) await new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = r; c.port2.postMessage(0) })
+          document.body.offsetHeight; ts.push(performance.now() - t) }
+        document.querySelector('.panel-body .board-card').dispatchEvent(new DragEvent('dragend', { bubbles: true }))
+        return ts.sort((a, b) => a - b)[10] })()`)
+      const roll = await js(`(async () => { const l = ${col('done')}.querySelector('.board-cards'), ts = []
+        for (let i = 0; i < 40; i++) { const t = performance.now(); l.scrollTop += 300; l.offsetHeight; ts.push(performance.now() - t); await new Promise((r) => setTimeout(r, 16)) }
+        l.scrollTop = 0; return Math.max(...ts) })()`)
+      console.log(`[ui]      300 cartões: mostrar todos ${ms[1].toFixed(1)} ms (${ms[0].toFixed(1)} sem o layout), passo do arrastar (mediana) ${drag.toFixed(1)} ms, pior rolagem ${roll.toFixed(1)} ms`)
+      await fits('com todos os concluídos')
+      await openConv(ready), await openConv(one)
+      await until(`${col('done')}?.querySelectorAll('.board-card').length === 240`, 'a escolha ficou guardada')
+      await click('board-done-all')
+      await until(`${col('done')}.querySelectorAll('.board-card').length === 7`, 'de volta aos mais novos')
+      // The card's window opens the chat it is linked to.
+      await click('board-nav-doing')
+      await until(inSight('doing'), 'Fazendo à vista')
+      await js(`${col('doing')}.querySelector('.board-card').click()`)
+      await until(`${tid('board-chat')}?.innerText.trim() === ${JSON.stringify(T('rt.openChat'))}`, 'cartão abre o chat ligado')
+      ok(await js(`(() => { const r = document.querySelector('.board-scrim').getBoundingClientRect(); return r.width === innerWidth && r.height === innerHeight })()`), 'janela do cartão presa no painel')
+      await js(`document.querySelector('.board-dialog-head .icon-btn').click()`)
+      nativeTheme.themeSource = 'light'
+      await until(`getComputedStyle(document.body).backgroundColor.match(/\\d+/g).slice(0, 3).every((x) => +x > 180)`, 'tema claro aplicado', 3000)
+      await shot('quadro-painel-claro')
+      await width(560, 700)
+      await fits('na janela estreita')
+      await shot('quadro-painel-560-claro')
+      nativeTheme.themeSource = 'dark'
+      await width(1440, H)
+      await go('#/cerebro/quadro', 'board')
+      await until(`document.querySelectorAll('.board-card').length > 0`, 'quadro na página')
+      await fits('na página', '.brain-note')
+      await shot('quadro-pagina')
+      waits(DEAF)
+      for (const c of (await state()).conversations) if (c.activeTurn) await cmd('turn.stop', { turnId: c.activeTurn.id })
+      await until(`document.querySelectorAll('.board-col[data-status=doing] [data-live=stopped]').length === 2`, 'parados pela pessoa não estão prontos', 30_000)
+      await shot('quadro-parados')
+      await openConv(one)
+      await settle()
     })
 
     await step('guiar-enter', async () => {
@@ -1007,7 +1145,7 @@ app.whenReady().then(async () => {
     await step('enfileirar-ctrl-enter', async () => {
       const c = await newConv('Enfileirar')
       await openConv(c)
-      scenario('claude-two-turns 4') // recorded timing x4: time to queue while the first turn runs
+      scenario(`claude-two-turns HOLD=${outLine('claude-two-turns', (l) => /"type":"assistant"/.test(l))}`) // the first turn runs until the line is seen in the queue
       await sendText('Responda só: um')
       await running(c)
       await type('composer-input', 'Diga só: fila')
@@ -1017,6 +1155,7 @@ app.whenReady().then(async () => {
       ok(sent('message.send').some((p) => p.payload.mode === 'queue'), 'Enter com o agente ocupado não mandou mode=queue')
       ok(!(await js(`${all('msg-person')}.some((e) => e.innerText.includes('Diga só: fila'))`)), 'mensagem na fila apareceu na linha do tempo')
       await shot('enfileirar-bandeja')
+      letGo()
       const s = await turnDone(c, 40_000, 2)
       ok(s.messages.filter((m) => m.author === 'agent').length === 2, 'a mensagem da fila não rodou depois')
       await until(`!${tid('queue-tray')}`, 'bandeja some quando a fila esvazia')
@@ -1426,6 +1565,7 @@ app.whenReady().then(async () => {
       const list = await text('todo-list')
       ok(list.includes('Escrever o resumo') && (await body()).includes(T('act.footer', { done: 1, n: 3 })), `lista: ${list}`)
       await shot('faixa-tarefas-lista')
+      waits(DEAF)
       await click('stop-composer')
       await turnDone(c, 30_000, 0) // the stalled fake never answers the interrupt: killed after the grace, no reply
       await settle()
@@ -1598,9 +1738,15 @@ app.whenReady().then(async () => {
       }
       await wc.debugger.sendCommand('Fetch.enable', { patterns: [{ urlPattern: '*/diff/file?*', requestStage: 'Request' }] })
       let tree = false
+      // A busy window gets both records of a block at once, "out of view" then "in view": the block still has to load.
+      await js(`(() => { const IO = window.IntersectionObserver; window.realIO = IO
+        window.IntersectionObserver = class extends IO { constructor(cb, o) { super((es, io) => cb(es.flatMap((e) => [{ target: e.target, isIntersecting: false, intersectionRatio: 0 }, e]), io), o) } }
+        return 0 })()`)
       try {
         await panelOpen('changes')
         await until(`${all('diff-file')}.length === 7 && !!document.querySelector('.dv-files .fb-body [role=status]')`, 'sete arquivos carregando', 15_000)
+        // A block asks for its diff once it was in view. The first six are: jumping before they asked left the ones above out of sight, waiting forever.
+        for (const end = Date.now() + 15_000; paused.length < 6; await sleep(50)) ok(Date.now() < end, `só ${paused.length} dos seis diffs à vista foram pedidos`)
         tree = await js(`${tid('diff-tree')}?.getAttribute('aria-pressed') === 'true'`)
         if (tree) await click('diff-tree')
         await clickText(T('diff.files', { n: 7 }), "document.querySelector('.dv-bar')")
@@ -1608,6 +1754,7 @@ app.whenReady().then(async () => {
         await js(`[...document.querySelectorAll('.dv-menu-list .menu-item')].find((e) => e.innerText.includes('arq7.txt')).click()`)
         await js('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))') // the jump ran on the placeholders
       } finally {
+        await js('(window.IntersectionObserver = window.realIO, 0)')
         await release()
         await wc.debugger.sendCommand('Fetch.disable')
         await release()
@@ -1952,13 +2099,14 @@ app.whenReady().then(async () => {
       await shot('ajuste-enter')
       const c = await newConv('Enter enfileira')
       await openConv(c)
-      scenario('claude-two-turns 4')
+      scenario(`claude-two-turns HOLD=${outLine('claude-two-turns', (l) => /"type":"assistant"/.test(l))}`)
       await sendText('Responda só: um')
       await running(c)
       await type('composer-input', 'Diga só: depois')
       ok((await text('steer-hint')).includes(T('steer.hintSwap', { mod: process.platform === 'darwin' ? '⌘' : 'Ctrl' }).slice(0, 14)), `dica: ${await text('steer-hint')}`)
       key('Enter')
       await until(`${all('queue-row')}.length === 1`, 'Enter enfileirou com o ajuste', 5000)
+      letGo()
       await turnDone(c, 40_000)
       await settings('#/configuracoes/conversas')
       await until(`!!${tid('set-enter-mode')}`, 'ajuste "Enter durante o trabalho" de novo')
@@ -1990,8 +2138,10 @@ app.whenReady().then(async () => {
     /** A stalled fake's turn: Parar, then the engine kills it after the stop grace (no reply). */
     const stopStalled = async (c) => {
       await setValue('composer-input', '')
+      waits(DEAF)
       await click('stop-composer')
       await turnDone(c, 30_000, 0)
+      waits()
       await settle()
     }
     /** `claude-read-tool` with its Read (same input, fresh ids) done `n` times, then, if `open`, one more Read left running; stalls. */
@@ -2115,6 +2265,7 @@ app.whenReady().then(async () => {
       await sendText('Leia o README.md.')
       await until(`!!${tid('loop-stop')}`, 'Parar no aviso de laço', 15_000)
       const before = sent('turn.stop').length
+      waits(DEAF)
       await click('loop-stop')
       for (let i = 0; i < 50 && sent('turn.stop').length === before; i++) await sleep(100)
       ok(sent('turn.stop').length === before + 1 && sent('turn.stop').at(-1).payload.turnId, 'Parar do aviso não mandou turn.stop')
@@ -2146,19 +2297,15 @@ app.whenReady().then(async () => {
     })
 
     await step('sem-resposta-90s', async () => {
-      // Recorded timing with every gap zeroed but one: 110 s of silence after the first text, then the rest of the reply
-      // (time for both shots after the 90 s mark: each waits up to 3 s on the pill's endless animations).
-      const rec = derive('claude-quiet', 'claude-turn', (lines) => {
-        const gap = lines.findIndex((l) => l.dir === 'out' && /"type":"assistant"/.test(l.line))
-        return lines.map((l, i) => (l.kind === 'header' ? l : { ...l, dt: i === gap ? 110_000 : 0 }))
-      })
+      // The AI goes silent after its first text until both pictures are taken; the notice comes after 3 s of that, not 90.
       const c = await newConv('Sem resposta')
       await openConv(c)
-      scenario(`${rec} 1`)
+      waits({ quiet: 3000 })
+      scenario(`claude-turn HOLD=${outLine('claude-turn', (l) => /"type":"assistant"/.test(l))}`)
       await sendText('Responda só: ok')
       await until(`${all('msg-agent')}.some((e) => e.innerText.trim().length > 0)`, 'texto chegando', 15_000)
       const want = T('tl.quiet', { provider: 'Claude', n: 1 })
-      await until(`${tid('working-pill')}?.hasAttribute('data-quiet') && ${tid('working-pill')}.innerText.includes(${JSON.stringify(want)})`, `pílula "${want}"`, 100_000)
+      await until(`${tid('working-pill')}?.hasAttribute('data-quiet') && ${tid('working-pill')}.innerText.includes(${JSON.stringify(want)})`, `pílula "${want}"`, 20_000)
       const s = await snap(c)
       ok(s.turn?.state === 'running' && !sent('turn.stop').length, `sem resposta parou o turno: ${s.turn?.state}`)
       await shot('sem-resposta')
@@ -2168,6 +2315,8 @@ app.whenReady().then(async () => {
       ok(await quietShown(), 'o aviso sumiu antes da foto no claro')
       await shot('sem-resposta-claro')
       ok(await quietShown(), 'o aviso sumiu durante a foto no claro')
+      waits()
+      letGo()
       nativeTheme.themeSource = 'dark'
       await until(`!${tid('working-pill')} || !${tid('working-pill')}.hasAttribute('data-quiet')`, 'o aviso sumiu com o quadro seguinte', 25_000)
       await turnDone(c)
@@ -2258,6 +2407,7 @@ app.whenReady().then(async () => {
       await until(`${all('question-option')}.length >= 2`, 'pergunta aberta', 15_000)
       await until(`!!${tid('stop-composer')} && !${tid('send')}`, 'Parar no lugar de Enviar com nada escolhido')
       await shot('pergunta-parar')
+      waits(DEAF)
       await click('stop-composer')
       await turnDone(c, 30_000, 0)
       await until(`${all('question-row')}.some((e) => e.innerText.includes(${JSON.stringify(T('tl.askStopped'))}))`, `selo "${T('tl.askStopped')}"`)
@@ -2957,6 +3107,48 @@ app.whenReady().then(async () => {
       ok(title.includes(PR_FIRST.title), `título no painel: ${title}`)
     })
 
+    // The chat goes on by itself when its pull request has news: the switch in both places, then a real sweep (one a minute).
+    await step('prs-acordar', async () => {
+      await ensurePrSetup()
+      await openConv(prConv)
+      const badge = `document.querySelector('[data-testid=conv-row][aria-current=page] [data-testid=row-prs]')`
+      await until(`!!${badge}`, 'badge de PR na conversa vinculada', 15_000)
+      await js(`${badge}.click()`)
+      await until(`!!document.querySelector('[data-testid=row-prs-pop] [data-testid=pr-wake-switch]')`, 'chave na lista de PRs do chat')
+      await js(`document.querySelector('[data-testid=row-prs-pop] [data-testid=pr-wake-switch]').click()`)
+      await until(`document.querySelector('[data-testid=row-prs-pop] [data-testid=pr-wake-switch]')?.getAttribute('aria-checked') === 'true'`, 'chave ligada')
+      await until(`!document.querySelector('[data-testid=pr-wake-switch]')?.disabled`, 'ponto de partida lido', 15_000)
+      await shot('prs-acordar-lista')
+      nativeTheme.themeSource = 'light'
+      await until(`getComputedStyle(document.body).backgroundColor.match(/\\d+/g).slice(0, 3).every((x) => +x > 180)`, 'tema claro aplicado', 3000)
+      await shot('prs-acordar-lista-claro')
+      nativeTheme.themeSource = 'dark'
+      await js(`document.querySelector('[data-testid=row-prs-pop] .pr-item').click()`)
+      await until(`document.querySelector('.panel-col [data-testid=pr-wake-switch]')?.getAttribute('aria-checked') === 'true'`, 'a mesma chave no pull request aberto', 15_000)
+      await shot('prs-acordar-painel')
+      const ghFile = path.join(GH, 'state.json'), gh = JSON.parse(fs.readFileSync(ghFile, 'utf8'))
+      const failed = JSON.stringify(gh).replace(/("name":"unit-tests","status":"COMPLETED","conclusion":)"SUCCESS"/g, '$1"FAILURE"')
+      ok(failed !== JSON.stringify(gh), 'verificação no gh de teste')
+      fs.writeFileSync(ghFile, failed)
+      scenario('claude-turn')
+      await api(`/api/conversations/${encodeURIComponent(prConv)}/prs?refresh=1`)
+      await until(`document.querySelector('[data-testid=msg-imported]')?.textContent.includes('unit-tests')`, 'o chat continuou sozinho', 90_000)
+      await until(`!!document.querySelector('[data-testid=msg-agent]')`, 'a IA respondeu', 20_000)
+      await shot('prs-acordar-chat')
+      fs.writeFileSync(ghFile, JSON.stringify(gh))
+      // Paused by the limit, as the engine writes it; the next read of the pull request tells the screen.
+      const db = new (require('node:sqlite').DatabaseSync)(path.join(HOME, 'engine.db'))
+      db.prepare(`UPDATE kv SET value = json_set(value, '$.paused', json('true')) WHERE key = ?`).run(`pr.watch:${prConv}`)
+      db.close()
+      await api(`/api/conversations/${encodeURIComponent(prConv)}/prs?refresh=1`)
+      await until(`!!document.querySelector('.panel-col .pr-wake-paused')`, 'pausa dita na chave', 15_000)
+      await shot('prs-acordar-pausa')
+      nativeTheme.themeSource = 'light'
+      await until(`getComputedStyle(document.body).backgroundColor.match(/\\d+/g).slice(0, 3).every((x) => +x > 180)`, 'tema claro aplicado', 3000)
+      await shot('prs-acordar-pausa-claro')
+      nativeTheme.themeSource = 'dark'
+    })
+
     const botId = `bot-${randomUUID().slice(0, 8)}`
     const botConv = `c-${randomUUID().slice(0, 8)}`
     await step('bot-trocar-modelo', async () => {
@@ -3010,6 +3202,68 @@ app.whenReady().then(async () => {
       ok((await state()).conversations.some((c) => c.id === botConv && c.projectId === 'p-api'), 'a conversa do bot saiu de p-api')
     })
 
+    await step('bot-criado-por-ia', async () => {
+      // What the AI's create_bot tool calls, then a routine run by that bot which reports in this chat.
+      const chat = `c-${randomUUID().slice(0, 8)}`, routineId = `r-${randomUUID().slice(0, 8)}`
+      await cmd('conversation.create', { conversationId: chat, agentId: 'claude', title: 'Vigiar os testes', projectId: PROJECT })
+      scenario('claude-turn')
+      await openConv(chat)
+      await sendText('Coloque um bot Vigia para olhar os testes')
+      await turnDone(chat)
+      const made = (await api(`/api/conversations/${chat}/agent/bot-create`, { method: 'POST', body: JSON.stringify({ name: 'Vigia', instructions: 'Rode os testes e diga o que quebrou.', role: 'Vigia dos testes', skills: ['Rodar testes', 'Ler erros', 'Avisar o que quebrou'] }) })).body
+      ok(made.was === 'new' && made.delegate, `bot não criado: ${JSON.stringify(made)}`)
+      await until(`!!document.querySelector('[data-testid=bot-notice] a')`, 'linha do bot criado com link')
+      await cmd('routine.create', { routineId, name: 'Olhar os testes', agentId: made.agentId, prompt: 'Rode os testes', schedule: '*/30 * * * *', projectId: PROJECT, reportTo: chat })
+      await cmd('routine.run', { routineId, runId: `run-${routineId}` })
+      await until(`${tid('timeline')}.innerText.includes('Rotina "Olhar os testes"')`, 'resultado da rotina no chat', 30_000)
+      await go('#/rotinas', 'routine')
+      await width(900)
+      ok(await js(`(() => { const n = ${tid('routine')}.querySelector('.rt-name'); return n.scrollWidth <= n.clientWidth && ${tid('routine')}.innerText.includes('Vigia') })()`), 'a lista de rotinas corta o nome ou não diz qual bot roda')
+      await shot('bot-criado-rotina-900')
+      await width(W)
+      await openConv(chat)
+      ok(await js(`${tid('timeline')}.innerText.includes('Vigia')`), 'o resultado não diz de quem é')
+      await shot('bot-criado-escuro')
+      await width(400)
+      await shot('bot-criado-estreito')
+      await width(W)
+      nativeTheme.themeSource = 'light'
+      await sleep(400)
+      await shot('bot-criado-claro')
+      nativeTheme.themeSource = 'dark'
+      await js(`document.querySelector('[data-testid=bot-notice] a').click()`)
+      const home = (await state()).conversations.find((c) => c.agentId === made.agentId && !c.channel && c.id !== `routine-${routineId}`)
+      await until(`location.hash === '#/c/${home.id}'`, 'o link abre o chat do bot')
+      await until(`${tid('bot-intro-skills')}?.innerText.includes('Rodar testes, Ler erros, Avisar o que quebrou')`, 'as habilidades na apresentação do bot')
+      await go('#/bots', 'bots')
+      await until(`!!${tid(`bot-delete-${made.agentId}`)}`, 'bot listado em Bots')
+      await until(`document.querySelector('[data-testid=bots]')?.innerText.includes('Rodar testes')`, 'as habilidades no cartão do bot')
+      await shot('bot-criado-lista')
+      await click(`bot-edit-${made.agentId}`)
+      await until(`!!${tid('bot-form')}`, 'formulário de edição do bot')
+      const chips = await js(`[...document.querySelectorAll('[data-testid=bot-skills] .bot-skill')].map((e) => e.firstChild.textContent.trim()).join('|')`)
+      ok(chips === 'Rodar testes|Ler erros|Avisar o que quebrou', `habilidades no formulário de edição: ${chips}`)
+      await js(`${tid('bot-skills')}.scrollIntoView({ block: 'center' })`)
+      await shot('bot-criado-editar')
+      await js(`document.querySelector('.bot-dialog-foot .btn.ghost').click()`)
+      await until(`!${tid('bot-form')}`, 'formulário fechado')
+      await js('window.__confirm = window.confirm; window.confirm = () => true; 0')
+      try { await click(`bot-delete-${made.agentId}`) } finally { await js('window.__confirm && (window.confirm = window.__confirm); 0') }
+      await until(`!${tid(`bot-delete-${made.agentId}`)}`, 'bot apagado')
+      await openConv(chat)
+      await until(`${tid('bot-notice')}?.innerText.includes('Vigia') && !document.querySelector('[data-testid=bot-notice] a')`, 'sem link depois de apagado')
+      await cmd('routine.delete', { routineId })
+      // A bot the person keeps outside the project, with more access than this chat: they say so on a card before it comes.
+      const ownBot = `b-${randomUUID().slice(0, 8)}`
+      await cmd('agent.create', { agentId: ownBot, name: 'Operador', provider: 'claude', level: 'full', persona: '{"template":"writer"}' })
+      const bring = api(`/api/conversations/${chat}/agent/bot-create`, { method: 'POST', body: JSON.stringify({ name: 'Operador', instructions: 'x' }) })
+      await until(`!!${tid('approve')} && ${tid('approval')}.innerText.includes('Operador')`, 'cartão para trazer o bot', 15_000)
+      ok((await text('approval')).includes(T('card.do.bringBot', { agent: 'Ana', what: 'Operador' })), `título do cartão: ${await text('approval')}`)
+      await shot('bot-trazido-pergunta')
+      await click('approve')
+      ok((await bring).body.was === 'joined', 'o bot não entrou depois do sim')
+    })
+
     // The person's repo moved only where they clicked (two commits and a push on main, the worktree branch); nothing else.
     const after = gitState(REPO)
     const cfg = (c) => c.split('\n').filter((l) => !/^branch\./.test(l)).join('\n') // push -u writes branch.<name>.*
@@ -3018,6 +3272,7 @@ app.whenReady().then(async () => {
     problems.push([current, `harness: ${err?.stack ?? err}`])
   }
 
+  if (PART && half !== 2) problems.push(['fim', `o passo ${SECOND_HALF}, onde a segunda metade começa, não existe mais`])
   if (tokens.some((t) => output.includes(t))) problems.push(['fim', 'o token da API apareceu na saída do motor'])
   let refs = {}
   try {

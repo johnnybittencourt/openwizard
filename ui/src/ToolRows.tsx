@@ -5,7 +5,7 @@ import { kindCounts, loopOf } from '../../shared/chat/activity.js'
 import { clock, hhmm, toolDur, type Item, type TurnRow } from '../../shared/chat/rows.js'
 import { computeTimeSplit } from '../../shared/chat/timeSplit.js'
 import type { Key } from '../../shared/i18n/index.js'
-import type { AgentView, AnswerView, AttentionView, MessageView, ToolDetail, ToolView, TurnEndReason, TurnView } from '../../shared/views.js'
+import type { AgentView, AnswerView, AttentionView, MessageView, QuestionView, ToolDetail, ToolView, TurnEndReason, TurnView } from '../../shared/views.js'
 import { editPairs, middleEllipsis, toolTitle } from '../../shared/chat/tools.js'
 import { streamedText, type StreamingMode } from '../../shared/chat/visibility.js'
 import { useSetting } from './settingsStore.js'
@@ -17,7 +17,8 @@ import { AlertIcon, BanIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, Comme
 import { Markdown } from './Markdown.js'
 import { openChatTarget, openChatTargetMenu } from './openChatTarget.js'
 import { usePrefs } from './prefs.js'
-import { useWaitsOwner } from './Questions.js'
+import { askKind } from '../../shared/share.js'
+import { optionText, useWaitsOwner } from './Questions.js'
 import { copyText, openChanges, openTool, stop, useStore } from './store.js'
 
 /** Mudanças on a turn, or on one tool's restore point. */
@@ -281,21 +282,21 @@ function ToolLine({ tool, a, end, x, now }: { tool: ToolView; a: AttentionView |
 }
 
 const DIFFABLE = new Set(['edit', 'create', 'command', 'agent'])
-const answerText = (a: AnswerView | undefined) => [a?.choices.join(', '), a?.text?.trim()].filter(Boolean).join(' · ')
+const answerText = (q: QuestionView, a: AnswerView | undefined, t: ReturnType<typeof useT>) => [a?.choices.map((c) => optionText(q, c, t)).join(', '), a?.text?.trim()].filter(Boolean).join(' · ')
 
 /** A question the agent asked: waiting (the composer answers it), or "Fez 2 perguntas ›" opening what was asked and answered. */
 function QuestionRow({ a, end, x }: { a: AttentionView; end: TurnEndReason | null; x: Ctx }) {
   const t = useT()
   const [open, setOpen] = useState(false)
   const qs = a.questions ?? []
-  const waits = useWaitsOwner(useStore((s) => s.convs[x.convId]?.turns[a.turnId]?.agentId), a.kind, a.level)
+  const waits = useWaitsOwner(useStore((s) => s.convs[x.convId]?.turns[a.turnId]?.agentId), askKind(a), a.level)
   // Without structured questions there is nothing for the composer to show: it stays a plain request card.
   if (!qs.length && a.state === 'pending') return x.agent && <Approval attention={a} agent={x.agent} cwd={x.cwd} convId={x.convId} />
   if (a.state === 'pending') return <p className="tl-ask" data-testid="question-row" data-wait><span className="tl-askdot" aria-hidden="true" />{t(waits ? 'tl.askOwner' : 'tl.askWaiting')}</p>
   const skipped = a.state === 'answered' && a.decision !== 'allow'
   const cancelled = t(end === 'steered' ? 'tl.askSteered' : end === 'stopped' || end === 'killed' ? 'tl.askStopped' : 'tool.cancelled')
   const none = a.state === 'expired' ? t('tool.expired') : a.state === 'cancelled' ? cancelled : skipped ? t('tl.skipped') : null
-  const pairs = qs.length ? qs.map((q) => ({ id: q.id, q: q.text, a: answerText(a.answers?.find((x) => x.id === q.id)) }))
+  const pairs = qs.length ? qs.map((q) => ({ id: q.id, q: q.text, a: answerText(q, a.answers?.find((x) => x.id === q.id), t) }))
     : [{ id: a.id, q: a.summary, a: '' }]
   return (
     <div className="tl-ask" data-testid="question-row">
@@ -740,10 +741,10 @@ export function EndLine({ row, turn, provider, model, ownFolderOf, onRetry, onCo
       </p>
     )
   }
-  if (failure.code === 'cwd_unavailable') {
+  if (failure.code === 'cwd_unavailable' || failure.code === 'copy_branch_gone' || failure.code === 'copy_not_back') {
     return (
       <p className="tl-end tl-failed" role="alert" data-testid="folder-gone-end">
-        <AlertIcon size={14} /> <span>{t(ownFolderOf ? 'error.project_folder_missing' : 'error.cwd_unavailable')}</span>
+        <AlertIcon size={14} /> <span>{failure.code !== 'cwd_unavailable' ? t(`error.${failure.code}`, { branch: failure.message }) : t(ownFolderOf ? 'error.project_folder_missing' : 'error.cwd_unavailable')}</span>
         {ownFolderOf && <ChangeFolderLink projectId={ownFolderOf} />}
         {onRetry && <button type="button" className="link-btn" data-testid="retry" onClick={onRetry}>{t('common.retry')}</button>}
       </p>

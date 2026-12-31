@@ -150,7 +150,7 @@ function OfficePage(props: {
   useEffect(() => {
     if (!row.current) return;
     const observer = new IntersectionObserver(
-      ([entry]) => setNear(entry?.isIntersecting ?? false),
+      (entries) => setNear(entries.at(-1)?.isIntersecting ?? false),
       { root: root.current, rootMargin: "100% 0px" },
     );
     observer.observe(row.current);

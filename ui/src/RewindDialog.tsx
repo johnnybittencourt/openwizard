@@ -17,7 +17,7 @@ import { fork, rewind, undoRewind, useConv, useGitTick, type Conv } from './stor
 const SHOW = 8
 const TEXTS = new Set(['changed_after', 'changed_between', 'other_conversation', 'no_checkpoint', 'big', 'dir_in_way', 'case_rename',
   'outside', 'symlink', 'gitlink', 'busy_folder', 'untrusted', 'interrupted', 'no_backup', 'locked', 'io', 'rollback_failed',
-  'changed_after_rewind', 'queue_not_empty', 'rewinding', 'not_first', 'too_late', 'ignored', 'imported', 'error'])
+  'changed_after_rewind', 'queue_not_empty', 'rewinding', 'not_first', 'too_late', 'ignored', 'imported', 'folder_changed', 'error'])
 const SKIPS = new Set(['no_git', 'git_old', 'home', 'untrusted', 'too_many', 'too_big', 'slow', 'late', 'pending'])
 type T = ReturnType<typeof useT>
 

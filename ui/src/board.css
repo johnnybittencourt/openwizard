@@ -1,11 +1,66 @@
 /* Quadro: four columns of cards. Tokens only. */
 .board {
   flex: 1;
+  height: 100%; /* in the side panel the parent is a plain scrolling block: without it the board is as tall as its longest column */
   min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
   padding: var(--space-16);
+}
+/* The container is not .board itself: the card window inside it is fixed to the app window. */
+.board-frame {
+  container: board / inline-size;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* Narrow board: the columns' names, always in sight, to go to one or drop a card on it. */
+.board-nav {
+  flex: none;
+  display: none;
+  gap: var(--space-4);
+  margin-bottom: var(--space-8);
+}
+.board-nav-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--ctl-28);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-4);
+  padding: 0 var(--space-6);
+  border: 1px solid transparent;
+  border-radius: var(--radius-6);
+  background: none;
+  color: var(--text-3);
+  font: inherit;
+  font-size: var(--fs-12);
+}
+.board-nav-btn:hover {
+  color: var(--text);
+}
+.board-nav-btn[data-on] {
+  background: var(--active);
+  color: var(--text);
+}
+.board-nav-btn[data-over] {
+  border-color: var(--accent);
+}
+.board-nav-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warning);
+}
+.board-nav-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .board-err {
   margin: 0 0 var(--space-8);
@@ -124,7 +179,12 @@
   border-color: var(--accent);
   color: var(--text-2);
 }
+.board-more {
+  flex: none;
+  justify-content: center;
+}
 .board-card {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: var(--space-6);
@@ -211,6 +271,31 @@
   font-weight: 500;
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+.board-card-live {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  line-height: 1.3;
+}
+.board-card-live > svg {
+  flex: none;
+}
+.board-card-live > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.board-card-live[data-live="waiting"],
+.board-card-live[data-live="stuck"],
+.board-card-live[data-live="stopped"],
+.board-card-live[data-live="same"] {
+  color: var(--warning-text);
+}
+.board-card-live[data-live="failed"] {
+  color: var(--danger-text);
 }
 .board-card-date {
   color: var(--text-3);
@@ -318,6 +403,13 @@
   height: var(--ctl-32);
   min-width: 140px;
 }
-@media (max-width: 480px) {
-  .board-cols { grid-template-columns: repeat(4, min(280px, calc(100vw - 48px))); }
+/* By the board's own width, wherever it opens: four columns fit from 916 px on; in a panel, one and the edge of the next. */
+@container board (width < 916px) {
+  .board-nav { display: flex; }
+}
+@container board (width < 480px) {
+  .board-nav { gap: 0; }
+  .board-nav-btn { padding: 0 var(--space-4); }
+  .board-nav .board-count { display: none; } /* each column's title has it */
+  .board-cols { grid-template-columns: repeat(4, min(300px, calc(100cqw - 48px))); }
 }

@@ -18,9 +18,10 @@ import { parseClaudeHelperUsage, recordHelperUsage } from './helperUsage.js'
 import { guidePrompt, normalizeGuide, parseGuideAnswer, parseGuideChange, settledReview } from './pullGuide.js'
 import { CHEAPEST_HELPER_MODEL, HELPER_ARGS } from './textgen.js'
 import { findCli } from './procs.js'
-import { KV, type Bin, type ConvPr, type Project, type Settings } from './model.js'
+import { KV, MS, type Bin, type ConvPr, type Project, type Settings } from './model.js'
 import { parseModelSelection, pick } from '../shared/settings.js'
 import { conv as convStream, convPrs, emit, kvGet, many, one, run as sqlRun } from './rows.js'
+import { observePr, prunePrWatch, setPrWatch, watchedUrls } from './prWatch.js'
 
 type Json = Record<string, unknown>
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -675,7 +676,7 @@ async function writeGuide(c: RouteCtx, folder: string, claude: Bin, d: PullDetai
     const [change, answer] = await Promise.all([
       Promise.all([diff(['--name-only', '-z']), diff(['--unified=0'])]).then(([names, p]) => parseGuideChange(names, p)),
       execBin(claude, guideArgs(guideSettings(c)),
-        { cwd: dir, env: GH_ENV, timeoutMs: 20 * 60_000, input: prompt, maxOut: 4 * 1024 * 1024 }),
+        { cwd: dir, env: GH_ENV, timeoutMs: 20 * 60_000, input: prompt, maxOut: 4 * 1024 * 1024, claude: true }),
     ])
     if (answer.code !== 0) throw new Error(answer.err || answer.out || 'The agent that reads the change did not answer.')
     let text = answer.out
@@ -712,12 +713,20 @@ const failedAt = new Map<string, number>()
 /** Reads each given linked pull request and stores the answer; returns the conversations whose list changed. */
 export async function syncRows(db: Db, g: Gh, rows: readonly ConvPr[], now: number, lab: Glab = { bin: null, cwd: g.cwd }): Promise<Set<string>> {
   const changed = new Set<string>()
+  const watched = watchedUrls(db)
   for (let i = 0; i < rows.length; i += 4) {
     await Promise.all(rows.slice(i, i + 4).map(async (row) => {
       const ref = parsePullUrl(row.url)
       if (!ref) return
       let read: PrRead
-      if (serviceOf(ref.repo) === 'gitlab') {
+      let full: PullDetail | undefined
+      if (watched.has(row.url)) { // a chat wakes by it: its checks by name, conflict and reviews, in the place of the short read
+        const r = await detail({ db, bins: { gh: g.bin, glab: lab.bin }, dirs: { data: g.cwd }, now: () => now } as unknown as RouteCtx, ref.repo, ref.number)
+        if (!r.ok) return void failedAt.set(row.url, now)
+        full = r.d
+        const checks = classifyChecks(full.checks), at = Date.parse(full.updatedAt)
+        read = { title: full.title || null, state: full.state, draft: full.draft, review: full.review, checks: checks === 'none' ? null : checks, headSha: full.headSha, updatedAt: Number.isFinite(at) ? at : null }
+      } else if (serviceOf(ref.repo) === 'gitlab') {
         const r = await gl.glRead(lab, ref.repo, ref.number)
         if (!r.ok) return void failedAt.set(row.url, now)
         read = r.v
@@ -730,8 +739,10 @@ export async function syncRows(db: Db, g: Gh, rows: readonly ConvPr[], now: numb
       tx(db, () => {
         sqlRun(db, `UPDATE conv_prs SET title = COALESCE(?, title), state = COALESCE(?, state), draft = ?, review = ?, checks = ?, head_sha = ?, updated_at = ?, synced_at = ?
           WHERE url = ?`, read.title, read.state, read.draft ? 1 : 0, read.review, read.checks, read.headSha, read.updatedAt, now, row.url)
+        if (full) observePr(db, row.url, full)
         for (const cid of new Set(many<{ conversation_id: string }>(db, 'SELECT conversation_id FROM conv_prs WHERE url = ?', row.url).map((x) => x.conversation_id))) {
           changed.add(cid)
+          prunePrWatch(db, cid)
         }
         for (const cid of changed) emit({ db, clock: { now: () => now, random: Math.random }, now }, convStream(cid), 'conversation.prs', { conversationId: cid, prs: convPrs(db, cid) })
       })
@@ -741,23 +752,25 @@ export async function syncRows(db: Db, g: Gh, rows: readonly ConvPr[], now: numb
 }
 
 /** Linked pull requests the sweep reads now: the rule is shared/pulls.ts's syncDue, with a short pause after a failed read. */
-export function dueRows(db: Db, now: number): ConvPr[] {
+export function dueRows(db: Db, now: number, only?: ReadonlySet<string>): ConvPr[] {
   return many<ConvPr>(db, 'SELECT * FROM conv_prs ORDER BY coalesce(synced_at, 0)')
-    .filter((r) => parsePullUrl(r.url) && syncDue({ state: r.state, syncedAt: r.synced_at, updatedAt: r.updated_at }, now) && now - (failedAt.get(r.url) ?? 0) >= 5 * 60_000).slice(0, 12)
+    .filter((r) => (!only || only.has(r.url)) && parsePullUrl(r.url) && syncDue({ state: r.state, syncedAt: r.synced_at, updatedAt: r.updated_at }, now) && now - (failedAt.get(r.url) ?? 0) >= 5 * 60_000).slice(0, 12)
 }
 
-/** Starts the sweep: every minute while a window is visible, the linked pull requests that are due. Returns the stop. */
-export function startPrSync(k: { db: Db; gh(): Bin | null; glab?(): Bin | null; dataDir: string; now(): number; isVisible?(): boolean }): () => void {
+/** Starts the sweep: every minute while a window is visible, the linked pull requests that are due; with none, only those a chat wakes by. Returns the stop. */
+export function startPrSync(k: { db: Db; gh(): Bin | null; glab?(): Bin | null; dataDir: string; now(): number; isVisible?(): boolean; news(): void }): () => void {
   let busy = false
   const t = setInterval(() => {
-    if (k.isVisible && !k.isVisible()) return
+    const only = k.isVisible && !k.isVisible() ? watchedUrls(k.db) : undefined
+    if (only && !only.size) return
+    k.news() // what waited for the chat to be idle
     const bin = k.gh()
     const labBin = k.glab?.() ?? null
     if (busy || (!bin && !labBin)) return
     busy = true
     const now = k.now()
-    void syncRows(k.db, { bin, cwd: k.dataDir }, dueRows(k.db, now).filter((r) => (serviceOf(r.repo) === 'gitlab' ? !!labBin : !!bin)), now, { bin: labBin, cwd: k.dataDir }).catch(() => undefined).finally(() => { busy = false })
-  }, 60_000)
+    void syncRows(k.db, { bin, cwd: k.dataDir }, dueRows(k.db, now, only).filter((r) => (serviceOf(r.repo) === 'gitlab' ? !!labBin : !!bin)), now, { bin: labBin, cwd: k.dataDir }).then(k.news).catch(() => undefined).finally(() => { busy = false })
+  }, MS.prSync)
   t.unref()
   return () => clearInterval(t)
 }
@@ -860,8 +873,23 @@ export const pullRoutes: Route[] = [
     const now = c.now()
     tx(c.db, () => {
       sqlRun(c.db, 'DELETE FROM conv_prs WHERE conversation_id = ? AND url = ?', convId, url)
+      prunePrWatch(c.db, convId)
       emit({ db: c.db, clock: { now: c.now, random: Math.random }, now }, convStream(convId), 'conversation.prs', { conversationId: convId, prs: convPrs(c.db, convId) })
     })
+    return say(200, convPrs(c.db, convId))
+  } },
+  { method: 'POST', path: /^\/api\/conversations\/([^/]+)\/prs\/wake$/, async run(c, _req, _url, m, b) {
+    const convId = m[1]!, on = obj(b).on
+    if (typeof on !== 'boolean' || !one(c.db, 'SELECT 1 FROM conversations WHERE id = ? AND deleted_at IS NULL', convId)) return bad()
+    const now = c.now()
+    const set = tx(c.db, () => {
+      const ok = setPrWatch(c.db, convId, on, now)
+      if (ok) emit({ db: c.db, clock: { now: c.now, random: Math.random }, now }, convStream(convId), 'conversation.prs', { conversationId: convId, prs: convPrs(c.db, convId) })
+      return ok
+    })
+    if (!set) return say(409, { error: 'pr_not_open' })
+    // What they say right now is where it starts from.
+    if (on) await syncRows(c.db, ghOf(c), many<ConvPr>(c.db, 'SELECT * FROM conv_prs WHERE conversation_id = ?', convId).filter((r) => r.state === null || r.state === 'open'), now, glabOf(c))
     return say(200, convPrs(c.db, convId))
   } },
 ]

@@ -4,9 +4,11 @@ import pkg from '../../package.json' with { type: 'json' }
 import { BRAND } from '../../shared/brand.js'
 import { classify } from '../failure.js'
 import { longPath } from '../gitexec.js'
-import type { AnswerView, Failure, LimitWindow, McpServer, Level, OpenOpts, ProviderAdapter, ProviderEvent, ProviderModelView, QuestionView, ToolKind, TurnInput, Usage } from '../model.js'
-import { redact } from '../redact.js'
+import { MS } from '../model.js'
+import type { Failure, LimitWindow, McpServer, Level, OpenOpts, ProviderAdapter, ProviderEvent, ProviderModelView, QuestionView, ToolKind, TurnInput, Usage } from '../model.js'
+import { redactEvent } from '../redact.js'
 import type * as P from './codex-protocol.js'
+import { elicitCard, type Decision } from './elicit.js'
 import { failure, RpcError, startFailure, stdioPeer, type Id } from './jsonrpc.js'
 import { answerList, outTail, questionViews, refusedWith, todoViews } from './claude.js'
 
@@ -73,7 +75,6 @@ export function codexTurnParams(threadId: string, i: TurnInput): P.TurnStartPara
     approvalPolicy: l.approvalPolicy, sandboxPolicy: sandboxPolicy(l.sandbox) }
 }
 
-type Decision = { allow: boolean; note?: string; answers?: AnswerView[]; cancelled?: true }
 /** requestUserInput questions as the app shows them (codex has no multi-select; isOther = free text allowed). */
 /** Our MCP servers as the thread's own config, on top of the person's config.toml: over the pipe, never in the argv, which any
  *  user of the machine may list (tokens and keys). */
@@ -142,10 +143,6 @@ const usageOf = (u: P.TokenUsageBreakdown, window: number | null): Usage => (!u.
   cacheRead: u.cachedInputTokens, cacheWrite: u.cacheWriteInputTokens, output: u.outputTokens, reasoning: u.reasoningOutputTokens,
   contextTokens: u.inputTokens, ...(window ? { contextWindow: window } : {}) })
 
-const isPersistenceText = (s: string) => /(?:session|always|permanent|forever|persistent)/i.test(s)
-const isOnceOption = (s: string) =>
-  /^(?:once|accept|approve|allow)(?:[_\s-]*(?:once(?:[_\s-]*only)?|this[_\s-]*time))?$/i.test(s.trim()) && !isPersistenceText(s)
-
 /** Extract the MCP tool name from a `mcpServer/elicitation/request` payload (never falls back to "mcpElicitation"). */
 export function codexElicitationTool(p: Record<string, unknown>): string {
   const nonEmpty = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
@@ -162,32 +159,6 @@ export function codexElicitationTool(p: Record<string, unknown>): string {
   return nonEmpty(p.serverName) ?? 'mcp'
 }
 
-/** Build the JSON-RPC response for `mcpServer/elicitation/request` from the user's decision. */
-export function codexElicitationResponse(p: Record<string, unknown>, d: Decision): P.McpServerElicitationRequestResponse {
-  if (d.cancelled) return { action: 'cancel', content: null, _meta: null }
-  if (!d.allow || p.mode === 'url') return { action: 'decline', content: null, _meta: null }
-  const schema = p.requestedSchema && typeof p.requestedSchema === 'object' ? (p.requestedSchema as Record<string, unknown>) : null
-  const props = schema?.properties && typeof schema.properties === 'object' ? (schema.properties as Record<string, unknown>) : null
-  const content: Record<string, P.JsonValue> = {}
-  if (props) {
-    for (const [key, raw] of Object.entries(props)) {
-      if (!raw || typeof raw !== 'object') continue
-      const f = raw as Record<string, unknown>
-      const opts: string[] = Array.isArray(f.oneOf)
-        ? f.oneOf.map((o) => (o && typeof o === 'object' && typeof (o as Record<string, unknown>).const === 'string' ? String((o as Record<string, unknown>).const) : '')).filter(Boolean)
-        : Array.isArray(f.enum) ? f.enum.filter((v): v is string => typeof v === 'string') : []
-      const chosen = opts.find(isOnceOption)
-      if (chosen !== undefined) content[key] = chosen
-      else if (f.type === 'boolean' && (key.toLowerCase() === 'persist' || isPersistenceText(key) || isPersistenceText(String(f.title ?? '')) || isPersistenceText(String(f.description ?? ''))))
-        content[key] = false
-      else if (f.default !== undefined && f.default !== null) content[key] = f.default as P.JsonValue
-    }
-  }
-  const required = Array.isArray(schema?.required) ? schema.required : []
-  if (required.some((k) => typeof k === 'string' && !Object.hasOwn(content, k))) return { action: 'decline', content: null, _meta: null }
-  return { action: 'accept', content: props ? content : null, _meta: null }
-}
-
 export const codex: ProviderAdapter = {
   id: 'codex',
   caps: { verified: true, resume: true, steer: 'native', interruptAck: true, approvals: true, compact: 'native',
@@ -196,7 +167,7 @@ export const codex: ProviderAdapter = {
     questions: false },
   async open(given, emit) {
     const o = { ...given, cwd: longPath(given.cwd) }
-    const out = (e: ProviderEvent) => emit(redact(e, o.secrets))
+    const out = (e: ProviderEvent) => emit(redactEvent(e, o.secrets))
     let threadId = ''
     // sep: an agent message ended; the next one (a steer's answer) starts after a blank line, unless a tool row splits them
     type Active = { turnId: string; level: Level; providerTurnId?: string; err?: Failure; retries: number; compact?: boolean; sep?: boolean
@@ -382,12 +353,18 @@ export const codex: ProviderAdapter = {
         }
         case 'mcpServer/elicitation/request': {
           const params = p && typeof p === 'object' ? (p as Record<string, unknown>) : {}
-          if (codexElicitationResponse(params, { allow: true }).action !== 'accept')
-            return Promise.resolve({ action: 'decline', content: null, _meta: null })
-          if (active?.level === 'full') return Promise.resolve(codexElicitationResponse(params, { allow: true }))
+          const card = elicitCard({ server: params.serverName, message: params.message, mode: params.mode, url: params.url, schema: params.requestedSchema })
+          const fields = (params.requestedSchema as { properties?: unknown } | null | undefined)?.properties
+          const reply = (d: Decision): P.McpServerElicitationRequestResponse => {
+            const a = card?.reply(d) ?? { action: 'decline' as const }
+            return { action: a.action, content: a.content && fields ? a.content : null, _meta: null }
+          }
+          if (!card || (card.plain && active?.level === 'full')) return Promise.resolve(reply({ allow: true }))
+          // A form or a link is the connector's own question; a plain yes is most often Codex asking to run its tool.
+          if (!card.plain) return ask(card.kind, card.summary, reply, undefined, card.questions, card.detail)
           const summary = typeof params.message === 'string' && params.message.trim() ? params.message
             : typeof params.serverName === 'string' && params.serverName.trim() ? params.serverName : method
-          return ask('approval', summary, (d) => codexElicitationResponse(params, d), undefined, undefined,
+          return ask('approval', summary, reply, undefined, undefined,
             { tool: codexElicitationTool(params), input: { serverName: params.serverName, message: params.message } })
         }
       }
@@ -400,18 +377,21 @@ export const codex: ProviderAdapter = {
       const agent = (await rpc.request<{ userAgent?: string } | null>('initialize', CODEX_INIT_PARAMS))?.userAgent
       rpc.notify('initialized')
       codexModels = (await rpc.request<P.ModelListResponse>('model/list', {}).catch(() => ({ data: codexModels }))).data
-      let guestOff: Record<string, P.JsonValue> | undefined
+      let config: NonNullable<P.ThreadStartParams['config']> | undefined = o.mcp?.length ? codexMcpConfig(o.mcp, agent) : undefined
       if (o.guest) {
         // A guest turn must not see MCP servers, apps or plugins from the owner's own codex config.toml; fail closed if unreadable.
-        const read = await rpc.request<{ config?: { mcp_servers?: Record<string, unknown> } } | null>('config/read', {})
-        const own = new Set((o.mcp ?? []).map((m) => m.name.replace(/[^\w-]/g, '_')))
-        guestOff = {
+        const read = await rpc.request<{ config?: { mcp_servers?: Record<string, unknown> } } | null>('config/read', { cwd: o.cwd })
+        // All servers in one table: codex splits a key on every dot, and a server's name may have one.
+        const at = 'mcp_servers.'
+        const ours = Object.entries(config ?? {})
+        config = {
           'features.apps': false,
           'features.plugins': false,
-          ...Object.fromEntries(Object.keys(read?.config?.mcp_servers ?? {}).filter((k) => !own.has(k)).map((k) => [`mcp_servers.${k}.enabled`, false])),
+          ...Object.fromEntries(ours.filter(([k]) => !k.startsWith(at))),
+          mcp_servers: { ...Object.fromEntries(Object.keys(read?.config?.mcp_servers ?? {}).map((k) => [k, { enabled: false }])),
+            ...Object.fromEntries(ours.filter(([k]) => k.startsWith(at)).map(([k, v]) => [k.slice(at.length), v])) },
         }
       }
-      const config = (guestOff || o.mcp?.length) ? { ...guestOff, ...(o.mcp?.length ? codexMcpConfig(o.mcp, agent) : {}) } : undefined
       if (o.started && o.nativeId) {
         await rpc.request('thread/resume', { threadId: o.nativeId, excludeTurns: true, ...(o.cwd !== given.cwd && { cwd: o.cwd }),
           ...(config && { config }) } satisfies P.ThreadResumeParams).catch((e) => {
@@ -468,6 +448,7 @@ export const codex: ProviderAdapter = {
         })
         if (active === me) out({ t: 'ack' })
       },
+      usage: () => rpc.request('account/rateLimits/read', null, MS.usageAsk).catch(() => null),
       busy: () => commands.size > 0 || helperTurns.size > 0,
       close: () => peer.close(),
     }

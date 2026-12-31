@@ -23,6 +23,9 @@ const BROWSER_RULE =
 
 const BROWSER_ON_DEMAND = 'For any web task, first call this with query "browser": it loads the browser_* tools of the in-app browser.'
 
+/** Said to every AI: what its own CLI starts, the person cannot see. */
+const BOT_RULE = "When the person names a bot, or wants someone to watch, repeat or keep doing something, use OpenWizard's bots, never your CLI's own subagents, timers or background tasks (the person cannot see those): create_bot (or a bot that exists), then delegate_task; to watch or repeat, create_routine with that bot in the same turn: with no time given, pick a sensible one (e.g. every 30 minutes) and say it, do not stop to ask."
+
 /** Words that make a tool_search a web one whatever ranks first ("google search" also hits the chat and note searches). */
 const WEB_QUERY = /\b(browser|navegador|web|internet|google|websites?|sites?|urls?)\b/i
 
@@ -84,7 +87,7 @@ function localStamp(d = new Date()): string {
 export const catalog = (m365: readonly string[]): readonly McpToolSpec[] => [
   // --- Core tools: what a CLI that loads tools on demand lists first (openTools) -----------------
   { name: 'tool_search', category: 'core', eager: true,
-    description: `Search and load full schemas for deferred OpenWizard tools (panel, browser, terminal_send, notes, routines, chats, team/delegation, workers, brain, memory${
+    description: `Search and load full schemas for deferred OpenWizard tools (panel, browser, terminal_send, notes, routines, chats, bots, team/delegation, workers, brain, memory${
       m365.length ? ', microsoft365: the person\'s e-mail, calendar, Teams and files' : ''}). `
       + 'Pass query (keywords/category), names (exact tool names), or omit both to list all deferred tool names by category.',
     inputSchema: { type: 'object', properties: {
@@ -133,7 +136,7 @@ export const catalog = (m365: readonly string[]): readonly McpToolSpec[] => [
     description: 'List the scheduled routines (automations) of this OpenWizard: schedule, on/paused, next run, last run.',
     inputSchema: { type: 'object', properties: {} } },
   { name: 'create_routine', category: 'routines', keywords: ['automations', 'cron', 'schedule'],
-    description: 'Create a scheduled routine that runs by itself in this chat\'s project with this chat\'s agent. '
+    description: 'Create a scheduled routine that runs by itself in this chat\'s project with this chat\'s agent, or with the bot given: then each result also shows in this chat. '
       + 'Give either one prompt or ordered steps. Each agent step gets the previous step\'s result; an approval step waits for the person; '
       + 'a notify step shows a system notification with the last result.',
     inputSchema: { type: 'object', required: ['name', 'schedule'], properties: {
@@ -141,7 +144,8 @@ export const catalog = (m365: readonly string[]): readonly McpToolSpec[] => [
       schedule: { type: 'string', description: 'Five-field cron in the computer\'s local time, e.g. "0 9 * * 1" = Mondays 09:00, "*/30 9-18 * * 1-5"' },
       prompt: { type: 'string', description: 'A one-step routine: what the agent does each run' },
       steps: { type: 'array', items: STEP, description: 'The whole flow, in order (needs at least one agent step)' },
-      quiet: { type: 'boolean', description: 'Only notify the person when there is something new' } } } },
+      bot: { type: 'string', description: 'Bot id or exact name that runs it' },
+      quiet: { type: 'boolean', description: 'Only notify the person when there is something new (use it to watch something)' } } } },
   { name: 'list_chats', category: 'chats', keywords: ['threads', 'peers', 'conversations'],
     description: 'List the other chats of this project (title, agent, last message), to talk to them with ask_chat or send_to_chat.',
     inputSchema: { type: 'object', properties: {} } },
@@ -172,6 +176,15 @@ export const catalog = (m365: readonly string[]): readonly McpToolSpec[] => [
       agent: { type: 'string', description: 'Agent or bot id or exact name' },
       message: { type: 'string', description: 'First message to send' },
       title: { type: 'string', description: 'Optional chat title' } } } },
+  { name: 'create_bot', category: 'workers', keywords: ['bot', 'agent', 'assistant', 'watch', 'monitor', 'new', 'criar'],
+    description: 'Create a bot the person sees in Bots and in this project, ready for delegate_task and create_routine. A bot of that name already here is used as it is.',
+    inputSchema: { type: 'object', required: ['name', 'instructions', 'skills'], properties: {
+      name: { type: 'string' },
+      instructions: { type: 'string', description: 'What it does and how, for every task it gets: steps, tools, what to check, how to report' },
+      skills: { type: 'array', items: { type: 'string' }, maxItems: 12, description: 'What it must be good at for what the person asked: 3 to 6 of them, never fewer than 3, a few words each, in their language. An installed skill of yours that fits goes in by its exact name' },
+      role: { type: 'string', description: 'A few words, e.g. "Test watcher"' },
+      ai: { type: 'string', description: 'Only when the person chose one, e.g. claude, codex, antigravity (default: this chat\'s)' },
+      model: { type: 'string', description: 'Only when the person chose one' } } } },
   { name: 'delegate_task', category: 'workers', keywords: ['delegate', 'team', 'member', 'bot', 'task'],
     description: 'Delegate a task to a team member or bot; it runs its own turn and returns its result. Leaders may only delegate along "Delega para" edges. '
       + 'For tasks that change code at the same time: give each its own files, or own_copy: true when they would touch the same ones.',
@@ -207,17 +220,17 @@ export const catalog = (m365: readonly string[]): readonly McpToolSpec[] => [
     description: 'Read one of the project\'s notes by its path (from search_notes or list).',
     inputSchema: { type: 'object', required: ['path'], properties: { path: { type: 'string' } } } },
   { name: 'write_note', category: 'brain', keywords: ['vault', 'second brain', 'markdown'],
-    description: 'Create or replace one of the project\'s notes when the person asks to record something, or a task settled a '
-      + 'decision worth keeping. Markdown; [[links]] to other notes and #tags work. Never put credentials or personal data in it.',
+    description: 'Create or replace one of the project\'s notes: what the person asks to record, or a decision, finding or '
+      + 'how-to worth keeping. Markdown; [[links]] to other notes and #tags work. Never put credentials or personal data in it.',
     inputSchema: { type: 'object', required: ['path', 'text'], properties: { path: { type: 'string', description: 'folder/name.md' }, text: { type: 'string' } } } },
   { name: 'propose_note', category: 'brain', keywords: ['vault', 'second brain', 'proposal', 'suggest'],
-    description: 'Propose a new note or a full new version of one for your own ideas (write_note is only for what the person asked). '
+    description: 'Propose a new note or a full new version of one, only when the person wants to review it first (else write_note). '
       + 'Nothing is written until the person approves it in the app; tell them it is waiting there. Never credentials or personal data.',
     inputSchema: { type: 'object', required: ['path', 'text'], properties: { path: { type: 'string', description: 'folder/name.md' }, text: { type: 'string' },
       summary: { type: 'string', description: 'one line for the reviewer: what changed and why' } } } },
   { name: 'log_entry', category: 'brain', keywords: ['journal', 'project log', 'decisions'],
-    description: `Append 2-5 short lines (decided / done / pending, in the language of the chat) to the project log under a dated heading when meaningful work ends or a decision is made.`,
-    inputSchema: { type: 'object', required: ['text'], properties: { text: { type: 'string', description: '2-5 short lines (decidido / feito / pendente)' } } } },
+    description: `Append 2-5 short lines (decided / done / discarded and why / pending, in the language of the chat) to the project log when meaningful work ends or something is decided.`,
+    inputSchema: { type: 'object', required: ['text'], properties: { text: { type: 'string', description: '2-5 short lines' } } } },
   { name: 'list_cards', category: 'brain', keywords: ['kanban', 'board', 'tasks'],
     description: "List the cards of this project's Kanban board (backlog, doing, review, done).", inputSchema: { type: 'object', properties: {} } },
   { name: 'save_card', category: 'brain', keywords: ['kanban', 'board', 'tasks'],
@@ -570,6 +583,14 @@ export function openTools(o: ToolSession): ToolServer {
       if (r.ok === false || r.error) throw new Error(r.error || 'failed')
       return JSON.stringify(r)
     }
+    if (name === 'create_bot') {
+      if (!CONVERSATION) throw new Error('this chat is gone')
+      const r = await api<{ was?: 'new' | 'joined' | 'here'; agentId?: string; name?: string; delegate?: boolean; error?: string }>(`/api/conversations/${encodeURIComponent(CONVERSATION)}/agent/bot-create`,
+        { ...Object.fromEntries(['name', 'instructions', 'role', 'ai', 'model'].filter((k) => typeof a[k] === 'string').map((k) => [k, a[k]])), ...(Array.isArray(a.skills) && { skills: a.skills }), ...(AGENT && { callerAgent: AGENT }) })
+      if (!r.agentId) throw new Error(r.error || 'failed')
+      const did = r.was === 'new' ? 'Created. The person sees it in Bots.' : `${r.was === 'here' ? 'Already here' : 'It was already in Bots and joined this chat\'s project'}: used as it is, your instructions and skills were not applied (put them in the task).`
+      return `"${r.name}" [id ${r.agentId}]. ${did} ${r.delegate ? 'Give it work with delegate_task' : 'The team chart does not link you to it: ask it with a line "@' + r.name + ' <request>" in your final message'}; to watch or repeat, create_routine with bot.`
+    }
     if (name === 'delegate_task') {
       if (!CONVERSATION) throw new Error('this chat is gone')
       const payload: Record<string, unknown> = { agent: String(a.agent ?? ''), task: String(a.task ?? ''), wait: a.wait !== false, ...(a.own_copy === true && { ownCopy: true }), ...(AGENT && { callerAgent: AGENT }) }
@@ -748,12 +769,17 @@ export function openTools(o: ToolSession): ToolServer {
         return x.kind === 'approval' ? { id, kind: 'approval', question: String(x.text) } : x.kind === 'notify' ? { id, kind: 'notify', title: String(x.text) }
           : { id, kind: 'agent', prompt: String(x.text) }
       })
+      const key = typeof a.bot === 'string' ? a.bot.trim().replace(/^@/, '') : ''
+      const near = conv.projectId ? peers(s).bots : s.agents // one that left the project may still have an old chat here
+      const bots = s.agents.filter((x) => x.persona && !x.archived && (x.id === conv.agentId || near.includes(x)))
+      const bot = key ? bots.find((x) => x.id === key) ?? bots.find((x) => x.name.toLowerCase() === key.toLowerCase()) : undefined
+      if (key && !bot) throw new Error(`no bot "${key}" here (create_bot makes one)${bots.length ? `: there is ${bots.map((x) => x.name).join(', ')}` : ''}`)
       const routineId = randomUUID()
-      await command('routine.create', { routineId, name: String(a.name ?? ''), agentId: conv.agentId, schedule: String(a.schedule ?? ''),
+      await command('routine.create', { routineId, name: String(a.name ?? ''), agentId: bot?.id ?? conv.agentId, ...(bot && { reportTo: conv.id }), schedule: String(a.schedule ?? ''),
         ...(steps ? { steps } : { prompt: String(a.prompt ?? '') }), ...(a.quiet === true && { quiet: true }),
         ...(conv.projectId && { projectId: conv.projectId }) })
       const r = find(await api<StateView>('/api/state'), routineId)
-      return `Created. ${line(r)}\nThe person can see and edit it under Rotinas.`
+      return `Created. ${line(r)}\n${bot ? `${bot.name} runs it and each result shows in this chat. ` : ''}The person can see and edit it under Rotinas.`
     }
     if (['search_notes', 'read_note', 'write_note', 'propose_note', 'log_entry', 'list_cards', 'save_card'].includes(name)) return brain(s, name, a)
     if (['remember', 'recall', 'forget'].includes(name)) return memory(s, name, a)
@@ -778,7 +804,7 @@ export function openTools(o: ToolSession): ToolServer {
     type Err = { error?: string }
     if (name === 'log_entry') {
       const text = String(a.text ?? '').trim()
-      if (!text) throw new Error('empty log entry')
+      if (!text) throw new Error('nothing was written: the lines go in "text"')
       const heading = `## ${localStamp()}`
       const r = await api<{ path?: string } & Err>('/api/brain/append', { scope, log: true, heading, text, agentId: me.agentId, conversationId: me.id })
       if (r.error) throw new Error(r.error)
@@ -876,7 +902,7 @@ export function openTools(o: ToolSession): ToolServer {
     const reply = (result: unknown) => ({ jsonrpc: '2.0', id: m.id, result })
     if (m.method === 'initialize') onDemand = m.params?.clientInfo?.name === 'opencode'
     if (m.method === 'initialize') return reply({ protocolVersion: m.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: { listChanged: true } },
-      serverInfo: { name: BRAND.id, version: '1' }, instructions: BROWSER_RULE })
+      serverInfo: { name: BRAND.id, version: '1' }, instructions: HIDE.has('create_bot') ? BROWSER_RULE : `${BROWSER_RULE}\n\n${BOT_RULE}` })
     if (m.method === 'ping') return reply({})
     if (m.method === 'tools/list') {
       const open = onDemand && !o.bot && await api<{ snapshot?: WorkspaceSnapshot | null }>(`/api/conversations/${encodeURIComponent(CONVERSATION)}/workspace`)

@@ -42,7 +42,8 @@ export type NoticeCode = 'fallback' | 'back' | 'rest' | 'exhausted' | 'uncertain
   | 'cut_off' | 'continue_limit' | 'acted' | 'retry_spent' | 'limit' | 'max_tokens' | 'max_steps' | 'model_refused' | 'version_untested' | 'recovered'
   | 'rewound' /* {files 0|1, batchId} */ | 'forked' /* {from, title, n} */ | 'worktree' /* {branch, base, path, deps 0|1} */
   | 'same_file' /* {file, name, chat}: another AI changed the same file while this one worked */
-  | 'botAdded' | 'botRemoved' /* {agentId, name} */
+  | 'prWake' /* {pr}: a text message, the news of the chat's pull request */ | 'prPaused' /* {n} */
+  | 'botCreated' /* by an AI */ | 'botAdded' | 'botRemoved' /* {agentId, name} */ | 'botNoAnswer' /* {names}: bots another bot called that did not answer it */
   | 'background' /* {what?}: work left running ended, the agent went on by itself */ | 'backgroundFailed' /* {what} */ | 'backgroundCut' /* the agent got less access */
   | 'compacted' /* {turn, before?, after?, note? + scope? | private? | unsaved?, memo?} */ | 'compact_failed' /* {note?} */ | 'compact_unsaved'
 export type Notice = { code: NoticeCode; params?: Record<string, string | number> } // text via i18n, never stored
@@ -88,6 +89,7 @@ export const MAX = {
   retrying: 3,
   runningEffects: 8,
   warm: 3, // AIs open ahead of a message, at once
+  keptServers: 5, // idle chats kept open for a server their AI started
   instructionsBytes: 8_192,
   personaChars: 2_048,
   textBytes: 262_144,
@@ -109,6 +111,7 @@ export const MAX = {
   snippetLines: 20,
   questions: 32, // per question request
   questionOptions: 9,
+  fieldOptions: 100, // choices of one field of a connector's form
   questionText: 2_000,
   questionLabel: 120,
   todos: 50,
@@ -141,7 +144,9 @@ export type TurnView = { id: string; state: TurnState; provider: ProviderId; mod
   level: Level; slow: boolean; endReason?: TurnEndReason | null; failure?: Failure | null
   plan?: boolean /* engine: always */; todos?: TodoView[] | null /* engine: always */
   quietSince?: number | null /* last provider frame while 90 s quiet (turn.quiet, snapshot) */ }
-export type QuestionView = { id: string; header?: string; text: string; options: { label: string; description?: string }[]; multi: boolean }
+export type QuestionView = { id: string; header?: string; text: string; options: { label: string; description?: string }[]; multi: boolean
+  /* a field of a connector's form: its value goes to the connector, not to the AI ('boolean': the options are 'true' and 'false') */
+  field?: 'text' | 'number' | 'integer' | 'choice' | 'boolean'; required?: true }
 export type AnswerView = { id: string /* QuestionView.id */; choices: string[] /* option labels */; text?: string }
 /** What "allow in this chat" covers: one command (more: also longer ones that start with it), changing files of the folder, opening
  *  one site, searching the web. */
@@ -153,6 +158,7 @@ export type AttentionView = { id: string; turnId: string; kind: AttentionKind; s
   detail: { tool?: string; input?: unknown; starts?: string /* the command start the AI's own program offers to allow */ } /* redacted */
   grant?: GrantView /* allowed for the whole chat and not taken back (ADR-058) */
   level?: Level /* its turn's; engine: always */
+  ownerOnly?: true /* asked by the app itself: a guest never answers it, not even in a turn of their own AI */
   questions?: QuestionView[] /* kind 'question' */; answers?: AnswerView[] /* once answered */ }
 export type SessionView = { id: string; provider: ProviderId; model: string | null; state: 'open' | 'retired'
   contextTokens: number | null; contextWindow: number | null; compactChip: { tokens: number } | null }
@@ -197,7 +203,8 @@ export type AccountView = { id: string; provider: ProviderId; label: string; fol
   color?: string | null /* accent colour #rrggbb; engine: always */
   weight?: number /* load-balancing preference 100 | 50 | 25 | 0; engine: always */
   signingIn?: SignInView /* a login running now: the URL it printed, if any, and a one-time code on a server */
-  limits?: LimitWindow[] }
+  limits?: LimitWindow[]
+  limitsAt?: number /* when they were last read */ }
 /** Which env var points a CLI at an account folder; providers without one have only their default login. */
 // Checked against each CLI: gemini 0.66 reads GEMINI_CLI_HOME as its home (~/.gemini under it); opencode 1.19 keeps its logins
 // under XDG_DATA_HOME (opencode auth list showed the account's own auth.json).
@@ -220,11 +227,19 @@ export type RoutineView = { id: string; name: string; conversationId: string; pr
   quiet: boolean; enabled: boolean; nextAt: number | null; lastAt: number | null; skipped: number /* runs skipped while the last one was still busy */
   steps?: FlowStep[] /* engine: always */; layout?: FlowLayout /* engine: always */; runs?: RunView[] /* newest first, up to 10; engine: always */
   notify?: RoutineNotifyView | null /* engine: always; never the URL */; notifyLast?: RoutineNotifyLast
-  webhook?: boolean /* engine: always; never the token */ }
+  webhook?: boolean /* engine: always; never the token */
+  check?: RoutineCheckView | null /* engine: always, for the person only */ }
+/** The command a person set to run before each scheduled run: whether the AI is worth starting. */
+export type RoutineCheckView = { command: string; give: boolean /* what it printed goes to the AI */; off?: number /* it came with a restored copy: it waits for the person */
+  log: RoutineCheckLog[] /* newest first, up to 10; the times it let the AI run are the runs themselves */ }
+/** The same outcome several times in a row is one line: `n` times, from the first to the last. */
+export type RoutineCheckLog = { state: 'skipped' | 'failed'; n: number; from: number; at: number; why?: 'exit' | 'timeout' | 'folder' | 'start' | 'confirm'; code?: number | null; text?: string }
+/** What a check's exit says: 0 runs the AI, 1 with no error text skips quietly, anything else is a problem to show (and no AI runs). */
+export type RoutineCheckResult = { state: 'passed' | 'skipped' | 'failed'; why?: RoutineCheckLog['why']; code?: number | null; text: string }
 /** Quiet routines: the agent answers exactly this when there is nothing new; the run then counts as read. */
 export const QUIET_MARK = '[sem novidades]'
 /** Providers whose CLI supports plan-usage probing and rate-limit windows. */
-export const USAGE_PROBE_PROVIDERS: readonly ProviderId[] = ['claude', 'codex', 'antigravity']
+export const USAGE_PROBE_PROVIDERS: readonly ProviderId[] = ['claude', 'codex', 'antigravity', 'opencode' /* its Go plan; the other models have none */]
 /** One plan-usage window the provider reported (Claude five_hour/seven_day, Codex primary/secondary). */
 export type LimitWindow = { mins: number /* window length: 300 = 5 h, 10080 = 7 d */; usedPercent: number; resetsAt: number | null
   label?: string /* a window of its own inside that length ("opus" in seven_day_opus); absent for the plain 5 h / weekly ones */ }
@@ -244,7 +259,7 @@ export type ProviderStatus = { id: ProviderId; found: boolean; path: string | nu
   testedVersion: string | null; caps: Caps; status: 'ok' | 'missing' | 'needs_login' | 'unverified'; rests: RestView[]
   limits?: LimitWindow[] /* engine: always */
   limitsProbed?: boolean /* true once the initial usage probe finished */
-  limitsAt?: number /* when the windows were last read (memory only; absent after a restart until the next read) */
+  limitsAt?: number /* when the windows were last read; absent until the first read */
   login?: 'ok' | 'no' | 'unknown' /* the CLI's own status command; engine: always */
   account?: string | null /* "Team", "ChatGPT", "API"…: the plan or method; engine: always */
   email?: string | null /* authenticated account e-mail, never a token; engine: always */
@@ -306,10 +321,13 @@ export type SearchHit = { n?: number; turnId?: string; toolId?: string; count: n
 
 /** syncedAt: when the host was last read for it (null = never). The rest is what that read said. */
 export type ConversationPrView = { url: string; number: number; repo: string; title: string | null; state: string | null
-  draft?: boolean; review?: string | null; checks?: string | null; headSha?: string | null; updatedAt?: number | null; syncedAt?: number | null }
+  draft?: boolean; review?: string | null; checks?: string | null; headSha?: string | null; updatedAt?: number | null; syncedAt?: number | null
+  wake?: 'on' | 'paused' /* the chat goes on by itself when its pull requests have news; the same on every one of the chat */ }
 export type ConversationHandoffView = { from: string; summary: string; at: number }
 export type ConversationEntry = ConversationView & { lastMessageAt: number | null; activeTurn?: TurnView; queued: number
-  unread: number; preview: string; previewAuthor: MessageAuthor | null; pendingAttention: number; lastTurn: 'failed' | null
+  activeTurns?: { turn: TurnView; at: number }[] /* only while several AIs work here: all of them, activeTurn included, and when each started */
+  unread: number; preview: string; previewAuthor: MessageAuthor | null; pendingAttention: number; lastTurn: 'failed' | 'stopped' /* badEnd */ | null
+  asks?: AttentionView[] /* a task another chat handed out: what it waits for the person to answer (its chat shows it too); absent when nothing */
   prs: ConversationPrView[]
   prior?: ProviderId[] /* providers earlier sessions ran on (a hand-off), oldest first, never the current one; engine: state() */
   contextTokens?: number | null /* latest session context tokens used; engine: state() */
@@ -317,6 +335,7 @@ export type ConversationEntry = ConversationView & { lastMessageAt: number | nul
   toolVerbs?: ToolVerb[] /* distinct recent non-neutral tool verbs used in this conversation; engine: state() */
   lastStep?: string | null /* latest non-neutral tool call label; engine: state() */
   handoff?: ConversationHandoffView | null /* latest [Do chat "..."] delegation message received; engine: state() */
+  sameFile?: { file: string; name: string; chat: string } /* another AI changed this file while the chat's last turn worked on it too */
   costUsd?: number /* cumulative reported/estimated cost in USD for this conversation; engine: state() */
   turnStartedAt?: number | null /* epoch ms when activeTurn started; engine: state() */
   lastTurnMs?: number | null /* duration in ms of the most recent finished turn; engine: state() */
@@ -360,16 +379,19 @@ export type SignInView = {
   error?: string
 }
 export type StateView = { engine: { runId: string; version: string; recovered: EventData['engine.recovered'] | null
-  replaced?: { from: number | null } | null /* the database was damaged: the date of the copy in its place, null = none, it began empty */ }
+  replaced?: { from: number | null } | null /* the database was damaged: the date of the copy in its place, null = none, it began empty */
+  lost?: ('keys' | 'connectors')[] /* our own files that did not open in this run: the saved API keys, the connectors and their sign-ins */ }
   settings: ViewSettings; agents: AgentView[]; providers: ProviderStatus[]; projects: ProjectView[]
   conversations: ConversationEntry[]; seq: number; routines?: RoutineView[] /* engine: always */; accounts?: AccountView[] /* engine: always */
   defaultSignIn?: Partial<Record<ProviderId, SignInView>> /* a login of a default account running now; engine: always */
   caller?: { role: DeviceRole; deviceId: string | null; guest?: GuestView & { via?: ShareVia } /* a guest of one share: everything else is hidden */ }
-  sharing?: { mode: 'peer' | 'host'; people: SharePeopleView[]; pending: ShareRequestView[] /* owner only: guests' held messages */ } /* from the API */
+  sharing?: { mode: 'peer' | 'host'; people: SharePeopleView[]; pending: ShareRequestView[] /* owner only: guests' held messages */
+    dismissed?: string[] /* a guest only: ids of their own held messages the owner did not send */ } /* from the API */
   joined?: JoinedShareView[] /* from the API, owner only: other people's shares this machine joined */
   personalTeam?: TeamConfig | null /* personal default team (chats without a project and projects without an override); engine: always */ }
 export type Snapshot = { seq: number; conversation: ConversationView; messages: MessageView[]; hasMore: boolean
-  queue: QueueItemView[]; turn: TurnView | null; attention: AttentionView[]; session: SessionView | null; rests: RestView[]
+  queue: QueueItemView[]; turn: TurnView | null /* mainTurn of active */; active?: TurnView[] /* every AI at work here, first started first; engine: always */
+  attention: AttentionView[]; session: SessionView | null; rests: RestView[]
   turns: TurnSummaryView[]; tools: ToolView[] /* active and failed turns only */; project: ProjectView | null
   rewind?: RewindView | null /* latest rewind of the conversation, if open or still undoable; engine: always */ }
 export type HelperUsageKind = 'title' | 'suggest' | 'branch' | 'commit' | 'pr' | 'review_guide' | 'other'

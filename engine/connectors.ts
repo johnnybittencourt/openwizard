@@ -13,6 +13,7 @@ import { CONNECTOR_BRANDS, type BrandId, type ConnectorTestStage } from '../shar
 import { isM365Cap, isWorkiqAuthPrompt, isWorkiqCommand, NON_INTERACTIVE_WORKIQ_ENV, type M365Cap } from '../shared/m365.js'
 import { isLocalLoopbackHost } from '../shared/routineNotify.js'
 import type { Route, RouteCtx } from './api.js'
+import { mayWrite, readKept, writeDurable } from './durable.js'
 import type { CliTokenStore } from './ghLogin.js'
 import { OAuthError, type OAuthStore, type OAuthTokens } from './mcpOAuth.js'
 import type { Bin, McpServer } from './model.js'
@@ -156,31 +157,6 @@ function hasConfirmedM365(c: Pick<ConnectorView, 'needsSignIn' | 'm365'>, s: Sec
 export const connectorsFile = (dataDir: string): string => path.join(dataDir, CONNECTORS_FILE)
 export const connectorSecretsFile = (dataDir: string): string => path.join(dataDir, SECRETS_FILE)
 
-/** Atomic write via temp file in the same directory + rename. */
-function writeAtomic(file: string, content: string, mode?: number): void {
-  const dir = path.dirname(file)
-  fs.mkdirSync(dir, { recursive: true })
-  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${randomUUID()}.tmp`)
-  try {
-    fs.writeFileSync(tmp, content, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8')
-    if (mode !== undefined && !WIN) fs.chmodSync(tmp, mode)
-    fs.renameSync(tmp, file)
-  } catch (e) {
-    try {
-      fs.rmSync(tmp, { force: true })
-    } catch { /* best effort */ }
-    throw e
-  }
-}
-
-function readJsonFile(file: string): unknown {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'))
-  } catch {
-    return undefined
-  }
-}
-
 function parseOAuthTokens(raw: unknown): OAuthTokens | undefined {
   if (!isObj(raw)) return undefined
   if (
@@ -207,13 +183,16 @@ function parseOAuthTokens(raw: unknown): OAuthTokens | undefined {
       : {}),
     authorizationServer: raw.authorizationServer,
     clientId: raw.clientId,
+    ...(isObj(raw.clientSecret) && typeof raw.clientSecret.value === 'string' && (raw.clientSecret.how === 'basic' || raw.clientSecret.how === 'post')
+      ? { clientSecret: { value: raw.clientSecret.value, how: raw.clientSecret.how } }
+      : {}),
     resource: raw.resource,
     ...(typeof raw.scope === 'string' && raw.scope ? { scope: raw.scope } : {}),
   }
 }
 
 function readStoredList(dataDir: string): ConnectorView[] {
-  const raw = readJsonFile(connectorsFile(dataDir))
+  const raw: unknown = JSON.parse(readKept(connectorsFile(dataDir)) ?? '[]')
   if (!Array.isArray(raw)) return []
   const out: ConnectorView[] = []
   for (const item of raw) {
@@ -295,12 +274,7 @@ function parseGraphTokens(raw: unknown): GraphTokens | undefined {
 }
 
 function readSecrets(dataDir: string): SecretsMap {
-  let raw: unknown
-  try {
-    raw = JSON.parse(readSecretFile(connectorSecretsFile(dataDir)) ?? '')
-  } catch {
-    raw = undefined
-  }
+  const raw: unknown = JSON.parse(readSecretFile(connectorSecretsFile(dataDir)) ?? '{}')
   if (!isObj(raw)) return {}
   const out: SecretsMap = {}
   for (const [id, entry] of Object.entries(raw)) {
@@ -318,6 +292,7 @@ function readSecrets(dataDir: string): SecretsMap {
     const oauth = parseOAuthTokens(entry.oauth)
     const cliToken = typeof entry.cliToken === 'string' && entry.cliToken.length > 0 ? entry.cliToken : undefined
     const graph = parseGraphTokens(entry.graph)
+    if (graph) registerGraph(graph) // also at the start, before the first renewal
     if (Object.keys(env).length || Object.keys(headers).length || oauth || cliToken || graph) {
       out[id] = {
         ...(Object.keys(env).length ? { env } : {}),
@@ -336,7 +311,8 @@ function writeStoredList(dataDir: string, list: ConnectorView[]): void {
     const { signedIn: _s, ...persisted } = c
     return persisted
   })
-  writeAtomic(connectorsFile(dataDir), JSON.stringify(clean, null, 2))
+  mayWrite(connectorsFile(dataDir))
+  writeDurable(connectorsFile(dataDir), JSON.stringify(clean, null, 2))
 }
 
 function writeSecrets(dataDir: string, secrets: SecretsMap): void {
@@ -348,6 +324,7 @@ function registerKnownSecrets(values: Iterable<string>): void {
     if (v.length >= 6) knownSecrets.add(v)
   }
 }
+const registerGraph = (t: GraphTokens): void => registerKnownSecrets([t.access, `Bearer ${t.access}`, ...(t.refresh ? [t.refresh] : [])])
 
 /** Signed in: a stored token (OAuth, CLI) or, for Microsoft 365 / 'app', a confirmed tier (Work IQ full or Graph base). */
 function signedInOf(c: ConnectorView, s: SecretEntry | undefined): boolean | undefined {
@@ -423,7 +400,7 @@ export function writeGraphTokens(dataDir: string, id: string, tokens: GraphToken
   const secrets = readSecrets(dataDir)
   const prev = secrets[id]
   if (!tokens && !prev?.graph) return
-  if (tokens) registerKnownSecrets([tokens.access, `Bearer ${tokens.access}`, ...(tokens.refresh ? [tokens.refresh] : [])])
+  if (tokens) registerGraph(tokens)
   const base: SecretEntry = prev ?? {}
   const { graph: _g, ...rest } = base
   const next: SecretEntry = tokens ? { ...rest, graph: tokens } : rest
@@ -1153,11 +1130,12 @@ async function testRemoteConnector(c: Connector, timeoutMs: number): Promise<Con
   const post = async (
     payload: Record<string, unknown>,
     sessionId?: string,
+    protocol?: string,
   ): Promise<{ msg: unknown; sessionId?: string }> => {
     const res = await fetch(c.url!, {
       method: 'POST',
       signal: ctl.signal,
-      headers: { ...baseHeaders, ...(sessionId ? { 'mcp-session-id': sessionId } : {}) },
+      headers: { ...baseHeaders, ...(sessionId ? { 'mcp-session-id': sessionId } : {}), ...(protocol ? { 'mcp-protocol-version': protocol } : {}) },
       body: JSON.stringify(payload),
     })
     const nextSession = res.headers.get('mcp-session-id') ?? sessionId
@@ -1196,11 +1174,12 @@ async function testRemoteConnector(c: Connector, timeoutMs: number): Promise<Con
         clientInfo: { name: BRAND.id, version: pkg.version },
       },
     })
-    unwrap(init.msg)
+    const hello = unwrap(init.msg)
+    const protocol = isObj(hello) && typeof hello.protocolVersion === 'string' ? hello.protocolVersion : undefined
     stage = 'tools'
     // Best-effort initialized notification for strict Streamable HTTP servers.
-    await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, init.sessionId).catch(() => {})
-    const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, init.sessionId)
+    await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, init.sessionId, protocol).catch(() => {})
+    const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, init.sessionId, protocol)
     return { ok: true, tools: extractTools(unwrap(list.msg)) }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
@@ -1327,6 +1306,16 @@ export const connectorRoutes: Route[] = [
       const conn = getConnector(c.dirs.data, id)
       if (!conn) return { status: 404, body: { error: 'not_found' } }
       let outcome = await testConnector(conn)
+      const refused = () => !outcome.ok && outcome.stage === 'auth' && /^HTTP 401\b/.test(outcome.error ?? '')
+      if (c.oauth && hasOAuth && refused()) {
+        // The service ended this login before its time: renew it once, and only then ask for a new sign-in.
+        const renewed = await c.oauth.refreshIfNeeded(id, { force: true })
+        if (renewed.refreshed) outcome = await testConnector(getConnector(c.dirs.data, id) ?? conn)
+        if (renewed.ok && refused()) {
+          c.oauth.cancelTimer(id)
+          setConnectorNeedsSignIn(c.dirs.data, id, true)
+        }
+      }
       if (isM365Connector(conn) && !outcome.ok && (outcome.error === 'needs_sign_in' || isWorkiqAuthPrompt(outcome.error))) {
         markWorkiqExpired(c.dirs.data, id, c.now())
         outcome = { ok: false, error: 'needs_sign_in', stage: 'auth' }

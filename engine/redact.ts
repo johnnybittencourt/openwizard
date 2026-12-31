@@ -70,6 +70,16 @@ export function redact<T>(v: T, known: ReadonlySet<string> = knownSecrets): T {
   return mapStrings(v, (x) => scrubSecrets(re ? x.replace(re, '<redacted>') : x))
 }
 
+/** redact() for a provider's event. The address in a connector's "open this link" card stays as it came, a one-time code in it
+ *  included: hidden, it would open nothing. One that carries a secret of ours is hidden like the rest. */
+export function redactEvent<T extends object>(e: T, known: ReadonlySet<string> = knownSecrets): T {
+  const out = redact(e, known)
+  const link = (x: object) => { const d = (x as { t?: string; detail?: { tool?: string; input?: { url?: unknown } } | null }).detail; return d?.tool === 'connector_link' ? d.input : undefined }
+  const from = link(e), to = link(out)
+  if (from && to && typeof from.url === 'string' && ![...known].some((k) => k.length >= 6 && (from.url as string).includes(k))) to.url = from.url
+  return out
+}
+
 /** Deep copy of v with each folder replaced by its label (longest first), and the home folder by "~": what another person
  *  reads (a share guest, a log) never carries a path of this machine nor the user name inside one. A folder matches as
  *  written, with "/" or with JSON-escaped "\\" separators; never as the start of a longer name ("/home/ana" ≠ "/home/anabel"). */

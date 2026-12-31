@@ -104,3 +104,44 @@ test('the store draws text once per frame and keeps only the last chats left, ne
   assert.deepEqual(loaded(), ['c1'], 'a reset keeps the open chat only')
   leave()
 })
+
+test('the page notices an event stream that went silent, answered or not, and asks again; closing it is final', async (t) => {
+  const vite = await createServer({ configFile: false, logLevel: 'error', appType: 'custom', optimizeDeps: { noDiscovery: true }, ssr: { noExternal: ['react'] }, server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    plugins: [{ name: 'fake-react', enforce: 'pre', resolveId: (id) => (id === 'react' ? '\0react' : null), load: (id) => (id === '\0react' ? REACT : null) }] })
+  t.after(() => vite.close())
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)) }
+  let asked = 0
+  let answers = true
+  let out!: ReadableStreamDefaultController<Uint8Array>
+  Object.assign(globalThis, { window: globalThis, location: { hash: '', pathname: '/', search: '' }, fetch: (_u: string, init: RequestInit) => new Promise<Response>((ok, no) => {
+    asked++
+    if (answers) ok(new Response(new ReadableStream<Uint8Array>({ start: (c) => void (out = c) })))
+    const body = answers ? out : null
+    init.signal!.addEventListener('abort', () => (no(new Error('aborted')), body?.error(new Error('aborted'))))
+  }) })
+  const E = await vite.ssrLoadModule('/ui/src/engine.ts') as { listen(h: object): { close(): void } }
+  let down = 0
+  const stream = E.listen({ onOpen: () => {}, onEvent: () => {}, onDown: () => down++ })
+  await settle()
+  const pass = async (n: number, ping = false) => {
+    for (let i = 0; i < n; i++) {
+      if (ping) out.enqueue(new TextEncoder().encode(': ping\n\n'))
+      await settle()
+      t.mock.timers.tick(15_000)
+      await settle()
+    }
+  }
+  await pass(10, true)
+  assert.deepEqual([asked, down], [1, 0], 'pings are enough')
+  answers = false
+  await pass(3)
+  assert.deepEqual([asked, down], [1, 1], 'a minute of silence')
+  t.mock.timers.tick(2_000)
+  await settle()
+  await pass(4)
+  assert.deepEqual([asked, down], [2, 2], 'nor does it wait forever for an answer')
+  stream.close()
+  await pass(4)
+  assert.equal(asked, 2)
+})

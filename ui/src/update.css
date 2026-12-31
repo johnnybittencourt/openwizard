@@ -19,104 +19,6 @@
   color: var(--danger-text);
 }
 
-/* Variant: sidebar strip (docked flat above the sidebar footer). */
-.updn[data-variant="strip"] {
-  flex: none;
-  margin: 0;
-  min-height: var(--ctl-32);
-  padding: var(--space-2) var(--space-4) var(--space-2) var(--space-12);
-  border-top: 1px solid var(--border);
-  border-right: 1px solid var(--border);
-  border-radius: 0;
-  background: var(--bg-app);
-  white-space: nowrap;
-}
-.updn[data-variant="strip"] .updn-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.updn[data-variant="strip"] .updn-action { height: var(--ctl-24); padding-inline: var(--space-8); font-size: var(--fs-12); }
-
-/* Variant: inline notice inside a Providers settings card. */
-.updn[data-variant="inline"] {
-  padding: var(--space-8) var(--space-10);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-8);
-  background: var(--bg-app);
-}
-
-/* Variant: icon-only check button in the sidebar footer (idle/checking). */
-.updn-icon-wrap {
-  margin-left: auto;
-  display: inline-flex;
-}
-
-.updn-icon-btn[aria-disabled="true"] {
-  cursor: default;
-}
-
-/* Variant: compact pill in the sidebar footer when an app update is active. */
-.updn[data-variant="pill"] {
-  margin-left: auto;
-  min-width: 0;
-  max-width: calc(100% - 40px);
-  padding: 2px var(--space-6);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-8);
-  background: var(--surface);
-}
-
-.updn-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: var(--space-6);
-  color: inherit;
-  text-decoration: none;
-}
-
-.updn-main-btn {
-  padding: 0;
-  border: 0;
-  background: none;
-  text-align: left;
-  cursor: pointer;
-}
-
-.updn-main-btn[aria-disabled="true"] {
-  cursor: default;
-}
-
-.updn-main > svg {
-  flex: none;
-  color: var(--text-3);
-}
-
-.updn[data-state="ready"] .updn-main > svg,
-.updn[data-state="done"] .updn-main > svg {
-  color: var(--success-text);
-}
-
-.updn[data-state="failed"] .updn-main > svg {
-  color: var(--danger-text);
-}
-
-.updn-label {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.updn[data-variant="pill"] .updn-label {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.updn-action {
-  flex: none;
-  height: var(--ctl-24);
-  padding: 0 var(--space-8);
-  font-size: var(--fs-12);
-}
-
 .updn-ext {
   flex: none;
   display: inline-flex;
@@ -133,17 +35,6 @@
 
 .updn-ext:hover {
   background: var(--hover);
-  color: var(--text);
-}
-
-.updn-x {
-  flex: none;
-  width: var(--ctl-24);
-  height: var(--ctl-24);
-  color: var(--text-3);
-}
-
-.updn-x:hover {
   color: var(--text);
 }
 
@@ -182,12 +73,6 @@
   font-size: var(--fs-12);
   color: var(--text-2);
   text-align: left;
-}
-
-.updn[data-variant="icon"] .updn-notes,
-.updn[data-variant="pill"] .updn-notes {
-  left: auto;
-  right: 0;
 }
 
 .updn:hover .updn-notes,

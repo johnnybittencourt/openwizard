@@ -3,6 +3,7 @@
 import { isLogEntryTool } from './logNudge.js'
 import { steerOf } from './rows.js'
 import { isNeutralTool, stepLabel } from './tools.js'
+import { badEnd, isWorker, mainTurn, turnsAtWork } from '../threadState.js'
 import {
   countsAsUnread, previewOf, type ActionView, type AnyEvent, type AttachmentView, type AttentionView, type ConversationEntry, type ConversationPrView, type MessageView, type ProviderId,
   type QueueItemView, type RewindView, type SessionView, type Snapshot, type StateView, type ToolDetail, type ToolKind, type ToolVerb, type ToolView, type TurnSummaryView,
@@ -18,7 +19,7 @@ export type Pending = { messageId: string; commandId: string; text: string; atta
   create?: { agentId: string; projectId: string | null
     worktree?: { prefix?: string; base?: string; fromOrigin?: boolean } /* "Novo worktree": POST /api/worktrees runs first (idempotent, same conversation id) */ } /* first send of a new draft */ }
 export type Conv = { id: string; loaded: boolean; seq: number; messages: MessageView[] /* by n, visible only */; hasMore: boolean
-  queue: QueueItemView[]; turn: TurnView | null; attention: Record<string, AttentionView>; session: SessionView | null
+  queue: QueueItemView[]; turn: TurnView | null /* mainTurn of active */; active?: TurnView[]; attention: Record<string, AttentionView>; session: SessionView | null
   turns: Record<string, TurnSummaryView>; tools: Record<string /* turnId */, ToolView[]>
   details: Record<string /* turnId:toolId */, ToolDetail | 'missing'>; pending: Pending[]
   unreadFrom: number | null /* readN frozen at open, null until opened */; error: 'gone' | 'failed' | null /* last snapshot fetch */
@@ -168,7 +169,7 @@ export function reduce(s: AppState, a: Action): AppState {
           ? { startedAt: latestTurn.startedAt, endedAt: latestTurn.endedAt }
           : prev.lastTurnTiming ?? null
       return put({ ...prev, loaded: true, error: null, seq: snap.seq, messages: [...snap.messages].sort(byN), hasMore: snap.hasMore,
-        queue: snap.queue, turn: snap.turn, attention: index(snap.attention), session: snap.session, turns: index(snap.turns), tools,
+        queue: snap.queue, turn: snap.turn, active: turnsAtWork(snap), attention: index(snap.attention), session: snap.session, turns: index(snap.turns), tools,
         rewind: snap.rewind ?? null, pending: prev.pending.filter((p) => !ids.has(p.messageId)), unreadFrom: prev.unreadFrom ?? from,
         liveTurnStart: snap.turn ? { turnId: snap.turn.id, at: turnSummary?.startedAt ?? prev.liveTurnStart?.at ?? Date.now() } : null,
         livePreview: null,
@@ -187,7 +188,7 @@ export function reduce(s: AppState, a: Action): AppState {
       const replied = new Set(messages.map((m) => m.turnId))
       const stays = (id: string) => {
         const t = c.turns[id]
-        return !cut || replied.has(id) || c.turn?.id === id || (!!t && (t.anchorN !== null ? t.anchorN >= first!.n : t.startedAt >= first!.createdAt))
+        return !cut || replied.has(id) || turnsAtWork(c).some((x) => x.id === id) || (!!t && (t.anchorN !== null ? t.anchorN >= first!.n : t.startedAt >= first!.createdAt))
       }
       const only = <T,>(r: Record<string, T>) => Object.fromEntries(Object.entries(r).filter(([k]) => stays(k)))
       return put({ ...c, messages, hasMore: c.hasMore || cut, turns: only(c.turns), tools: only(c.tools), details: {}, unreadFrom: null })
@@ -244,6 +245,10 @@ export function reduce(s: AppState, a: Action): AppState {
       return event(s, a.e)
   }
 }
+
+/** The turns at work after one of them changed: each keeps its place, a new one goes last. */
+const withTurn = (list: TurnView[], t: TurnView, active: boolean): TurnView[] =>
+  !active ? list.filter((x) => x.id !== t.id) : list.some((x) => x.id === t.id) ? list.map((x) => (x.id === t.id ? t : x)) : [...list, t]
 
 function event(s0: AppState, e: AnyEvent): AppState {
   // A replay (store.load buffers events while a snapshot loads) skips the sidebar but still reaches the conversation, guarded by its own seq.
@@ -359,6 +364,7 @@ function event(s0: AppState, e: AnyEvent): AppState {
   if (!c0?.loaded || e.seq <= c0.seq) return out
   const c: typeof c0 = { ...c0, seq: e.seq }
   const put = (x: typeof c0) => ({ ...out, convs: { ...out.convs, [convId]: x } })
+  const atWork = (x: typeof c0, active: TurnView[]) => ({ ...x, active, turn: mainTurn(active, out.state?.conversations.find((v) => v.id === convId)?.agentId) })
   switch (e.type) {
     case 'message.created': {
       const m = e.data.message
@@ -394,12 +400,13 @@ function event(s0: AppState, e: AnyEvent): AppState {
       const sum = { ...prev, provider: t.provider ?? prev.provider, model: t.model !== undefined ? t.model : prev.model,
         ...(t.agentId ? { agentId: t.agentId } : {}), state: t.state, endReason: t.endReason ?? prev.endReason, failure: t.failure ?? prev.failure,
         endedAt: active ? null : (prev.endedAt ?? e.at), plan: t.plan ?? prev.plan, todos: t.todos !== undefined ? t.todos : prev.todos }
-      return put({ ...c, turn: active ? t : c.turn?.id === t.id ? null : c.turn, turns: { ...c.turns, [t.id]: sum } })
+      return put({ ...atWork(c, withTurn(turnsAtWork(c), t, active)), turns: { ...c.turns, [t.id]: sum } })
     }
     case 'turn.slow':
-      return c.turn?.id === e.data.turnId ? put({ ...c, turn: { ...c.turn, slow: true } }) : put(c)
-    case 'turn.quiet': // turn.changed may drop it: any change of a running turn comes from a frame, which clears it anyway
-      return c.turn?.id === e.data.turnId ? put({ ...c, turn: { ...c.turn, quietSince: e.data.since } }) : put(c)
+    case 'turn.quiet': { // turn.changed may drop it: any change of a running turn comes from a frame, which clears it anyway
+      const more = e.type === 'turn.slow' ? { slow: true } : { quietSince: e.data.since }
+      return put(atWork(c, turnsAtWork(c).map((x) => (x.id === e.data.turnId ? { ...x, ...more } : x))))
+    }
     case 'tool.changed': {
       const v = e.data.view
       if (!v) return put(c) // old event shape: no view to show
@@ -446,6 +453,11 @@ function sidebar(s: AppState, id: string, e: AnyEvent): AppState {
   switch (e.type) {
     case 'message.created': {
       const m = e.data.message
+      const note = m.meta as { code?: string; params?: { file: string; name: string; chat: string } } | null
+      if (m.kind === 'notice' && note?.code === 'same_file' && note.params) {
+        const { file, name, chat } = note.params
+        return withEntry(s, id, (c) => ({ ...c, sameFile: { file, name, chat } }))
+      }
       if (m.kind !== 'text') return s
       const fromMatch = m.author === 'person' ? /^\[Do chat "(.*)"\]\n/.exec(m.text) : null
       const handoff = fromMatch ? { from: fromMatch[1]!, summary: previewOf(m.text.slice(fromMatch[0].length)).slice(0, 90), at: m.createdAt } : undefined
@@ -472,16 +484,26 @@ function sidebar(s: AppState, id: string, e: AnyEvent): AppState {
       const t = e.data.turn
       const active = ACTIVE.has(t.state)
       return withEntry(s, id, (c) => {
-        const started = c.turnStartedAt ?? s.convs[id]?.liveTurnStart?.at ?? null
+        const { activeTurns, sameFile, ...rest } = c
+        const was = activeTurns ?? (c.activeTurn ? [{ turn: c.activeTurn, at: c.turnStartedAt ?? e.at }] : [])
+        const since = was.find((x) => x.turn.id === t.id)?.at ?? null
+        const now = withTurn(was.map((x) => x.turn), t, active).map((turn) => ({ turn, at: was.find((x) => x.turn.id === turn.id)?.at ?? e.at }))
+        const main = mainTurn(now.map((x) => x.turn), c.agentId)
+        const hint = s.convs[id]?.liveTurnStart
+        const started = since ?? (hint && (hint.turnId === t.id || !was.length) ? hint.at : null)
         return {
-          ...c,
-          activeTurn: active ? t : undefined,
-          turnStartedAt: active ? (c.activeTurn?.id === t.id && c.turnStartedAt ? c.turnStartedAt : e.at) : null,
+          ...rest,
+          ...(sameFile && (!active || since !== null) && { sameFile }), // a new turn starts clean
+          ...(now.length > 1 && { activeTurns: now }),
+          activeTurn: main ?? undefined,
+          turnStartedAt: now.find((x) => x.turn === main)?.at ?? null,
           ...(active ? {} : started !== null ? { lastTurnMs: Math.max(0, e.at - started) } : {}),
-          lastTurn: t.state === 'failed' ? 'failed' : active ? c.lastTurn : null,
+          lastTurn: active ? c.lastTurn : badEnd(t.state, t.endReason),
         }
       })
     }
+    case 'turn.quiet':
+      return withEntry(s, id, (c) => (c.activeTurn?.id === e.data.turnId ? { ...c, activeTurn: { ...c.activeTurn, quietSince: e.data.since } } : c))
     case 'tool.changed': {
       const v = e.data.view
       if (!v || isNeutralTool(v.name)) return s
@@ -507,6 +529,12 @@ function sidebar(s: AppState, id: string, e: AnyEvent): AppState {
     }
     case 'attention.changed': {
       const a = e.data.attention
+      s = withEntry(s, id, (c) => { // a task's requests show in the chat that handed it out too
+        if (!isWorker(c) || (a.state !== 'pending' && !c.asks?.some((x) => x.id === a.id))) return c
+        const { asks = [], ...rest } = c
+        const next = [...asks.filter((x) => x.id !== a.id), ...(a.state === 'pending' ? [a] : [])]
+        return { ...rest, ...(next.length && { asks: next }) }
+      })
       const was = s.convs[id]?.attention[a.id]?.state
       if (loaded && was === a.state) return s
       // ponytail: unloaded conversations count transitions; the next /api/state fetch corrects any drift.

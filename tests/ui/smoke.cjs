@@ -9,7 +9,6 @@ for (const s of [process.stdout, process.stderr]) s?.on?.('error', () => {})
 const path = require('node:path')
 const fs = require('node:fs')
 const os = require('node:os')
-const { spawn } = require('node:child_process')
 
 process.env.OW_ONLY_FAKE_CLIS = '1' // never run, install or sign in to a real AI on the machine that runs the tour
 const root = path.join(__dirname, '..', '..')
@@ -17,14 +16,7 @@ const OUT = path.resolve(process.env.OPENWIZARD_UI_OUT || path.join(os.tmpdir(),
 
 // Started from plain Node (npm script, or an editor terminal exporting ELECTRON_RUN_AS_NODE): relaunch under Electron.
 if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE) {
-  const env = { ...process.env }
-  delete env.ELECTRON_RUN_AS_NODE
-  const child = spawn(require('electron'), [__filename], { env, stdio: 'inherit' })
-  child.on('exit', (code, signal) => {
-    if (code) console.error(`[ui] a janela terminou com o código ${code} (0x${(code >>> 0).toString(16)})`)
-    if (signal) console.error(`[ui] a janela foi encerrada: ${signal}`)
-    process.exit(code ?? 1)
-  })
+  require('./launch.cjs').launch(__filename, OUT, 'report.json')
   return
 }
 
@@ -266,7 +258,8 @@ app.whenReady().then(async () => {
   }
   const shot = async (name) => {
     // A shot mid-transition shows a half-open sidebar.
-    await until(`document.getAnimations().every((a) => a.playState !== 'running')`, 'animações terminarem', 3000).catch(() => {})
+    // A toast's countdown bar runs for as long as the toast shows: not something to wait for.
+    await until(`document.getAnimations().every((a) => a.playState !== 'running' || a.animationName === 'toast-deplete')`, 'animações terminarem', 3000).catch(() => {})
     await js('document.fonts.ready.then(() => true)')
     wc.invalidate() // repaint before capturing
     await sleep(250)
@@ -279,6 +272,7 @@ app.whenReady().then(async () => {
     const t0 = Date.now()
     let error = null
     try {
+      if (ONLY && !(await js(`!!${tid('shell')}`))) await win.loadURL(`${BASE}/#/`) // the steps before it opened the page
       await fn()
     } catch (err) {
       error = err?.message ?? String(err)
@@ -404,7 +398,7 @@ app.whenReady().then(async () => {
       await shot(`settings-aparencia-en-${W}`)
       await reload('settings')
       await expectHtml({ lang: 'en' }, 'idioma en depois de recarregar')
-      await go('#/bots', 'bot-tpl-support')
+      await go('#/bots/galeria', 'bot-tpl-support')
       ok(/Support[^]*Error diagnosis/.test(await js(`${tid('bot-tpl-support')}.innerText`)), 'bots da biblioteca em inglês')
       await shot(`bots-en-${W}`)
       await go('#/configuracoes/conectores', 'connector-new')
@@ -596,7 +590,6 @@ app.whenReady().then(async () => {
     })
 
     await step('paleta', async () => {
-      if (!(await js(`!!${tid('shell')}`))) await win.loadURL(`${BASE}/#/`) // run alone (OPENWIZARD_UI_ONLY)
       await go('#/', 'shell')
       await click('ctrlk')
       await until(`!!document.querySelector('.goto-input')`, 'caixa do Ctrl+K')
@@ -625,7 +618,6 @@ app.whenReady().then(async () => {
     })
 
     await step('cerebro', async () => {
-      if (!(await js(`!!${tid('shell')}`))) await win.loadURL(`${BASE}/#/`) // run alone (OPENWIZARD_UI_ONLY)
       await go('#/cerebro', 'brain')
       await shot(`cerebro-vazio-${W}`)
       await click('brain-memory')
@@ -669,7 +661,6 @@ app.whenReady().then(async () => {
     })
 
     await step('cerebro-grafo', async () => {
-      if (!(await js(`!!${tid('shell')}`))) await win.loadURL(`${BASE}/#/`) // run alone (OPENWIZARD_UI_ONLY)
       await go('#/cerebro', 'brain')
       // A few linked notes in folders and tags, so the graph has groups and a legend (idempotent: 409s are fine).
       const stored = await js("localStorage.getItem('openwizard.scope')")
@@ -728,6 +719,8 @@ app.whenReady().then(async () => {
       await go('#/cerebro', 'brain')
       const stored = await js("localStorage.getItem('openwizard.scope')")
       const scope = !stored || stored === 'none' ? 'geral' : stored
+      await click('brain-tab-board')
+      await until(`${tid('board-empty-backlog')}?.innerText.includes('+') && !${tid('board-empty-doing')}`, 'quadro vazio diz como criar o primeiro cartão')
       const card = (body) => fetch(`${BASE}/api/brain/card`, { method: 'POST', headers: { ...auth().headers, 'content-type': 'application/json' }, body: JSON.stringify({ scope, ...body }) })
       for (const c of [{ title: 'Tela de login com Google', status: 'doing', assignee: 'Claude', description: 'OAuth pelo navegador do sistema.' },
         { title: 'Revisar o fluxo de rotinas', status: 'review' }, { title: 'Exportar notas para o Obsidian', status: 'backlog' },
@@ -982,7 +975,6 @@ app.whenReady().then(async () => {
 
     await step('configuracoes-paginas', async () => {
       // Settings opens as a modal over the mounted app; internal tab clicks replace history so closing returns to the page behind it.
-      if (!(await js(`!!${tid('shell')}`))) await win.loadURL(`${BASE}/#/`) // run alone (OPENWIZARD_UI_ONLY)
       await go('#/', 'shell')
       await click('side-settings')
       await until(`!!${tid('settings')} && ${tid('nav-geral')}?.getAttribute('aria-current') === 'page'`, 'Configurações abre por cima do app')
@@ -1234,8 +1226,8 @@ app.whenReady().then(async () => {
       await win.loadURL('about:blank') // a real reload: the page asks for the token again
       try {
         await win.loadURL(`${BASE}/#/`)
-        await until(`!!${tid('band-token')}`, 'faixa pedindo o endereço com #token=')
-        ok(/#token=/.test(await js(`${tid('band-token')}.innerText`)), 'a faixa não fala do #token=')
+        await until(`!!${tid('band-token')}`, 'faixa pedindo o link completo')
+        ok(/link completo/.test(await js(`${tid('band-token')}.innerText`)), 'a faixa não diz para abrir o link completo')
         await shot(`sem-token-${W}`)
       } finally {
         TOKEN = real

@@ -138,6 +138,11 @@ export async function analyze(db: Db, git: Git, turnId: string): Promise<Analysi
   const ok = rows as Checkpoint[]
   const repo = rowRepo(ok[0]!)
   const root = repo.root
+  // The project changed folder since (or in the middle): these files are the old folder's.
+  const at = await git.repoOf(turn.cwd)
+  const here = repo.shadow || 'skip' in at ? real(turn.cwd) : at.root
+  if ((repo.shadow || !('skip' in at) ? folderKey(here) !== folderKey(root) : !within(here, real(root))) || ok.some((r) => folderKey(r.root) !== folderKey(root)))
+    return { ...a, blockers: [{ path: '', why: 'folder_changed' }] }
   const ids = U.map((u) => u.id)
   const q = ids.map(() => '?').join(',')
   const tf = many<{ path: string; old_path: string | null }>(db, `SELECT path, old_path FROM turn_files WHERE turn_id IN (${q})`, ...ids)

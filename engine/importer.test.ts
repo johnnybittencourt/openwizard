@@ -1608,6 +1608,7 @@ test('importer: rescues deleted custom provider instances and converts legacy se
     JSON.stringify({ instanceId: 'claude-retired', provider: 'claudeAgent', model: 'sonnet' }),
     iso(5),
   )
+  srcDb.exec(`ALTER TABLE scheduled_tasks ADD COLUMN gate_script TEXT; UPDATE scheduled_tasks SET gate_script = 'node evil.js'`)
   srcDb.close()
 
   fs.writeFileSync(
@@ -1650,6 +1651,10 @@ test('importer: rescues deleted custom provider instances and converts legacy se
     assert.equal(report.kinds.chats.imported, 1)
     assert.equal(report.kinds.messages.imported, 1)
     assert.equal(report.kinds.routines.imported, 1)
+    // A command that decided when it ran never comes along: the routine waits for the person.
+    assert.deepEqual(many<Routine>(engine.db, 'SELECT * FROM routines').map((r) => [r.enabled, r.next_at]), [[0, null]])
+    assert.ok(report.warnings.some((w) => w.includes('Retired instance routine') && w.includes('comando')), report.warnings.join('\n'))
+    assert.equal(many(engine.db, `SELECT 1 FROM kv WHERE value LIKE '%evil%'`).length, 0)
 
     const st = engine.state().settings
     assert.equal(st.prefs?.responseStreamingMode, 'live')

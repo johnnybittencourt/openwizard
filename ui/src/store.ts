@@ -11,6 +11,7 @@ import type { ChangesFocus, DiffScope } from './Changes.js'
 import { api, asEvent, authHeader, command, download, enc, getJson, listen, postJson, unauthorized, type Result, type Stream } from './engine.js'
 import type { ConversationEntry, TeamConfig } from '../../shared/views.js'
 import { newThreadTarget } from '../../shared/sidebar.js'
+import { turnsAtWork } from '../../shared/threadState.js'
 import type { BrowserActionRequest } from '../../shared/browserControl.js'
 import type { PanelAction } from '../../shared/workspace.js'
 
@@ -143,7 +144,7 @@ function start(): void {
       if (e.type === 'routine.changed' && !e.data.deleted) notifyFlow(e.data.routine)
       if (!id) return
       if (before?.loaded && !s.convs[id]?.loaded && opened.has(id)) void load(id) // a clear or a restore: refetch the page
-      if (e.type === 'turn.changed' && ['starting', 'running'].includes(e.data.turn.state) && before?.turn?.id !== e.data.turn.id) fire(hooks.turnStart, id)
+      if (e.type === 'turn.changed' && ['starting', 'running'].includes(e.data.turn.state) && !(before && turnsAtWork(before).some((x) => x.id === e.data.turn.id))) fire(hooks.turnStart, id)
       if (e.type === 'turn.changed' && e.data.turn.state === 'completed' && e.data.turn.kind !== 'compact' && !seenCompletedTurns.has(e.data.turn.id)) {
         seenCompletedTurns.add(e.data.turn.id)
         fire(hooks.turnDone, id)
@@ -722,7 +723,8 @@ export function startBotsAction(
     n: ++botsSeq,
   }
   botsSubs.forEach((f) => f())
-  if (!location.hash.startsWith('#/bots')) location.hash = '#/bots'
+  if (kind === 'new-channel') location.hash = '#/bots/canais'
+  else if (!location.hash.startsWith('#/bots')) location.hash = '#/bots'
 }
 export function clearBotsIntent(n: number): void {
   if (botsIntent?.n !== n) return

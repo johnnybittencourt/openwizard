@@ -18,8 +18,6 @@ export const CHEAPEST_HELPER_MODEL: Partial<Record<ProviderId, string>> = {
   gemini: 'gemini-2.5-flash',
 }
 
-export const cheapestHelperModel = (provider: ProviderId): string | null => CHEAPEST_HELPER_MODEL[provider] ?? null
-
 export type WriterOpts = {
   cwd?: string
   model?: string /* provider:model of a setting; empty = the text generation model, else cheapest helper model */
@@ -71,7 +69,7 @@ export function createWriter(d: { bin(p: ProviderId): Bin | undefined; settings(
       if (hit) cache.delete(key)
     }
     const r = await execBin(bin, [...HELPER_ARGS, '--model', model],
-      { cwd: o.cwd ?? d.cwd, env, timeoutMs: 60_000, input: prompt, maxOut: 262_144 })
+      { cwd: o.cwd ?? d.cwd, env, timeoutMs: 60_000, input: prompt, maxOut: 262_144, claude: true })
     if (r.code !== 0) return null
     const ans = plainAnswer(r.out)
     if (d.db) {

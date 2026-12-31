@@ -2,8 +2,8 @@
 // a free answer in the composer field (with attachments), a review step when there is more than one question.
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { optionKey } from '../../shared/chat/keys.js'
-import { optionLetter, orderOptions, recommendedOf } from '../../shared/chat/question.js'
-import { guestMustWait } from '../../shared/share.js'
+import { answerGap, optionLetter, orderOptions, recommendedOf } from '../../shared/chat/question.js'
+import { askKind, guestMustWait } from '../../shared/share.js'
 import type { AnswerView, AttachmentView, AttentionView, Level, QuestionView } from '../../shared/views.js'
 import { useT } from './i18n.js'
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon } from './icons.js'
@@ -22,6 +22,16 @@ export const useWaitsOwner = (agentId: string | undefined, kind: AttentionView['
   const g = s.state?.caller?.guest
   return !!g && guestMustWait(g, s.state?.agents.find((a) => a.id === agentId)?.peer?.personId, kind, level)
 })
+
+/** The focus says whose letters these are: a task's card answers only with the focus in it, the chat's own never with it there. */
+export const keysElsewhere = (card: HTMLElement | null, inTask?: boolean): boolean =>
+  inTask ? !card?.contains(document.activeElement) : !!document.activeElement?.closest('.task-ask')
+
+/** An option as the person reads it: a connector's yes/no field carries only true and false. */
+export const optionText = (q: QuestionView, raw: string, t: ReturnType<typeof useT>): string => {
+  const { label } = recommendedOf(raw)
+  return q.field === 'boolean' ? t(label === 'true' ? 'ask.yes' : 'ask.no') : label
+}
 
 type Local = { id: string; i: number; choices: Record<string, string[]>; texts: Record<string, string>; collapsed: boolean
   files: AttachmentView[]; sending: boolean }
@@ -71,9 +81,13 @@ export function useAsk(a: AttentionView | null, focus: () => void) {
     ...(x.texts[qq.id]?.trim() ? { text: x.texts[qq.id]!.trim() } : {}) }))
   const answered = (x: Local, qq: QuestionView) => !!x.choices[qq.id]?.length || !!x.texts[qq.id]?.trim()
 
+  const form = qs.some((qq) => qq.field) // a connector's form: every field must fit, and one with nothing required may go empty
+  const gapOf = (x: Local, qq: QuestionView) => answerGap(qq, answersOf(x).find((y) => y.id === qq.id))
+  const ready = (x: Local) => (form ? !qs.some((qq) => gapOf(x, qq)) : qs.some((qq) => answered(x, qq)))
+
   async function submit() {
     const x = latest.current
-    if (!a || x.sending || !qs.some((qq) => answered(x, qq))) return
+    if (!a || x.sending || !ready(x)) return
     set((y) => ({ ...y, sending: true }))
     // Only the answered ones: the engine refuses an empty entry, and each adapter treats a missing question as skipped.
     const r = await answerQuestion(a.id, 'allow', answersOf(x).filter((y) => y.choices.length || y.text), x.files.map((f) => f.id))
@@ -101,7 +115,8 @@ export function useAsk(a: AttentionView | null, focus: () => void) {
     if (!cur.multi) timer.current = setTimeout(next, ADVANCE_MS)
   }
   return {
-    a, qs, n, q, review, i: s.i, st: s,
+    a, qs, n, q, review, i: s.i, st: s, form,
+    gap: (qq: QuestionView) => gapOf(s, qq),
     active: !!a, // a question waits (collapsed or not): the field answers it, never steers
     open: !!a && !s.collapsed,
     text: q ? (s.texts[q.id] ?? '') : '',
@@ -110,7 +125,7 @@ export function useAsk(a: AttentionView | null, focus: () => void) {
     setFiles: (fn: (l: AttachmentView[]) => AttachmentView[]) => set((y) => ({ ...y, files: fn(y.files) })),
     go: (i: number) => (clearTimeout(timer.current), set((y) => ({ ...y, i: Math.max(0, Math.min(i, n > 1 ? n : 0)) })), focus()),
     collapse: (on: boolean) => (set((y) => ({ ...y, collapsed: on })), focus()),
-    canSend: qs.some((qq) => answered(s, qq)),
+    canSend: ready(s),
     isLast: n === 1 || review,
     pick, next, submit,
     focusInput: focus,
@@ -122,8 +137,10 @@ export function useAsk(a: AttentionView | null, focus: () => void) {
   }
 }
 
-export function Questions({ ask }: { ask: Ask }) {
+/** `inTask`: shown in the chat that handed the task out, where the letters answer only with the focus in this card. */
+export function Questions({ ask, inTask }: { ask: Ask; inTask?: true }) {
   const t = useT()
+  const box = useRef<HTMLDivElement>(null)
   const [said, setSaid] = useState('')
   const seen = useRef(new Set<string>())
   const askRef = useRef(ask)
@@ -137,7 +154,7 @@ export function Questions({ ask }: { ask: Ask }) {
   useEffect(() => { // A..Z and 1..9 pick the nth displayed option (last letter focuses free-text) when focus is outside editable fields
     if (!ask.open || !ask.q) return
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.defaultPrevented || isEditable(e.target) || document.querySelector('dialog[open]')) return
+      if (e.defaultPrevented || isEditable(e.target) || document.querySelector('dialog[open]') || keysElsewhere(box.current, inTask)) return
       const cur = askRef.current
       if (!cur.open || !cur.q) return
       const k = optionKey(e, true)
@@ -172,6 +189,7 @@ export function Questions({ ask }: { ask: Ask }) {
       </div>
     )
   const { q, n, i } = ask
+  const gap = q ? ask.gap(q) : null
   const chosen = q ? (ask.st.choices[q.id] ?? []) : []
   const ordered = q ? orderOptions(q.options) : []
   const textId = `qa-text-${ask.a.id}`
@@ -184,7 +202,7 @@ export function Questions({ ask }: { ask: Ask }) {
     all[(at + (dir > 0 ? 1 : all.length - 1)) % all.length]?.focus()
   }
   return (
-    <div className="qa" data-testid="question" role="group" aria-labelledby={q ? textId : undefined} aria-label={q ? undefined : t('ask.review')}>
+    <div ref={box} className="qa" data-testid="question" role="group" aria-labelledby={q ? textId : undefined} aria-label={q ? undefined : t('ask.review')}>
       {live}
       <div className="qa-head">
         <span className="qa-dot" aria-hidden="true" />
@@ -204,7 +222,7 @@ export function Questions({ ask }: { ask: Ask }) {
         </button>
       </div>
       {q ? (<>
-        {q.header && <span className="qa-pill">{q.header}</span>}
+        {q.header && <span className="qa-pill">{q.field ? t('ask.from', { server: q.header }) : q.header}</span>}
         <p className="qa-text" id={textId}>{q.text}</p>
         <div className="qa-opts" role={q.multi ? 'group' : 'radiogroup'} aria-labelledby={textId} onKeyDown={onOpts}>
           {ordered.map((o, k) => {
@@ -216,7 +234,7 @@ export function Questions({ ask }: { ask: Ask }) {
                 <kbd className="qa-num" aria-hidden="true">{optionLetter(k)}</kbd>
                 <span className="qa-label">
                   <span className="qa-label-row">
-                    <span>{o.label}</span>
+                    <span>{optionText(q, o.rawLabel, t)}</span>
                     {o.recommended && <span className="qa-rec" data-testid="q-recommended">{t('ask.recommended')}</span>}
                   </span>
                   {o.option.description && <span className="qa-desc">{o.option.description}</span>}
@@ -225,22 +243,24 @@ export function Questions({ ask }: { ask: Ask }) {
               </button>
             )
           })}
-          <button type="button" className="qa-opt qa-opt-other" data-testid="question-other" onClick={() => ask.focusInput()}>
+          {q.field !== 'choice' && q.field !== 'boolean' && <button type="button" className="qa-opt qa-opt-other" data-testid="question-other" onClick={() => ask.focusInput()}>
             <kbd className="qa-num" aria-hidden="true">{optionLetter(ordered.length)}</kbd>
-            <span className="qa-label"><span>{t('ask.other')}</span></span>
-          </button>
+            <span className="qa-label"><span>{t(q.field && !ordered.length ? 'ask.write' : 'ask.other')}</span></span>
+          </button>}
         </div>
+        {gap && <p className="qa-gap" role="status" data-testid="question-gap">{t(`ask.gap.${gap}`)}</p>}
       </>) : (
         <div className="qa-review" data-testid="question-review">
           <p className="qa-text">{t('ask.review')}</p>
           <ul>
             {ask.qs.map((qq, k) => {
-              const ans = [...(ask.st.choices[qq.id] ?? []).map((c) => recommendedOf(c).label), ask.st.texts[qq.id]?.trim()].filter(Boolean).join(', ')
+              const ans = [...(ask.st.choices[qq.id] ?? []).map((c) => optionText(qq, c, t)), ask.st.texts[qq.id]?.trim()].filter(Boolean).join(', ')
               return (
                 <li key={qq.id}>
                   <button type="button" className="qa-rev" aria-label={t('ask.change', { question: qq.text })} onClick={() => ask.go(k)}>
                     <span className="qa-rev-q">{qq.text}</span>
                     <span className={ans ? 'qa-rev-a' : 'qa-rev-a qa-none'}>{ans || t('ask.none')}</span>
+                    {ask.gap(qq) && <span className="qa-gap">{t(`ask.gap.${ask.gap(qq)!}`)}</span>}
                   </button>
                 </li>
               )
@@ -249,7 +269,7 @@ export function Questions({ ask }: { ask: Ask }) {
         </div>
       )}
       <div className="qa-foot">
-        <button type="button" className="link-btn qa-skip" data-testid="question-skip" onClick={() => void ask.skip()}>{t('ask.skip')}</button>
+        <button type="button" className="link-btn qa-skip" data-testid="question-skip" onClick={() => void ask.skip()}>{t(ask.form ? 'card.deny' : 'ask.skip')}</button>
         <button type="button" className="btn primary qa-next" data-testid="question-next" aria-disabled={(ask.isLast && !ask.canSend) || ask.st.sending}
           onClick={ask.next}>
           {ask.isLast ? t(n > 1 ? 'ask.sendAll' : 'ask.sendOne') : t('ask.next')}

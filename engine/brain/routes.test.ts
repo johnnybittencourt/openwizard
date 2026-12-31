@@ -221,3 +221,59 @@ test('save to the brain: creates by title, appends under today\'s heading (once 
     h.close()
   }
 })
+
+test('two people on one card: the same field is refused, different fields both stay, and a caller that sends nothing extra keeps working', async () => {
+  const h = makeHarness([{ id: 'p1', name: 'Um', folder: '/tmp/p1', archived: false }])
+  type C = { title: string; assignee: string; status: string; done?: string; description: string }
+  try {
+    const path = ((await h.post('/api/brain/card', { scope: 'p1', title: 'Original', assignee: 'Ana', description: 'v1' })).body as { path: string }).path
+    const save = (b: object) => h.post('/api/brain/card', { scope: 'p1', path, ...b })
+    const move = (b: object) => h.post('/api/brain/card/move', { scope: 'p1', path, before: null, ...b })
+    const now = async () => ((await h.get('/api/brain/board?scope=p1')).body as { cards: C[] }).cards[0]!
+    const was = { title: 'Original', assignee: 'Ana', status: 'backlog', description: 'v1', done: '', images: [] }
+
+    assert.equal((await save({ was, title: 'De A', done: 'OK' })).status, 200)
+    const late = await save({ was, title: 'De B' })
+    assert.equal(late.status, 409)
+    const said = late.body as { code: string; card: C }
+    assert.deepEqual([said.code, said.card.title, said.card.done], ['brain_conflict', 'De A', 'OK'])
+    assert.equal((await save({ was, done: 'Outro' })).status, 409)
+    assert.equal((await save({ was, assignee: 'Bia' })).status, 200, 'another field: nothing of theirs is lost')
+    assert.deepEqual([(await now()).title, (await now()).assignee], ['De A', 'Bia'])
+
+    assert.equal((await move({ status: 'doing', was: { status: 'backlog' } })).status, 200)
+    assert.equal((await move({ status: 'done', was: { status: 'backlog' } })).status, 409)
+    assert.equal((await now()).status, 'doing')
+
+    // An older screen (the description as text) and an AI's tool (nothing).
+    assert.equal((await save({ was: 'v0', description: 'v2' })).status, 409)
+    assert.equal((await save({ was: 'v1', description: 'v2' })).status, 200)
+    assert.equal((await save({ title: 'Da IA', status: 'review' })).status, 200)
+    assert.equal((await move({ status: 'done' })).status, 200)
+    assert.deepEqual([(await now()).title, (await now()).status, (await now()).description], ['Da IA', 'done', 'v2'])
+  } finally {
+    h.close()
+  }
+})
+
+test('the board is read from the index, not card by card from the disk, and still shows what another program wrote', async (t) => {
+  const h = makeHarness([])
+  type C = { path: string; title: string; status: string; description: string; hash: string }
+  const board = async () => ((await h.get('/api/brain/board?scope=geral')).body as { cards: C[] }).cards
+  try {
+    for (const i of [1, 2, 3]) await h.post('/api/brain/card', { scope: 'geral', title: `Cartão ${i}`, description: `linha ${i}\n\n---\n\n[[nota]] fim` })
+    await h.post('/api/brain/note', { scope: 'geral', path: 'kanban/minha.md', text: 'não é cartão' })
+    const read = t.mock.method(fs, 'readFileSync')
+    const cards = (await board()).sort((a, b) => a.title.localeCompare(b.title)) // file names are random
+    assert.equal(read.mock.calls.filter((c) => String(c.arguments[0]).endsWith('.md')).length, 0)
+    read.mock.restore()
+    assert.deepEqual(cards.map((c) => [c.title, c.status, c.description]), [1, 2, 3].map((i) => [`Cartão ${i}`, 'backlog', `linha ${i}\n\n---\n\n[[nota]] fim`]))
+    for (const c of cards) assert.equal(c.hash, ((await h.get(`/api/brain/note?scope=geral&path=${c.path}`)).body as { hash: string }).hash)
+
+    const file = path.join(h.root, 'brain', 'geral', ...cards[0]!.path.split('/'))
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('status: backlog', 'status: review').replace('linha 1', 'mudei por fora'))
+    assert.deepEqual((await board()).filter((c) => c.path === cards[0]!.path).map((c) => [c.status, c.description.split('\n')[0]]), [['review', 'mudei por fora']])
+  } finally {
+    h.close()
+  }
+})

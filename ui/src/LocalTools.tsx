@@ -8,7 +8,7 @@ import { openBrowserTab } from './panelStore.js'
 import { toast } from './store.js'
 
 export type Editor = { id: string; label: string }
-type Server = { port: number; url: string; name: string | null }
+type Server = { port: number; url: string; name: string | null; by?: { conversationId: string; title: string } }
 type Row = 'td-row' | 'menu-item'
 
 let editorsKnown: Editor[] | null = null // which editors a computer has changes with an install, not within a session
@@ -66,17 +66,32 @@ export function ServerList({ convId, row, close }: { convId: string; row: Row; c
     close()
     if (!window.desktop?.browserCdp || !openBrowserTab(convId, s.url)) window.open(s.url, '_blank', 'noopener,noreferrer')
   }
+  const stop = async (s: Server) => {
+    const r = await postJson('/api/servers/stop', { port: s.port })
+    if (!r.body) toast({ code: r.code ?? 'offline', error: r.code ?? 'offline' })
+    setN((x) => x + 1)
+  }
   return (
     <>
       {list === null && <p className="git-muted git-pad">{t('td.serversLoading')}</p>}
       {list?.length === 0 && <p className="git-muted git-pad" data-testid="servers-none">{t('td.serversNone')}</p>}
-      {list?.map((s) => (
-        <button key={s.port} type="button" className={`${row} td-open`} data-testid="local-server" role={row === 'menu-item' ? 'menuitem' : undefined} title={s.url} onClick={() => go(s)}>
-          <GlobeIcon size={14} />
-          <span className={row === 'td-row' ? 'td-text' : undefined}><span>localhost:{s.port}</span>{s.name && row === 'td-row' && <span className="git-muted">{s.name}</span>}</span>
-          <ExternalLinkIcon size={12} />
-        </button>
-      ))}
+      {list?.map((s) => {
+        const note = !s.by ? row === 'td-row' && s.name : s.by.conversationId === convId ? t('td.serverMine') : t('td.serverOther', { chat: s.by.title })
+        return (
+          <div key={s.port} className="td-server">
+            <button type="button" className={`${row} td-open`} data-testid="local-server" role={row === 'menu-item' ? 'menuitem' : undefined} title={note ? `${s.url}\n${note}` : s.url} onClick={() => go(s)}>
+              <GlobeIcon size={14} />
+              <span className="td-text"><span>localhost:{s.port}</span>{note && <span className="git-muted">{note}</span>}</span>
+              <ExternalLinkIcon size={12} />
+            </button>
+            {s.by && (
+              <button type="button" className="btn" data-testid="server-stop" role={row === 'menu-item' ? 'menuitem' : undefined} aria-label={`${t('td.serverStop')} localhost:${s.port}`} title={t('td.serverStopHint', { port: s.port })} onClick={() => void stop(s)}>
+                {t('td.serverStop')}
+              </button>
+            )}
+          </div>
+        )
+      })}
       <button type="button" className={`${row} td-open`} data-testid="servers-refresh" role={row === 'menu-item' ? 'menuitem' : undefined} onClick={() => setN(n + 1)}>
         <RefreshIcon size={14} /><span className={row === 'td-row' ? 'td-text' : undefined}>{t('td.serversRefresh')}</span>
       </button>

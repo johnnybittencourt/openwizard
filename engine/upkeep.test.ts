@@ -1,13 +1,17 @@
 // Upkeep: the worktree rules decide (pure), the sweep removes what they say in real temp repos, and the fetch interval follows the profile.
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { createActions } from './actions.js'
 import { readJson, type RouteCtx } from './api.js'
-import { bareOrigin, commit, cpHarness, git, gitEnv, gitRaw, rmTemp, tempRepo, trap, write } from './gitkit.js'
-import { DEFAULT_SETTINGS } from './model.js'
+import { bareOrigin, commit, cpHarness, git, gitEnv, gitRaw, ID, rmTemp, tempRepo, trap, write } from './gitkit.js'
+import { DEFAULT_SETTINGS, type OpenOpts } from './model.js'
+import { worktreeDir } from './rows.js'
+import { accepted, CAPS, row, run, scripted } from './testkit.js'
 import { cleanupReason, fetchEveryMs, fetchProjects, type FetchWaits, keepsWork, sweepWorktrees, wtRules, type WtFacts } from './upkeep.js'
 import { worktreeRoutes } from './worktree.js'
 
@@ -129,6 +133,267 @@ test('worktree sweep: a folder another live chat works in stays, whatever happen
     assert.equal((await sweep({ worktreeOnDelete: true })).length, 1)
     assert.equal(fs.existsSync(dir), false)
   })
+})
+
+test('worktree sweep: a copy with a filled submodule stays, whatever the rules, and nothing of the submodule runs', async () => {
+  const globalConfig = gitEnv.GIT_CONFIG_GLOBAL!
+  const sub = tempRepo({ files: { 's.txt': 's\n' }, commit: true })
+  await withWorktree(async ({ h, dir, sweep }) => {
+    fs.writeFileSync(globalConfig, '[protocol "file"]\n\tallow = always\n')
+    try {
+      git(dir, 'submodule', 'add', '-q', sub, 'lib')
+    } finally {
+      fs.writeFileSync(globalConfig, '')
+    }
+    commit(dir, 'with a submodule')
+    write(dir, 'lib/s.txt', 'edited here\n')
+    const t = trap(path.dirname(sub) + '/repo')
+    git(path.join(dir, 'lib'), 'config', 'core.fsmonitor', t.cmd)
+    h.clock.advance(5 * DAY)
+    assert.deepEqual(await sweep({ worktreeAfterDays: 1 }), [])
+    assert.equal(t.ran(), false)
+    assert.equal(fs.readFileSync(path.join(dir, 'lib', 's.txt'), 'utf8'), 'edited here\n')
+    // Emptied: the submodule's own repository, with commits nobody else may have, still lives with the copy.
+    git(dir, 'submodule', 'deinit', '-q', '-f', 'lib')
+    assert.deepEqual(await sweep({ worktreeAfterDays: 1 }), [])
+  })
+  rmTemp(sub)
+})
+
+test('worktree sweep: what happened while Git was looking counts: a turn, a pin, a message, a new file, a commit on no branch, the rule turned off', async () => {
+  const id = 'conv-wt000001'
+  let prefs: Record<string, number> = {}
+  const happenings: ((h: Awaited<ReturnType<typeof cpHarness>>, dir: string) => void)[] = [
+    (h) => void h.start(id),
+    (h) => void h.db.prepare('UPDATE conversations SET pinned_at = 1 WHERE id = ?').run(id),
+    (h) => void h.db.prepare("INSERT INTO messages (id, conversation_id, author, kind, text, created_at) VALUES ('m', ?, 'person', 'text', 'oi', ?)").run(id, h.clock.now()),
+    (_h, dir) => write(dir, 'new.txt', 'mine\n'),
+    (_h, dir) => { git(dir, 'checkout', '-q', '--detach'); write(dir, 'b.txt', 'b\n'); commit(dir, 'on no branch') },
+    () => (prefs = {}),
+  ]
+  for (const [i, happen] of happenings.entries()) await withWorktree(async ({ h, dir }) => {
+    h.clock.advance(5 * DAY)
+    prefs = { worktreeAfterDays: 1 }
+    let done = false
+    const slow: typeof h.git = { ...h.git, run: async (args, o) => {
+      const r = await h.git.run(args, o)
+      if (args.includes('--ignored') && !done) (done = true), happen(h, dir)
+      return r
+    } }
+    assert.deepEqual(await sweepWorktrees({ db: h.db, git: slow, clock: h.clock, settings: () => ({ ...DEFAULT_SETTINGS, prefs }), dirs: h.dirs }), [], `case ${i}`)
+    assert.ok(done && fs.existsSync(path.join(dir, 'a.txt')), `case ${i}`)
+  })
+})
+
+test('worktree sweep: a rebase, merge, cherry-pick or bisect stopped halfway stays, even with nothing to commit; finished, the copy may go', async () => {
+  const stops: [string, (dir: string) => void, (dir: string) => void][] = [
+    ['rebase', (d) => { gitRaw(d, [...ID, '-c', 'sequence.editor=true', 'rebase', '-q', '-i', '--exec', 'exit 1', 'HEAD~1']) }, (d) => void git(d, 'rebase', '--abort')],
+    ['merge', (d) => void git(d, ...ID, 'merge', '-q', '--no-commit', '-s', 'ours', 'lado'), (d) => void git(d, 'merge', '--abort')],
+    ['cherry-pick', (d) => { gitRaw(d, [...ID, 'cherry-pick', 'HEAD']) }, (d) => void git(d, 'cherry-pick', '--abort')],
+    ['bisect', (d) => void git(d, 'bisect', 'start'), (d) => void git(d, 'bisect', 'reset')],
+  ]
+  for (const [name, stop, end] of stops) await withWorktree(async ({ h, dir, sweep }) => {
+    git(dir, 'checkout', '-q', '-b', 'lado')
+    write(dir, 'c.txt', 'c\n')
+    git(dir, 'add', '.')
+    commit(dir, 'side')
+    git(dir, 'checkout', '-q', '-')
+    write(dir, 'b.txt', 'b\n')
+    git(dir, 'add', '.')
+    commit(dir, 'work')
+    stop(dir)
+    assert.equal(git(dir, 'status', '--porcelain'), '', name)
+    h.clock.advance(5 * DAY)
+    assert.deepEqual(await sweep({ worktreeAfterDays: 1 }), [], name)
+    end(dir)
+    assert.deepEqual(await sweep({ worktreeAfterDays: 1 }), ['conv-wt000001'], name)
+  })
+})
+
+test('worktree sweep: a copy whose starting commit is not known is never "unchanged"', async () => {
+  await withWorktree(async ({ h, dir, sweep }) => {
+    h.db.prepare(`UPDATE conversations SET worktree = json_set(worktree, '$.base', 'main')`).run()
+    write(dir, 'b.txt', 'b\n')
+    git(dir, 'add', '.')
+    commit(dir, 'work')
+    h.clock.advance(5 * DAY)
+    assert.deepEqual(await sweep({ worktreeUnchanged: true }), [])
+  })
+})
+
+test('worktree sweep: a copy no rule would take is not even looked at', async () => {
+  await withWorktree(async ({ h }) => {
+    let runs = 0
+    const counted: typeof h.git = { ...h.git, run: (args, o) => (runs++, h.git.run(args, o)) }
+    const sweep = () => sweepWorktrees({ db: h.db, git: counted, clock: h.clock, settings: () => ({ ...DEFAULT_SETTINGS, prefs: { worktreeAfterDays: 3 } }), dirs: h.dirs })
+    h.clock.advance(2 * DAY)
+    assert.deepEqual([await sweep(), runs], [[], 0])
+    h.clock.advance(2 * DAY)
+    assert.deepEqual(await sweep(), ['conv-wt000001'])
+  })
+})
+
+test('worktree sweep: commits on no branch stay; once a branch holds them the copy may go', async () => {
+  await withWorktree(async ({ h, repo, dir, sweep }) => {
+    git(dir, 'checkout', '-q', '--detach')
+    write(dir, 'b.txt', 'b\n')
+    const sha = commit(dir, 'on no branch')
+    git(repo, 'update-ref', 'refs/openwizard/cp/x', sha) // a restore point of ours is not a branch
+    h.clock.advance(5 * DAY)
+    assert.deepEqual(await sweep({ worktreeAfterDays: 1 }), [])
+    assert.ok(fs.existsSync(dir))
+    git(repo, 'branch', 'kept', sha)
+    assert.deepEqual(await sweep({ worktreeAfterDays: 1 }), ['conv-wt000001'])
+  })
+})
+
+test('a chat whose copy was cleaned gets it back from its branch on the next message; without the branch it says so', async () => {
+  const opens: OpenOpts[] = []
+  const codex = scripted(CAPS, { open: (o) => void opens.push(o), send: (s) => void setImmediate(() => { s.emit({ t: 'ack' }); s.emit({ t: 'end', outcome: 'completed' }) }) })
+  const repo = tempRepo({ files: { 'a.txt': 'a\n' }, commit: true })
+  await run({ adapters: { codex: codex.adapter } }, async (te) => {
+    const { git: g, dirs } = te.engine.kit!
+    accepted(te.cmd('agent.create', { agentId: 'a1', name: 'a1', provider: 'codex', model: 'm' }))
+    accepted(te.cmd('project.create', { projectId: 'proj-12345678', folder: repo }))
+    const project = row(te, 'SELECT * FROM projects') as { id: string; name: string }
+    const dir = worktreeDir(dirs.worktrees, project, 'c1')
+    fs.mkdirSync(path.dirname(dir), { recursive: true })
+    git(repo, 'worktree', 'add', '-q', '-b', 'trabalho', dir)
+    accepted(te.cmd('conversation.create', { conversationId: 'c1', agentId: 'a1', projectId: project.id, cwd: dir, worktree: { branch: 'trabalho', base: 'main' } }))
+    const sweep = async (removing = () => {}) => {
+      te.clock.advance(5 * DAY)
+      const slow: typeof g = { ...g, run: (args, o) => { if (args[1] === 'remove') removing(); return g.run(args, o) } }
+      return sweepWorktrees({ db: te.engine.db, git: slow, clock: te.clock, settings: () => ({ ...DEFAULT_SETTINGS, prefs: { worktreeAfterDays: 1 } }), dirs })
+    }
+    const send = async (id: string) => {
+      accepted(te.cmd('message.send', { conversationId: 'c1', messageId: id, text: 'oi' }))
+      await te.idle()
+      return row(te, 'SELECT t.state, t.failure FROM turns t JOIN deliveries d ON d.turn_id = t.id WHERE d.message_id = ?', id)
+    }
+    const wt = () => JSON.parse(row(te, "SELECT worktree FROM conversations WHERE id = 'c1'").worktree as string) as Record<string, unknown>
+    assert.equal((await send('m1')).state, 'completed')
+    // Its AI moved to another branch meanwhile: that one comes back.
+    git(dir, 'checkout', '-q', '-b', 'outro')
+    write(dir, 'b.txt', 'b\n')
+    commit(dir, 'work')
+    assert.deepEqual(await sweep(), ['c1'])
+    assert.equal(fs.existsSync(dir), false)
+
+    assert.equal((await send('m2')).state, 'completed')
+    assert.equal(fs.readFileSync(path.join(dir, 'b.txt'), 'utf8').trim(), 'b')
+    assert.equal(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'outro')
+    assert.equal(opens.length, 2, 'the AI left open in the folder that went is not used again')
+    assert.deepEqual(wt(), { branch: 'trabalho', base: 'main', path: dir })
+
+    // A message that arrives while the folder is going waits for the end, then gets it back.
+    assert.deepEqual(await sweep(() => void accepted(te.cmd('message.send', { conversationId: 'c1', messageId: 'm-late', text: 'oi' }))), ['c1'])
+    await te.idle()
+    assert.equal(row(te, "SELECT state FROM deliveries WHERE message_id = 'm-late'").state, 'done')
+    assert.ok(fs.existsSync(path.join(dir, 'b.txt')))
+
+    // Something the person put there meanwhile is moved aside, not deleted.
+    assert.deepEqual(await sweep(), ['c1'])
+    write(dir, 'mine.txt', 'mine\n')
+    assert.equal((await send('m3')).state, 'completed')
+    const aside = fs.readdirSync(path.dirname(dir)).filter((n) => n !== path.basename(dir))
+    assert.equal(fs.readFileSync(path.join(path.dirname(dir), aside[0]!, 'mine.txt'), 'utf8'), 'mine\n')
+
+    // Only an empty folder is left, with a terminal open in it (Windows does not let it be renamed): it is filled again.
+    assert.deepEqual(await sweep(), ['c1'])
+    fs.mkdirSync(dir)
+    const terminal = spawn(process.execPath, ['-e', "console.log('in'); setInterval(() => {}, 1000)"], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] })
+    try {
+      await once(terminal.stdout, 'data')
+      assert.equal((await send('m-terminal')).state, 'completed')
+      assert.deepEqual(fs.readdirSync(path.dirname(dir)).length, 2, 'nothing else was moved aside')
+    } finally {
+      terminal.kill()
+      await once(terminal, 'close')
+    }
+
+    // The database refuses the note that it is back: the turn still runs, once, instead of trying the folder again and again.
+    assert.deepEqual(await sweep(), ['c1'])
+    te.engine.db.exec("CREATE TRIGGER full BEFORE UPDATE OF worktree ON conversations BEGIN SELECT RAISE(ABORT, 'full'); END")
+    assert.equal((await send('m-full')).state, 'completed')
+    te.engine.db.exec('DROP TRIGGER full')
+    assert.equal((await send('m-after')).state, 'completed')
+    assert.equal(wt().removedAt, undefined)
+
+    // Gone without the note (closed in the middle of a cleanup, deleted by hand): the branch it was on, not the one it began with.
+    fs.rmSync(dir, { recursive: true, force: true })
+    assert.equal((await send('m-byhand')).state, 'completed')
+    assert.equal(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'outro')
+
+    assert.deepEqual(await sweep(), ['c1'])
+    git(repo, 'checkout', '-q', 'outro')
+    const taken = await send('m4')
+    assert.deepEqual([taken.state, JSON.parse(taken.failure as string)], ['failed', { class: 'other', code: 'copy_not_back', message: 'outro', source: 'status' }])
+    git(repo, 'checkout', '-q', 'main')
+    git(repo, 'branch', '-q', '-D', 'outro')
+    const gone = await send('m5')
+    assert.deepEqual([gone.state, JSON.parse(gone.failure as string)], ['failed', { class: 'other', code: 'copy_branch_gone', message: 'outro', source: 'status' }])
+    assert.equal(fs.existsSync(dir), false)
+  })
+  rmTemp(repo)
+})
+
+test('a chat restored on a computer that keeps the copies elsewhere gets its copy back from its branch, with every chat of it', async () => {
+  const opens: OpenOpts[] = []
+  const codex = scripted(CAPS, { open: (o) => void opens.push(o), send: (s) => void setImmediate(() => { s.emit({ t: 'ack' }); s.emit({ t: 'end', outcome: 'completed' }) }) })
+  const repo = tempRepo({ files: { 'a.txt': 'a\n' }, commit: true })
+  const away = path.join(path.dirname(repo), 'outro-lugar')
+  await run({ adapters: { codex: codex.adapter } }, async (te) => {
+    const { dirs } = te.engine.kit!
+    accepted(te.cmd('agent.create', { agentId: 'a1', name: 'a1', provider: 'codex', model: 'm' }))
+    accepted(te.cmd('project.create', { projectId: 'proj-12345678', folder: repo }))
+    const project = row(te, 'SELECT * FROM projects') as { id: string; name: string }
+    const send = async (c: string, id: string) => {
+      accepted(te.cmd('message.send', { conversationId: c, messageId: id, text: 'oi' }))
+      await te.idle()
+      return row(te, 'SELECT t.state, t.failure FROM turns t JOIN deliveries d ON d.turn_id = t.id WHERE d.message_id = ?', id)
+    }
+    const at = (c: string) => { const r = row(te, 'SELECT cwd, worktree FROM conversations WHERE id = ?', c); return [r.cwd, JSON.parse(r.worktree as string).path] }
+    /** A copy as the other computer had it: its folder is not here. registered: the project came with its .git, which still lists it. */
+    const other = async (c: string, branch: string, registered: boolean) => {
+      const here = worktreeDir(dirs.worktrees, project, c), there = worktreeDir(away, project, c)
+      fs.mkdirSync(path.dirname(here), { recursive: true })
+      git(repo, 'worktree', 'add', '-q', '-b', branch, here)
+      write(here, `${c}.txt`, 'x\n')
+      git(here, 'add', '.')
+      commit(here, 'work')
+      accepted(te.cmd('conversation.create', { conversationId: c, agentId: 'a1', projectId: project.id, cwd: here, worktree: { branch, base: 'main' } }))
+      assert.equal((await send(c, `${c}-1`)).state, 'completed')
+      fs.mkdirSync(path.dirname(there), { recursive: true })
+      git(repo, 'worktree', 'move', here, there)
+      if (registered) fs.rmSync(there, { recursive: true })
+      else git(repo, 'worktree', 'remove', '--force', there)
+      return { here, there }
+    }
+    const move = (c: string, there: string) => te.engine.db.prepare(`UPDATE conversations SET cwd = ?, worktree = json_set(worktree, '$.path', ?) WHERE id = ?`).run(there, there, c)
+    for (const [c, registered] of [['c1', false], ['c2', true]] as const) {
+      const { here, there } = await other(c, `ramo-${c}`, registered)
+      accepted(te.cmd('conversation.fork', { conversationId: c, messageId: `${c}-1`, newConversationId: `${c}-fork` }))
+      for (const x of [c, `${c}-fork`]) move(x, there)
+      assert.equal((await send(c, `${c}-2`)).state, 'completed', c)
+      assert.deepEqual([at(c), at(`${c}-fork`)], [[here, here], [here, here]])
+      assert.equal(git(here, 'rev-parse', '--abbrev-ref', 'HEAD'), `ramo-${c}`)
+      assert.ok(fs.existsSync(path.join(here, `${c}.txt`)))
+      assert.equal(opens.at(-1)!.cwd, here)
+      assert.equal(opens.at(-1)!.started, false, 'a conversation of the AI in the old folder is not gone on with')
+      assert.equal((await send(`${c}-fork`, `${c}-3`)).state, 'completed')
+    }
+    // Its branch did not come with the project: said, and the row keeps what it had.
+    const lost = await other('c3', 'ramo-c3', false)
+    move('c3', lost.there)
+    git(repo, 'branch', '-q', '-D', 'ramo-c3')
+    assert.equal(JSON.parse((await send('c3', 'c3-2')).failure as string).code, 'copy_branch_gone')
+    assert.deepEqual(at('c3'), [lost.there, lost.there])
+    // A folder that is not one the app makes for this project is somebody's own: nothing is made in its place.
+    move('c3', path.join(away, 'minha', 'c3'))
+    assert.equal(JSON.parse((await send('c3', 'c3-3')).failure as string).code, 'cwd_unavailable')
+  })
+  fs.rmSync(away, { recursive: true, force: true })
+  rmTemp(repo)
 })
 
 test('background fetch: projects with a remote are fetched, those without are skipped', async () => {

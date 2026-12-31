@@ -103,16 +103,32 @@ if (rec.header.transport === 'http') {
     }
   }
 
+  // The engine may ask the plan's numbers at any moment, and the real CLIs answer beside the turn: never a line of the recording.
+  const usageAnswer = (line: string): string | undefined => {
+    if (!/get_usage|rateLimits\/read/.test(line)) return
+    const m = JSON.parse(line) as Record<string, any>
+    if (m.request?.subtype === 'get_usage')
+      return JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { rate_limits_available: false } } })
+    if (m.method === 'account/rateLimits/read') return JSON.stringify({ id: m.id, result: { rateLimits: null } })
+  }
+
   // Every stdin line goes to INLOG as it arrives, even while the replay is stalled.
   const queue: (string | undefined)[] = []
   let wake: (() => void) | undefined
   const take = (v: string | undefined) => (queue.push(v), wake?.())
   createInterface({ input: process.stdin })
-    .on('line', (line) => (inlog(knobs, { kind: 'in', line }), take(line)))
+    .on('line', (line) => {
+      inlog(knobs, { kind: 'in', line })
+      const usage = usageAnswer(line)
+      if (!usage) return take(line)
+      if (gate.state === 'open') process.stdout.write(usage + '\n')
+      if (wake) inlog(knobs, { kind: 'wait' }) // still blocked on the recording's next line
+    })
     .on('close', () => (inlog(knobs, { kind: 'eof' }), take(undefined)))
   const read = async () => {
     if (!queue.length) inlog(knobs, { kind: 'wait' })
     while (!queue.length) await new Promise<void>((r) => (wake = r))
+    wake = undefined
     return queue.shift()
   }
   // process.stdout.destroy() never closes fd 1, so POSIX closes it for real (the parent sees EOF).

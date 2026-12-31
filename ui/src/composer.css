@@ -1384,6 +1384,10 @@
   color: var(--text-3);
   font-size: var(--fs-12);
 }
+.qa-gap {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
 .qa-review ul {
   display: grid;
   gap: var(--space-2);

@@ -1,12 +1,11 @@
 // Our own Markdown subset → AST. Safe by construction: no HTML, hrefs only http/https/mailto. Pure (UI + engine search).
 export type Inl = { t: 'text'; v: string } | { t: 'strong' | 'em' | 'del'; c: Inl[] } | { t: 'code'; v: string }
-  | { t: 'link'; href: string | null; c: Inl[]; file?: string /* no href: a path, opened beside the chat */ } | { t: 'img'; alt: string } | { t: 'br' }
+  | { t: 'link'; href: string | null; c: Inl[] } | { t: 'img'; alt: string } | { t: 'br' }
 export type Block = { t: 'h'; level: 1 | 2 | 3; c: Inl[] } | { t: 'p'; c: Inl[] }
   | { t: 'list'; ordered: boolean; start: number; items: { c: Inl[]; task: boolean | null; sub?: Block }[] }
   | { t: 'code'; lang: string; text: string; open: boolean }
   | { t: 'table'; align: ('l' | 'c' | 'r')[]; head: Inl[][]; rows: Inl[][][]; src: string }
   | { t: 'quote'; c: Block[] } | { t: 'hr' }
-export type Table = Extract<Block, { t: 'table' }>
 
 // ponytail: ceiling ~200 KB per message; above it the caller renders plain pre-wrap and parse skips all markup.
 export const MD_MAX = 200_000
@@ -123,20 +122,6 @@ export function safeHref(u: string): string | null {
   try { const x = new URL(u); return ['http:', 'https:', 'mailto:'].includes(x.protocol) ? x.href : null } catch { return null }
 }
 
-/** A link to a file the agent wrote ("docs/a.md", "src/a.ts:12", "C:\x\a.md#L3"): preserves line info; rejects URL schemes. */
-export function fileHref(u: string): string | null {
-  const s = u.trim()
-  if (!s) return null
-  const isWin = /^[a-z]:[\\/]/i.test(s)
-  const base = s.replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, '')
-  const body = isWin ? base.slice(2) : base
-  const lineMatch = /:\d+(?::\d+|-\d+)?$/.exec(body)
-  const noLine = lineMatch ? body.slice(0, -lineMatch[0].length) : body
-  if (lineMatch && !isWin && !/[\\/.]/.test(noLine)) return null
-  if (!noLine || /[?#]/.test(noLine) || noLine.includes(':')) return null
-  return s
-}
-
 export function inline(s: string): Inl[] {
   const out: Inl[] = []
   let buf = ''
@@ -159,8 +144,8 @@ export function inline(s: string): Inl[] {
     if ((m = /^!\[([^\]]*)\]\([^)]*\)/.exec(rest))) { push({ t: 'img', alt: m[1]! }); i += m[0].length; continue }
     if (ch === '[' && (m = /^\[((?:\\.|[^\]\\])*)\]\(\s*(?:<([^<>\r\n]*)>|((?:[^()\s<>]|\([^()\s]*\))*))(?:\s+"[^"]*")?\s*\)/.exec(rest))) {
       const raw = m[2] ?? m[3] ?? ''
-      const href = safeHref(raw), file = href ? null : fileHref(raw)
-      push({ t: 'link', href, c: inline(m[1]!), ...(file && { file }) }); i += m[0].length; continue
+      const href = safeHref(raw)
+      push({ t: 'link', href, c: inline(m[1]!) }); i += m[0].length; continue
     }
     if (ch === 'h' && !WORD.test(prev) && (m = URL_RE.exec(rest))) {
       const url = m[0].replace(/[.,;:!?)\]'"]+$/, '')
@@ -208,11 +193,3 @@ export function plainText(b: Block[]): string {
     }
   }).filter(Boolean).join('\n')
 }
-
-
-export function tableToCsv(b: Table): string {
-  const q = (v: string) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)
-  return [b.head, ...b.rows].map((r) => r.map((c) => q(plainInl(c))).join(',')).join('\r\n')
-}
-
-export const tableToMd = (b: Table): string => b.src

@@ -36,7 +36,7 @@ const lineOf = (cmd: string, dir: string | null, cwd: string) => (dir && !samePa
  *  computer, a browser action (it has its own "allow this site"), a connector or one of the app's tools. */
 export function grantFor(a: Ask, cwd: string): GrantView | null {
   const tool = a.detail?.tool ?? '', input = a.detail?.input
-  if (!cwd || !tool || tool.startsWith('browser_') || isRisky(a, cwd) || riskLevel(a, cwd) === 'high') return null
+  if (!cwd || !tool || /^(?:browser|connector)_/.test(tool) || isRisky(a, cwd) || riskLevel(a, cwd) === 'high') return null
   const { cmd, files, url, dir } = toolInput(input)
   const verb = toolVerb(tool, 'other')
   if (cmd && verb === 'command') {

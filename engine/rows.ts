@@ -117,12 +117,14 @@ export const turnView = (t: Turn, now: number): TurnView => ({ id: t.id, state: 
   kind: t.kind, level: t.level, endReason: t.end_reason, failure: t.failure ? JSON.parse(t.failure) : null,
   slow: !!t.acked_at && !t.first_output_at && ACTIVE_TURN.has(t.state) && now - t.acked_at >= MS.firstReply,
   plan: t.plan === 1, todos: t.todos ? JSON.parse(t.todos) : null })
+/** What the app itself asks (an AI wants the owner's bots, terminal, notes or browser), not the AI's own program: only the owner answers. */
+export const askedByApp = (a: Pick<Attention, 'provider_request_id'>): boolean => /^(?:browser|mcp|pass):/.test(a.provider_request_id)
 export const attentionView = (a: Attention): AttentionView => {
   const questions = a.kind === 'question' ? (JSON.parse(a.detail) as { questions?: unknown }).questions : undefined
   return { id: a.id, turnId: a.turn_id, kind: a.kind, summary: a.summary,
     options: JSON.parse(a.options), state: a.state, decision: a.decision, expiresAt: a.expires_at, note: a.note ?? null,
     decidedBy: a.decided_by ?? null, createdAt: a.created_at, closedAt: a.closed_at, level: a.level, toolId: a.tool_id ?? null, detail: attentionDetail(a.detail),
-    ...(Array.isArray(questions) && { questions }), ...(a.answers && { answers: JSON.parse(a.answers) }), ...(a.granted && { grant: JSON.parse(a.granted) }) }
+    ...(askedByApp(a) && { ownerOnly: true as const }), ...(Array.isArray(questions) && { questions }), ...(a.answers && { answers: JSON.parse(a.answers) }), ...(a.granted && { grant: JSON.parse(a.granted) }) }
 }
 export const cpView = (c: Checkpoint): CheckpointView => ({ state: c.state, ...(c.skip && { skip: c.skip }), files: c.files ?? 0,
   added: c.added ?? 0, removed: c.removed ?? 0, notTracked: JSON.parse(c.big).length + JSON.parse(c.secret).length })
@@ -157,11 +159,21 @@ export const convView = (c: Conversation): ConversationView => ({ id: c.id, agen
   channel: c.channel ?? null, pinnedAt: c.pinned_at ?? null, deleted: c.deleted_at !== null, model: c.model ?? null, provider: c.provider ?? null, accountId: c.account_id ?? null,
   snoozedUntil: c.snoozed_until ?? null, snoozedAt: c.snoozed_at ?? null, importedAt: c.imported_at ?? null, settledAt: c.settled_at ?? null,
   autoSettle: (c.auto_settle ?? 1) === 1, titlePending: c.title_pending === 1 })
-export const prView = (r: ConvPr): ConversationPrView => ({ url: r.url, number: r.number, repo: r.repo, title: r.title, state: r.state, draft: r.draft === 1,
+/** What a chat that wakes by its linked pull requests knows of them (engine/prWatch.ts), per link. `look`: the last read; `told`: what woke it
+ *  or was there from the start; `base`: linked when it was turned on and not read since. */
+export type PrLook = { head: string | null; number: number; title: string; url: string; failed: string[]; conflict: boolean
+  remarks: { id: string; by: string; at: string; text: string; review?: string; file?: string; line?: number }[] /* not told yet */ }
+export type PrWatch = { since: number; wakes: number; at: number /* the last wake */; paused?: true; base: string[]
+  told: Record<string, { head: string | null; failed: string[]; conflict: boolean; ids: string[] }>; look: Record<string, PrLook> }
+export const prWatchKey = (conversationId: string) => `pr.watch:${conversationId}`
+export const prWatches = (db: Db): Map<string, PrWatch> => new Map(many<{ key: string; value: string }>(db, `SELECT key, value FROM kv WHERE key > 'pr.watch:' AND key < 'pr.watch;'`)
+  .map((r) => [r.key.slice('pr.watch:'.length), JSON.parse(r.value) as PrWatch]))
+export const prView = (r: ConvPr, watch?: PrWatch): ConversationPrView => ({ ...(watch && { wake: watch.paused ? 'paused' as const : 'on' as const }), url: r.url, number: r.number, repo: r.repo, title: r.title, state: r.state, draft: r.draft === 1,
   review: r.review, checks: r.checks, headSha: r.head_sha, updatedAt: r.updated_at, syncedAt: r.synced_at })
-export const convPrs = (db: Db, conversationId: string): ConversationPrView[] =>
-  many<ConvPr>(db, 'SELECT * FROM conv_prs WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC', conversationId)
-    .map(prView)
+export const convPrs = (db: Db, conversationId: string): ConversationPrView[] => {
+  const watch = kvGet<PrWatch>(db, prWatchKey(conversationId))
+  return many<ConvPr>(db, 'SELECT * FROM conv_prs WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC', conversationId).map((r) => prView(r, watch))
+}
 export function sessionView(db: Db, s: Session, now: number): SessionView {
   const ln = lane(s.conversation_id, s.agent_id)
   const quiet = !one(db, `SELECT 1 FROM turns WHERE lane = ? AND state IN ${ACTIVE}`, ln)
@@ -212,6 +224,12 @@ export const lastTurn = (db: Db, ln: string) => one<Turn>(db, 'SELECT * FROM tur
 export const callerTurn = (db: Db, caller: AuthContext | undefined, conversationId: string): Turn | undefined =>
   caller?.kind === 'token' && caller.agent ? lastTurn(db, lane(caller.agent.conversationId, caller.agent.agentId))
     : one<Turn>(db, `SELECT * FROM turns WHERE conversation_id = ? AND state IN ${ACTIVE} ORDER BY created_at DESC LIMIT 1`, conversationId)
+/** The turn what an AI asks the owner sits in: its own (one that never had a turn asks for nothing); for a caller that names no AI, the last of
+ *  the chat's own AI. Never another one's: whose turn it is says who may answer. */
+export const askingTurn = (db: Db, caller: AuthContext | undefined, conversationId: string): Turn | undefined => callerTurn(db, caller, conversationId)
+  ?? (caller?.kind === 'token' && caller.agent ? undefined
+    : one<Turn>(db, `SELECT t.* FROM turns t JOIN conversations c ON c.id = t.conversation_id AND c.agent_id = t.agent_id WHERE c.id = ?
+      ORDER BY t.created_at DESC LIMIT 1`, conversationId))
 
 export function setDelivery(w: W, id: string, p: Record<string, V>): void {
   patch(w.db, 'deliveries', id, { ...p, updated_at: w.now })
@@ -253,8 +271,19 @@ export function cutTools(w: W, turnId: string, conversationId: string): void {
 }
 export const notice = (w: W, conversationId: string, n: Notice) =>
   addMessage(w, { conversation_id: conversationId, author: 'system', kind: 'notice', meta: JSON.stringify(n) })
+/** SQL over message m: work another chat handed to this one (not a task's result, which has the same header). */
+export const HANDED = `(substr(m.text, 1, 10) = '[Do chat "' AND m.id NOT LIKE 'worker:%')`
+/** SQL over delivery d and its message m: the person's own words, or a task's result. An AI that is archived gets them when it is back. */
+export const KEPT = `(d.sender_kind = 'person' AND d.origin IS NOT 'routine' AND NOT ${HANDED})`
+/** SQL over delivery d: work of a guest who is out. Their message started it before they left (what the owner asks again later is the
+ *  owner's), or an AI of theirs passed it on. Someone who joined again took their work along (replacePerson). */
+export const GUEST_GONE = `(EXISTS (SELECT 1 FROM deliveries r JOIN messages rm ON rm.id = r.message_id JOIN share_people rp ON rp.device_id = rm.author_device_id
+    WHERE r.id = d.root_id AND rp.revoked_at >= r.created_at)
+  OR EXISTS (WITH RECURSIVE up (id) AS (SELECT d.id UNION SELECT b.id FROM up JOIN deliveries a ON a.id = up.id JOIN deliveries b ON b.id = a.parent_id AND b.root_id = a.root_id)
+    SELECT 1 FROM up JOIN deliveries x ON x.id = up.id JOIN messages xm ON xm.id = x.message_id JOIN agents xa ON xa.id = xm.agent_id
+    JOIN share_people xp ON xp.id = xa.peer_person_id WHERE xp.revoked_at IS NOT NULL))`
 export function addDelivery(w: W, d: { conversation_id: string; agent_id: string; sender_kind: Delivery['sender_kind']
-  message_id?: string | null; kind?: Delivery['kind']; state?: DeliveryState; mode?: Delivery['mode']; front?: number
+  message_id?: string | null; kind?: Delivery['kind']; state?: DeliveryState; reason?: Delivery['reason']; mode?: Delivery['mode']; front?: number
   note?: string; turn_id?: string | null; root_id?: string; parent_id?: string; pin_session?: string; origin?: string
   pos?: number /* default now: the end of the queue */; plan?: number; hold_reason?: Delivery['hold_reason']; target?: string | null }): string {
   const id = randomUUID()

@@ -8,6 +8,7 @@ import {
   connectorStatus,
 } from './connectorCatalog.js'
 import { format, type Key } from './i18n/index.js'
+import { WORKIQ_MCP } from './m365.js'
 import { isLocalLoopbackHost } from './routineNotify.js'
 
 test('connector catalog has unique ids, valid brands, categories, creator, about, and three prompts per entry', () => {
@@ -16,7 +17,6 @@ test('connector catalog has unique ids, valid brands, categories, creator, about
   const brands = new Set<string>(CONNECTOR_BRANDS)
 
   assert.ok(CONNECTOR_CATALOG.length >= 28)
-  assert.equal(catalogEntryById('posthog'), undefined)
 
   for (const entry of CONNECTOR_CATALOG) {
     assert.ok(entry.id.length > 0, 'id must be non-empty')
@@ -31,6 +31,7 @@ test('connector catalog has unique ids, valid brands, categories, creator, about
       assert.ok(text('desc').trim() && text('about').trim(), `${entry.id}: ${lang} description and about required`)
       assert.equal(text('prompts').split('\n').filter((p) => p.trim()).length, 3, `${entry.id}: ${lang} must have exactly 3 prompts`)
       if (entry.connect.kind === 'local') assert.ok(text('help').trim(), `${entry.id}: ${lang} help required`)
+      if (entry.note) assert.ok(text('note').trim(), `${entry.id}: ${lang} note required`)
     }
 
     if (entry.brand !== undefined) {
@@ -77,13 +78,14 @@ test('connector catalog URLs: every oauth and cli entry uses https, every local 
     }
   }
 
-  assert.equal(oauthCount, 24)
+  assert.equal(oauthCount, 34)
   assert.equal(cliCount, 1)
   assert.equal(localCount, 1)
 
   const m365 = catalogEntryById('microsoft365')
   assert.ok(m365)
   assert.deepEqual(m365.connect, { kind: 'app', command: 'npx', args: ['-y', '@microsoft/workiq', 'mcp'] })
+  assert.deepEqual(m365.connect, { kind: 'app', command: WORKIQ_MCP.command, args: [...WORKIQ_MCP.args] })
   // Ships to everyone: no company, tenant or IT wording.
   for (const lang of ['pt-BR', 'en'] as const) assert.doesNotMatch(`${format(lang, 'conn.item.microsoft365.desc')} ${format(lang, 'conn.item.microsoft365.about')}`, /locat[aá]rio|tenant|\bTI\b|\bIT\b|Entra|ID do cliente|client id/i)
 

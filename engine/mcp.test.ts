@@ -112,6 +112,7 @@ test('mcp stdio server advertises listChanged, notifies on tool_search, exposes 
     const instructions = String(init.result?.instructions ?? '')
     assert.match(instructions, /browser_navigate/)
     assert.match(instructions, /pyautogui|keyboard/i)
+    assert.match(instructions, /create_bot.*create_routine/, 'and what to use for a bot, instead of what the CLI starts where nobody sees it')
 
     // 2. Initial tools/list only contains eager tools (notes_read and list_routines are deferred).
     const initialList = await client.request('tools/list')
@@ -178,7 +179,7 @@ test('bot session in a chat it does not own: no browser up front, open_chat/dele
 test('every tool of the app was decided: it runs without the CLI asking, or it still asks', () => {
   const names = catalog(Object.values(M365_TOOL_CAP)).map((t) => t.name)
   assert.deepEqual([...OPEN_TOOLS].filter((n) => !names.includes(n)), [])
-  assert.deepEqual(names.filter((n) => !OPEN_TOOLS.has(n)).sort(), ['ask_chat', 'create_routine', 'delegate_task', 'forget', 'm365_calendar_list',
+  assert.deepEqual(names.filter((n) => !OPEN_TOOLS.has(n)).sort(), ['ask_chat', 'create_bot', 'create_routine', 'delegate_task', 'forget', 'm365_calendar_list',
     'm365_file_read', 'm365_files_search', 'm365_mail_read', 'm365_mail_search', 'm365_mail_send', 'm365_teams_chats', 'open_chat', 'run_routine',
     'send_to_chat', 'set_routine_enabled', 'start_worker', 'task_cancel'])
 })
